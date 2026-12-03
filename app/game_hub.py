@@ -452,8 +452,7 @@ async def join(user, token: str) -> None:
     for person, other in ((host, user), (user, host)):
         await bot.send_controls(
             person, chat_id,
-            text=bot.tr(person.language, "friend_room_panel_title", name=other.display_name),
-            keyboard=bot.chat_controls(person.language, friend=True))
+            text=bot.tr(person.language, "friend_room_panel_title", name=other.display_name))
     await start_game(host, chat_id, game)
 
 

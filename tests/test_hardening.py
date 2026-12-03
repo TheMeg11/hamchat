@@ -251,7 +251,8 @@ async def test_broadcast_api_count_and_cursor_resume_with_gateway_failure(adapte
     tg,_=adapters
     users=[await mk_user(pid=str(9100+i)) for i in range(4)]
     sent=[]
-    async def send_message(pid,text):
+    async def send_message(pid,text,**kw):
+        assert kw.get("bulk") is True   # v2.11: broadcasts use the bulk lane
         sent.append(str(pid))
         if str(pid)==users[2].platform_user_id:
             raise PlatformError("sendMessage",500,"transient gateway error")

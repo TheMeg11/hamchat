@@ -22,6 +22,7 @@ import pytest_asyncio
 from sqlalchemy import delete, select, text
 
 from app import db, security, service
+from app.i18n import tr
 from app.config import RUNTIME, settings
 from app.db import (Ban, Block, Chat, ChatMessage, CoinTransaction, DailyClaim,
                     Friend, MediaType, Payment, QueueEntry, Referral, Report, StorePackage,
@@ -44,6 +45,8 @@ async def clean_db():
     RUNTIME.pop("restore_in_progress", None)
     RUNTIME.pop("backup_in_progress", None)
     RUNTIME.pop("coins_out", None)
+    for key in ("rkb_admin_cache", "rkb_pending", "panels"):
+        RUNTIME.pop(key, None)
     db.init_engine(f"sqlite+aiosqlite:///{TEST_DB}")
     await db.create_all(db.get_engine())
     async with db.session_scope() as s:
@@ -69,13 +72,27 @@ class FakeAdapter:
         self.edits.append((chat_id, message_id, keyboard, text))
         return {"message_id": message_id, "ok": True}
 
-    async def send_message(self, chat_id, text, keyboard=None, reply_to=None):
+    async def send_message(self, chat_id, text, keyboard=None, reply_to=None, bulk=False):
         self.sent.append((chat_id, text, keyboard))
         return {"message_id": len(self.sent)}
 
     async def send_media(self, chat_id, msg_type, file_id=None, *, caption="",
-                         bytes_data=None, filename="file", reply_to=None, extra=None):
-        self.sent.append((chat_id, f"[{msg_type}]", None))
+                         bytes_data=None, filename="file", reply_to=None, extra=None,
+                         keyboard=None, bulk=False):
+        self.sent.append((chat_id, f"[{msg_type}]", keyboard))
+        self.media = getattr(self, "media", [])
+        self.media.append({"chat_id": chat_id, "type": msg_type, "file_id": file_id,
+                           "caption": caption, "bytes": bytes_data is not None})
+        res = {"message_id": len(self.sent)}
+        if bytes_data is not None:
+            fid = f"up-{self.platform}-{len(self.sent)}"
+            res[msg_type] = [{"file_id": fid}] if msg_type == "photo" else {"file_id": fid}
+        return res
+
+    async def forward_message(self, chat_id, from_chat_id, message_id, bulk=False):
+        self.sent.append((chat_id, "[forward]", None))
+        self.forwards = getattr(self, "forwards", [])
+        self.forwards.append((chat_id, from_chat_id, message_id))
         return {"message_id": len(self.sent)}
 
     async def download_file(self, file_id, max_bytes):
@@ -87,6 +104,8 @@ class FakeAdapter:
         return {"message_id": 1}
 
     async def answer_callback(self, cid, text="", alert=False):
+        self.toasts = getattr(self, "toasts", [])
+        self.toasts.append((cid, text))
         return True
 
     async def send_chat_action(self, chat_id, action):
@@ -124,6 +143,35 @@ async def mk_user(platform="telegram", pid="100", name="Test", age=25,
         await s.flush()
         return u
 
+
+
+def kb_datas(k) -> set:
+    """Actions offered by a keyboard: callback data of glass buttons, or the
+    bot action behind each label of a v2.11 normal (reply) keyboard."""
+    from app import keyboards
+    out = set()
+    if isinstance(k, dict):
+        for row in k.get("keyboard") or []:
+            for b in row:
+                label = b if isinstance(b, str) else b.get("text", "")
+                out.add(keyboards.action_for(label) or label)
+    elif isinstance(k, list):
+        for row in k:
+            for b in row:
+                out.add(b.get("callback_data"))
+    return out
+
+
+def _rows(k) -> list:
+    """Rows of a keyboard as glass-button dicts. v2.11 normal keyboards are
+    mapped to {"text", "callback_data": <bot action>} so tests can treat both
+    kinds alike."""
+    from app import keyboards
+    if isinstance(k, dict):
+        return [[{"text": (b if isinstance(b, str) else b.get("text", "")),
+                  "callback_data": keyboards.action_for(b if isinstance(b, str) else b.get("text", "")) or ""}
+                 for b in row] for row in (k.get("keyboard") or [])]
+    return k or []
 
 _UPD_SEQ = [100000]
 
@@ -865,7 +913,7 @@ async def test_profile_has_no_birthday_button(adapters):
     await bot_mod.process_update("telegram", {"update_id": 500400, "callback_query": {
         "id": "pp", "from": {"id": 983}, "message": {"chat": {"id": 983}}, "data": "profile"}})
     kb_all = [t_[2] for t_ in tg.sent if t_[2]]
-    datas = {b.get("callback_data") for k in kb_all for r in k for b in r}
+    datas = {b.get("callback_data") for k in kb_all for r in _rows(k) for b in r}
     assert "set_birthday" not in datas
     assert "language" in datas          # language moved into the profile
     # legacy old keyboards pressing set_birthday are answered with the profile
@@ -1515,7 +1563,7 @@ async def test_wallet_menu_and_buy(adapters):
     joined = "".join(str(t_[1]) for t_ in tg.sent)
     assert "کیف پول" in joined and "30" in joined
     kb_any = [t_[2] for t_ in tg.sent if t_[2]]
-    assert any(any(b.get("callback_data") == "m:coins" for r in k for b in r) for k in kb_any)
+    assert any(any(b.get("callback_data") == "m:coins" for r in _rows(k) for b in r) for k in kb_any)
     # store (buy) opens from wallet — in tests no payment token is configured,
     # so the store answers with the graceful "unavailable" message (no crash)
     tg.sent.clear()
@@ -1537,7 +1585,7 @@ async def test_dynamic_main_menu(adapters):
     await bot_mod.process_update("telegram", {"update_id": 600200, "callback_query": {
         "id": "dm", "from": {"id": 993}, "message": {"chat": {"id": 993}}, "data": "back_home"}})
     kb0 = [t_[2] for t_ in tg.sent if t_[2]][0]
-    datas0 = {b.get("callback_data") for r in kb0 for b in r}
+    datas0 = kb_datas(kb0)
     assert "search" in datas0
     # both search -> matched: menu shows next/end instead of search
     for i, (plat, pid) in enumerate((("telegram", 993), ("bale", 994))):
@@ -1549,7 +1597,7 @@ async def test_dynamic_main_menu(adapters):
     await bot_mod.process_update("telegram", {"update_id": 600205, "callback_query": {
         "id": "dm2", "from": {"id": 993}, "message": {"chat": {"id": 993}}, "data": "back_home"}})
     kb1 = [t_[2] for t_ in tg.sent if t_[2]][0]
-    datas1 = {b.get("callback_data") for r in kb1 for b in r}
+    datas1 = kb_datas(kb1)
     assert {"chat_next", "chat_end"} <= {d.split(":")[-1] for d in datas1} and "search" not in datas1
 
 
@@ -1602,7 +1650,7 @@ async def test_admin_stats_and_backup_buttons(adapters):
     await bot_mod.process_update("telegram", {"update_id": 600400, "message": {
         "message_id": 1, "chat": {"id": 860835914}, "from": {"id": 860835914}, "text": "/admin"}})
     kb0 = [t_[2] for t_ in tg.sent if t_[2]][0]
-    datas0 = {b.get("callback_data") for r in kb0 for b in r}
+    datas0 = kb_datas(kb0)
     assert "adm_stats" in datas0 and "adm_backup_now" in datas0 and "adm_maint" in datas0
     # stats view has update + back buttons and numeric content
     tg.sent.clear()
@@ -1612,8 +1660,8 @@ async def test_admin_stats_and_backup_buttons(adapters):
     joined = "".join(str(t_[1]) for t_ in tg.sent)
     assert "آمار کل" in joined and "کاربران:" in joined
     kb1 = [t_[2] for t_ in tg.sent if t_[2]]
-    assert any(any(b.get("callback_data") == "adm_stats" for r in k for b in r) for k in kb1)  # update btn
-    assert any(any(b.get("callback_data") == "back_home" for r in k for b in r) for k in kb1)
+    assert any(any(b.get("callback_data") == "adm_stats" for r in _rows(k) for b in r) for k in kb1)  # update btn
+    assert any(any(b.get("callback_data") == "back_home" for r in _rows(k) for b in r) for k in kb1)
 
 
 @pytest.mark.asyncio
@@ -1719,7 +1767,7 @@ async def test_report_reason_selection(adapters):
     joined = "".join(str(t[1]) for t in tg.sent)
     assert "دلیل" in joined
     kb_all = [t[2] for t in tg.sent if t[2]]
-    datas = {b.get("callback_data") for k in kb_all for r in k for b in r}
+    datas = {b.get("callback_data") for k in kb_all for r in _rows(k) for b in r}
     assert {"report_bad_name", "report_abuse", "report_spam", "report_other"} <= datas
     # choosing "spam" files the report with that reason
     tg.sent.clear()
@@ -1772,7 +1820,7 @@ async def test_store_packages_rates_and_custom_invoice(adapters):
         await bot_mod.process_update("telegram", {"update_id": 730, "callback_query": {
             "id": "cc1", "from": {"id": 761}, "message": {"chat": {"id": 761}}, "data": "m:coins"}})
         kb_all = [t[2] for t in tg.sent if t[2]]
-        datas = {b.get("callback_data") for k in kb_all for r in k for b in r}
+        datas = {b.get("callback_data") for k in kb_all for r in _rows(k) for b in r}
         assert "custom_coins" in datas and "buy_pkg_20" in datas
         await bot_mod.process_update("telegram", {"update_id": 731, "callback_query": {
             "id": "cc2", "from": {"id": 761}, "message": {"chat": {"id": 761}}, "data": "custom_coins"}})
@@ -1849,7 +1897,7 @@ async def test_bale_store_gate_and_admin_payment_toggles(adapters):
             "id": "bx0", "from": {"id": 781}, "message": {"chat": {"id": 781}}, "data": "m:coins"}})
         assert any("درگاه پرداخت" in str(t[1]) for t in bale.sent)
         assert not [t for t in bale.sent if t[2] and any(
-            str(b.get("callback_data", "")).startswith("buy_") for r in t[2] for b in r)]
+            str(b.get("callback_data", "")).startswith("buy_") for r in _rows(t[2]) for b in r)]
         # owner opens the store panel: gate status + token presence are visible
         await register_via_bot(adapters, "telegram", "860835914", "OwnerS", 30, "male")
         async with db.session_scope() as s:
@@ -1860,7 +1908,7 @@ async def test_bale_store_gate_and_admin_payment_toggles(adapters):
         joined = "".join(str(t[1]) for t in tg.sent)
         assert "درگاه پرداخت بله" in joined and "توکن" in joined
         datas1 = {b.get("callback_data") for t in tg.sent if t[2]
-                  for r in t[2] for b in r}
+                  for r in _rows(t[2]) for b in r}
         assert "adm_pay_bale" in datas1 and "adm_pay_tg" in datas1
         # tapping the Bale switch turns the gateway ON (persisted)
         await bot_mod.process_update("telegram", {"update_id": 802, "callback_query": {
@@ -1874,7 +1922,7 @@ async def test_bale_store_gate_and_admin_payment_toggles(adapters):
         await bot_mod.process_update("bale", {"update_id": 803, "callback_query": {
             "id": "bx3", "from": {"id": 781}, "message": {"chat": {"id": 781}}, "data": "m:coins"}})
         datas2 = {b.get("callback_data") for t in bale.sent if t[2]
-                  for r in t[2] for b in r}
+                  for r in _rows(t[2]) for b in r}
         assert "custom_coins" in datas2 and "buy_pkg_40" in datas2
         # the switch also turns the gateway back OFF
         await bot_mod.process_update("telegram", {"update_id": 804, "callback_query": {
@@ -1978,7 +2026,8 @@ async def test_send_throttle_and_429_cooldown():
     from app.platform import TelegramAdapter
 
     tg = TelegramAdapter("1:throttle", "s")
-    tg.min_chat_interval = 0.15
+    # v2.11: per-chat budget = burst window (chat_burst sends per chat_window)
+    tg.chat_burst, tg.chat_window = 1, 0.15
     tg.rate_per_sec = 1000
     state = {"n": 0}
 
@@ -2003,7 +2052,16 @@ async def test_send_throttle_and_429_cooldown():
     for _ in range(3):
         await tg.send_message(9, "x")
     spaced = time.monotonic() - t0
-    assert spaced >= 2 * tg.min_chat_interval - 0.05, spaced
+    assert spaced >= 2 * tg.chat_window - 0.05, spaced
+    # v2.11: the default burst lets a short multi-part reply go out at once,
+    # and keyboard clean-ups (edits) never wait for the per-chat budget
+    tg.chat_burst, tg.chat_window = 3, 1.0
+    t0 = time.monotonic()
+    for _ in range(3):
+        await tg.send_message(10, "y")
+    for _ in range(3):
+        await tg.edit_reply_markup(10, 1, None)
+    assert time.monotonic() - t0 < 0.5
     await tg.close()
 
 
@@ -2043,7 +2101,7 @@ async def test_menu_structure(adapters):
     await bot_mod.process_update("telegram", {"update_id": 750, "callback_query": {
         "id": "mn1", "from": {"id": 781}, "message": {"chat": {"id": 781}}, "data": "back_home"}})
     kb0 = [t[2] for t in tg.sent if t[2]][0]
-    datas0 = {b.get("callback_data") for r in kb0 for b in r}
+    datas0 = kb_datas(kb0)
     assert "rewards" in datas0 and "language" not in datas0 and "referral" not in datas0
     assert "bonus" not in datas0          # daily bonus moved into the submenu
     # rewards submenu contents
@@ -2051,7 +2109,7 @@ async def test_menu_structure(adapters):
     await bot_mod.process_update("telegram", {"update_id": 751, "callback_query": {
         "id": "mn2", "from": {"id": 781}, "message": {"chat": {"id": 781}}, "data": "rewards"}})
     kb1 = [t[2] for t in tg.sent if t[2]][0]
-    datas1 = {b.get("callback_data") for r in kb1 for b in r}
+    datas1 = kb_datas(kb1)
     assert {"referral", "bonus", "back_home"} <= datas1
     # daily bonus still works from the submenu
     tg.sent.clear()
@@ -3050,7 +3108,7 @@ async def test_single_active_keyboard_and_retired_chat_controls(adapters):
             "data": "gf_everyone"}})
     # the match card is the ONE message carrying chat controls
     tg_controls = [t for t in tg.sent if t[2] and any(
-        b.get("callback_data", "").split(":")[-1] == "chat_end" for r in t[2] for b in r)]
+        b.get("callback_data", "").split(":")[-1] == "chat_end" for r in _rows(t[2]) for b in r)]
     assert tg_controls, "match card must carry the chat control panel"
     # a relayed message must NOT carry any keyboard
     await bot_mod.process_update("telegram", {"update_id": 301010, "message": {
@@ -3065,7 +3123,7 @@ async def test_single_active_keyboard_and_retired_chat_controls(adapters):
     assert bale.edits, "the partner's stale control panel must be edited away"
     # the newest panel the partner sees must be a fresh search CTA
     last_kb = [t[2] for t in bale.sent if t[2]][-1]
-    assert any(b.get("callback_data") == "search" for r in last_kb for b in r), \
+    assert any(b.get("callback_data") == "search" for r in _rows(last_kb) for b in r), \
         "retired panel must be replaced by a search CTA"
     # a stale «next partner» press must NOT re-queue the user
     async with db.session_scope() as s:
@@ -3097,7 +3155,7 @@ async def test_admin_panel_is_categorized_and_complete(adapters):
         "message_id": 1, "chat": {"id": 860835914}, "from": {"id": 860835914},
         "text": "/admin"}})
     kb0 = [t[2] for t in tg.sent if t[2]][0]
-    datas0 = {b.get("callback_data") for r in kb0 for b in r}
+    datas0 = kb_datas(kb0)
     for need in ("adm_users", "adm_finduser", "adm_referrals", "adm_payments",
                  "adm_reports", "adm_bans", "adm_appeals", "admmod", "admmedia",
                  "adm_tickets", "adm_eco", "adm_store", "adm_bcast", "admbcasts",
@@ -3116,7 +3174,7 @@ async def test_admin_panel_is_categorized_and_complete(adapters):
     await bot_mod.process_update("telegram", {"update_id": 302002, "message": {
         "message_id": 2, "chat": {"id": 860835914}, "from": {"id": 860835914},
         "text": pub}})
-    datas1 = {b.get("callback_data") for t_ in tg.sent if t_[2] for r in t_[2] for b in r}
+    datas1 = {b.get("callback_data") for t_ in tg.sent if t_[2] for r in _rows(t_[2]) for b in r}
     assert any(d.startswith("admub_") for d in datas1), "owner must see ban buttons"
     assert any(d.startswith("admuc_") for d in datas1), "owner must see coin buttons"
 
@@ -3300,7 +3358,7 @@ async def test_admin_panel_cancel_and_expired_button(adapters):
     await cb(305003, "adm_does_not_exist")
     joined = "".join(str(t[1]) for t in tg.sent)
     assert "منقضی" in joined
-    datas = {b.get("callback_data") for t_ in tg.sent if t_[2] for r in t_[2] for b in r}
+    datas = {b.get("callback_data") for t_ in tg.sent if t_[2] for r in _rows(t_[2]) for b in r}
     assert "adm_stats" in datas
 
 
@@ -3544,9 +3602,18 @@ async def test_only_one_live_keyboard_per_chat(adapters):
             "data": "back_home"}})
     keyboards = [t for t in tg.sent if t[2]]
     assert len(keyboards) == 3
-    # each new panel removed the previous panel's keyboard (the registration
-    # flow also leaves one panel behind, hence >= 2)
-    assert len(tg.edits) >= 2
+    # v2.11: the home menu is a normal (reply) keyboard — persistent, never a
+    # glass panel — and showing it strips the last glass panel.
+    assert all(isinstance(t[2], dict) and t[2].get("keyboard") for t in keyboards)
+    tg.edits.clear()
+    await bot_mod.process_update("telegram", {"update_id": 309010, "callback_query": {
+        "id": "pp10", "from": {"id": 9414}, "message": {"chat": {"id": 9414}}, "data": "rewards"}})
+    await bot_mod.process_update("telegram", {"update_id": 309011, "callback_query": {
+        "id": "pp11", "from": {"id": 9414}, "message": {"chat": {"id": 9414}}, "data": "rewards"}})
+    assert len(tg.edits) == 1          # second rewards panel stripped the first
+    await bot_mod.process_update("telegram", {"update_id": 309012, "callback_query": {
+        "id": "pp12", "from": {"id": 9414}, "message": {"chat": {"id": 9414}}, "data": "back_home"}})
+    assert len(tg.edits) == 2          # home menu retired the remaining glass panel
     assert all(kb is None for _c, _m, kb in tg.edits)
 
 
@@ -3607,7 +3674,7 @@ async def test_admin_user_search_by_id_and_username(adapters):
     out = await search("twin")
     assert "2 کاربر پیدا شد" in out
     datas = {b.get("callback_data") for t_ in tg.sent if t_[2]
-             for r in t_[2] for b in r}
+             for r in _rows(t_[2]) for b in r}
     assert f"admuser_{twin_a.id}" in datas and f"admuser_{twin_b.id}" in datas
     # picking one opens the action card
     tg.sent.clear()
@@ -3644,7 +3711,7 @@ async def _press(platform, pid, data):
 
 def _datas(kb_rows):
     return {b.get("callback_data", "").split(":")[-1] if b.get("callback_data", "").startswith("c:")
-            else b.get("callback_data") for r in (kb_rows or []) for b in r}
+            else b.get("callback_data") for r in _rows(kb_rows) for b in r}
 
 
 @pytest.mark.asyncio
@@ -3653,19 +3720,32 @@ async def test_inchat_talk_panel_layout_and_strict_menu(adapters):
     from app import bot as bot_mod
     tg, _ = adapters
     cid = await _matched_pair(adapters)
+    # v2.11: the glass panel only holds the extras («☰ امکانات بیشتر»)…
     kb_rows = bot_mod.chat_controls("fa")
     flat = [b["callback_data"] for r in kb_rows for b in r]
-    assert flat == ["chat_icebreaker", "chat_wyr", "chat_fun", "chat_gift", "chat_compat",
-                    "chat_partner", "chat_addfriend", "chat_next", "chat_end",
-                    "chat_safety", "chat_tools"]
+    assert flat == ["chat_icebreaker", "chat_wyr", "chat_compat", "chat_gift",
+                    "chat_addfriend", "chat_tools"]
+    # …while the always-needed actions sit on the normal keyboard
+    from app import keyboards
+    chat_kb = keyboards.chat_keyboard("fa")
+    assert [[keyboards.action_for(lbl) for lbl in row] for row in chat_kb["keyboard"]] == [
+        ["chat_next", "chat_end"], ["chat_fun", "chat_partner"], ["chat_safety", "chat_more"]]
     tg.sent.clear()
     _UPD_SEQ[0] += 1
     await bot_mod.process_update("telegram", {"update_id": _UPD_SEQ[0], "message": {
         "message_id": 5, "chat": {"id": 9701}, "from": {"id": 9701}, "text": "/start"}})
     kbs = [t_[2] for t_ in tg.sent if t_[2]]
     assert kbs, tg.sent
-    raw = {b["callback_data"] for r in kbs[-1] for b in r}
-    assert f"c:{cid}:chat_icebreaker" in raw and "search" not in raw and "store" not in raw
+    raw = kb_datas(kbs[-1])
+    assert isinstance(kbs[-1], dict) and kbs[-1]["mode"] == "chat"
+    assert "chat_next" in raw and "chat_more" in raw and "search" not in raw and "store" not in raw
+    # «☰ امکانات بیشتر» opens the scoped glass extras
+    tg.sent.clear()
+    _UPD_SEQ[0] += 1
+    await bot_mod.process_update("telegram", {"update_id": _UPD_SEQ[0], "message": {
+        "message_id": 6, "chat": {"id": 9701}, "from": {"id": 9701}, "text": tr("fa", "btn_chat_more")}})
+    glass = [t_[2] for t_ in tg.sent if isinstance(t_[2], list)]
+    assert glass and f"c:{cid}:chat_icebreaker" in kb_datas(glass[-1])
 
 
 @pytest.mark.asyncio
@@ -3700,7 +3780,7 @@ async def test_inchat_wyr_vote_reveals_after_both(adapters):
     tg.sent.clear(); bale.sent.clear()
     await _press("telegram", 9701, f"c:{cid}:chat_wyr")
     card = [t_ for t_ in tg.sent if t_[2] and any(
-        b["callback_data"].startswith("wyr:") for r in t_[2] for b in r)]
+        b["callback_data"].startswith("wyr:") for r in _rows(t_[2]) for b in r)]
     assert card and any("⚖️" in str(t_[1]) for t_ in bale.sent)
     rid = card[-1][2][0][0]["callback_data"].split(":")[1]
     await _press("telegram", 9701, f"wyr:{rid}:0")
@@ -3840,7 +3920,7 @@ async def test_coins_run_out_mid_chat_notifies_both(adapters):
     await svc.drain_coin_events()
     self_msgs = [t_ for t_ in tg.sent if t_[1] == tr("fa", "coins_out_self")]
     assert len(self_msgs) == 1 and _datas(self_msgs[0][2]) == {"m:coins", "chat_end"}
-    assert any(b["callback_data"] == f"c:{cid}:chat_end" for r in self_msgs[0][2] for b in r)
+    assert any(b["callback_data"] == f"c:{cid}:chat_end" for r in _rows(self_msgs[0][2]) for b in r)
     btexts = _texts(bale)
     partner_note = tr("fa", "coins_out_partner")
     assert btexts.index("پیام آخر") < btexts.index(partner_note)  # message first

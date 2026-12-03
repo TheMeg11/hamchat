@@ -104,8 +104,14 @@ def kb(*rows):
     return [list(r) for r in rows]
 
 
-def btn(text: str, data: str) -> dict:
-    return {"text": text, "callback_data": data}
+def btn(text: str, data: str, style: Optional[str] = "auto") -> dict:
+    """Glass (inline) button. ``style`` = primary/success/danger forces a
+    Telegram colour, None forces a plain button, "auto" (default) lets
+    keyboards.auto_style pick one from the action."""
+    b = {"text": text, "callback_data": data}
+    if style != "auto":
+        b["style"] = style
+    return b
 
 
 def back_kb(lang: str, extra_rows=None):
@@ -119,16 +125,89 @@ def adapter(platform: str):
     return RUNTIME.get(f"adapter_{platform}")
 
 
+# ------------------------------------------- v2.11 normal keyboards ------
+_RKB_PENDING = "rkb_pending"
+
+
+def _rkb_key(user: User) -> str:
+    return f"{user.platform}:{user.platform_user_id}"
+
+
+def want_reply_keyboard(user: User, mode: str) -> None:
+    """Remember that the next plain message to this user must (re)install the
+    normal keyboard of ``mode`` (e.g. «home» right after a chat ended)."""
+    from collections import OrderedDict
+    pending = RUNTIME.setdefault(_RKB_PENDING, OrderedDict())
+    pending[_rkb_key(user)] = mode
+    while len(pending) > 10000:
+        pending.pop(next(iter(pending)))
+
+
+def _take_pending_keyboard(user: User) -> Optional[str]:
+    return RUNTIME.get(_RKB_PENDING, {}).pop(_rkb_key(user), None)
+
+
+async def _is_admin_cached(user: User) -> bool:
+    """Admin flag for DISPLAY only (the admin row on the normal keyboard).
+    Cached for a minute so in-chat notices do not query BotAdmin every time;
+    every real permission check still calls _is_admin / get_role."""
+    import time as _time
+    from collections import OrderedDict
+    cache = RUNTIME.setdefault("rkb_admin_cache", OrderedDict())
+    key = _rkb_key(user)
+    hit = cache.get(key)
+    now = _time.monotonic()
+    if hit and now - hit[1] < 60:
+        return hit[0]
+    val = await _is_admin(user)
+    cache[key] = (val, now)
+    while len(cache) > 5000:
+        cache.pop(next(iter(cache)))
+    return val
+
+
+async def reply_keyboard(user: User, mode: str, *, retire: bool = False) -> dict:
+    """Normal (reply) keyboard for ``mode``: home | search | chat | room."""
+    from . import keyboards
+    admin = await _is_admin_cached(user)
+    if mode in ("home", "search"):
+        markup = keyboards.home_keyboard(user.language, searching=(mode == "search"), admin=admin)
+    else:
+        markup = keyboards.chat_keyboard(user.language, friend=(mode == "room"), admin=admin)
+    if retire:
+        markup["retire"] = True
+    return markup
+
+
 async def send(user: User, key: str, keyboard=None, reply_to=None,
-               kind: str = "panel", chat_id: Optional[int] = None, **kw) -> None:
+               kind: str = "panel", chat_id: Optional[int] = None,
+               reply: Optional[str] = None, **kw) -> None:
+    """Send a translated message.
+
+    v2.11: ``reply`` (home/search/chat/room) attaches that normal keyboard to
+    a message without glass buttons. A keyboard switch that is still pending
+    (chat just ended) rides on the next plain message, or — when this message
+    has glass buttons — follows it as a short «main menu below» note.
+    """
     adp = adapter(user.platform)
     if not adp:
         return
+    pending = _take_pending_keyboard(user) if reply is None else None
+    if reply is not None:
+        RUNTIME.get(_RKB_PENDING, {}).pop(_rkb_key(user), None)
+    markup = keyboard
+    if keyboard is None and (reply or pending):
+        markup = await reply_keyboard(user, reply or pending)
+        pending = None
     try:
         from . import panels
         await panels.send(adp, user.platform, user.platform_user_id,
-                          tr(user.language, key, **kw), keyboard=keyboard,
+                          tr(user.language, key, **kw), keyboard=markup,
                           reply_to=reply_to, kind=kind, chat_id=chat_id)
+        if pending:
+            await panels.send(adp, user.platform, user.platform_user_id,
+                              tr(user.language, "kb_home_ready"),
+                              keyboard=await reply_keyboard(user, pending), kind="note")
     except PlatformError as exc:
         # v2.4: 403-class failures mean the user blocked the bot / deactivated
         # their account — isolate them so reminders & broadcasts never retry.
@@ -149,10 +228,13 @@ async def send_controls(user: User, chat_id: int, key: str = "chat_controls_hint
     if keyboard is not None:
         kb_ = keyboard
     else:
+        # v2.11: in-chat notices carry the normal chat keyboard (bottom of the
+        # screen) instead of a fresh copy of the old 11-button glass panel.
         async with session_scope() as s:
             c = await s.get(Chat, chat_id)
             friend = bool(c and (c.kind or "anon") == "friend")
-        kb_ = chat_controls(user.language, friend=friend)
+        kb_ = await reply_keyboard(user, "room" if friend else "chat")
+        RUNTIME.get(_RKB_PENDING, {}).pop(_rkb_key(user), None)
     txt = text if text is not None else tr(user.language, key)
     try:
         from . import panels
@@ -172,6 +254,9 @@ async def retire_controls(user: User, chat_id: int) -> None:
     """After a chat ends, replace its control panel with a search CTA."""
     from . import panels
     RUNTIME.get(_COINS_OUT, {}).pop(f"{chat_id}:{user.id}", None)
+    # v2.11: the bottom-of-screen chat keyboard must turn back into the home
+    # keyboard with the very next message this user gets.
+    want_reply_keyboard(user, "home")
     try:
         await panels.retire_chat(user.platform, user.platform_user_id, chat_id,
                                  search_cta(user.language))
@@ -195,8 +280,8 @@ async def main_menu(user: User) -> None:
     the profile submenu.
     v2.6: while the user is in an active chat, main_menu strictly renders the
     dedicated talk-focused chat control panel instead of out-of-chat clutter."""
-    lang = user.language
     partner_name = "—"
+    lang = user.language
     async with session_scope() as s:
         u = await s.get(User, user.id)
         chatting = await service.active_chat_for(s, u.id)
@@ -210,39 +295,36 @@ async def main_menu(user: User) -> None:
         else:
             queued = (await s.execute(select(QueueEntry).where(
                 QueueEntry.user_id == u.id))).scalar_one_or_none()
-    is_adm = await _is_admin(user)
     if chatting:
+        # v2.11: the chat menu lives on the normal keyboard (bottom of the
+        # screen); «☰ امکانات بیشتر» opens the coloured glass extras.
         friend = (chatting.kind or "anon") == "friend"
-        ctrl_rows = chat_controls(lang, friend=friend)
-        if is_adm:
-            ctrl_rows = list(ctrl_rows) + [[btn(tr(lang, "btn_admin"), "admin_open")]]
         await send_controls(
             user,
             chatting.id,
             text=tr(lang, "friend_room_panel_title" if friend else "in_chat_panel_title",
                     name=partner_name),
-            keyboard=ctrl_rows,
         )
         return
-    rows = []
-    if queued:
-        rows.append([btn(tr(lang, "btn_stop_search"), "stop_search")])
-    else:
-        rows.append([btn(tr(lang, "btn_search"), "search")])
-    # v2.9: games hub — invite friends to any in-chat game via a one-time link
-    rows.append([btn(tr(lang, "btn_games_hub"), "gh:home")])
-    rows.append([btn(tr(lang, "btn_profile"), "profile"), btn(tr(lang, "btn_friends"), "friends_list")])
-    rows.append([btn(tr(lang, "btn_anon_link"), "anon_link"),
-                 btn(tr(lang, "btn_direct_msg"), "direct_msg")])
-    # v2.4: friends list lives in the main menu
-    from .commerce import local
-    rows.append([btn(local(user,"🛍 فروشگاه و VIP","🛍 Shop & VIP","🛍 Магазин и VIP"), "store")])
-    rows.append([btn(tr(lang, "btn_coins"), "wallet"),
-                 btn(tr(lang, "btn_rewards"), "rewards")])
-    rows.append([btn(tr(lang, "btn_help"), "help")])
-    if is_adm:
-        rows.append([btn(tr(lang, "btn_admin"), "admin_open")])
-    await send(user, "main_menu", keyboard=kb(*rows), kind="panel", chat_id=None)
+    # v2.11: home menu = normal keyboard (accessibility); secondary features
+    # moved to «☰ بیشتر». The message also retires the last glass panel.
+    await send(user, "main_menu", keyboard=await reply_keyboard(
+        user, "search" if queued else "home", retire=True), kind="panel", chat_id=None)
+
+
+def home_more_rows(lang: str):
+    """«☰ بیشتر» glass panel of the home menu (v2.11)."""
+    return kb(
+        [btn(tr(lang, "btn_coins"), "wallet"), btn(tr(lang, "btn_help"), "help")],
+        [btn(tr(lang, "btn_anon_link"), "anon_link")],
+        [btn(tr(lang, "btn_direct_msg"), "direct_msg")],
+        [btn(tr(lang, "btn_language"), "language")],
+        [btn(tr(lang, "btn_back"), "back_home")],
+    )
+
+
+async def show_home_more(user: User) -> None:
+    await send(user, "home_more_title", keyboard=home_more_rows(user.language))
 
 
 async def show_rewards(user: User) -> None:
@@ -353,42 +435,55 @@ async def deliver_friend_message(user: User, target_id: Optional[int], text: str
 
 
 def chat_controls(lang: str, friend: bool = False):
-    """Talk-focused active-chat inline panel (v2.6):
-    Row 1: Icebreaker topic | Would-you-rather 2-way dilemma
-    Row 2: 2-player games   | Gift to partner
-    Row 3: 💞 Compatibility test (v2.9)
-    Row 4: Partner card     | Add to friends
-    Row 5: Next partner     | End chat
-    Row 6: Report / Block   | Coins & quick perks
+    """«☰ امکانات بیشتر» glass panel of an active chat (v2.11).
 
-    v2.9 friend rooms (private game rooms) have no «next partner» and no coin
-    tools — everything there is free; «پایان اتاق بازی» closes the room.
+    The always-needed actions (next / end / games / partner card / report)
+    moved to the normal keyboard at the bottom of the screen, so this coloured
+    panel only holds the extras:
+    Row 1: Icebreaker topic | Would-you-rather dilemma
+    Row 2: 💞 Compatibility test | Gift to partner
+    Row 3: Add to friends | Coins & quick perks
+    Row 4: back to the chat
+
+    v2.9 friend rooms have no coin tools (everything is free there) and keep
+    report/block here because their normal keyboard has no safety button.
     """
     if friend:
         return kb(
-            [btn(tr(lang, "btn_chat_compat"), "chat_compat"),
-             btn(tr(lang, "btn_chat_games"), "chat_fun")],
             [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
              btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
-            [btn(tr(lang, "btn_chat_partner"), "chat_partner"),
-             btn(tr(lang, "btn_add_friend"), "chat_addfriend")],
-            [btn(tr(lang, "btn_chat_safety"), "chat_safety"),
+            [btn(tr(lang, "btn_add_friend"), "chat_addfriend"),
              btn(tr(lang, "btn_gift"), "chat_gift")],
-            [btn(tr(lang, "btn_room_end"), "chat_end")],
+            [btn(tr(lang, "btn_chat_safety"), "chat_safety")],
         )
     return kb(
         [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
          btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
-        [btn(tr(lang, "btn_chat_games"), "chat_fun"),
+        [btn(tr(lang, "btn_chat_compat"), "chat_compat"),
          btn(tr(lang, "btn_gift"), "chat_gift")],
-        [btn(tr(lang, "btn_chat_compat"), "chat_compat")],
-        [btn(tr(lang, "btn_chat_partner"), "chat_partner"),
-         btn(tr(lang, "btn_add_friend"), "chat_addfriend")],
-        [btn(tr(lang, "btn_next"), "chat_next"),
-         btn(tr(lang, "btn_end"), "chat_end")],
-        [btn(tr(lang, "btn_chat_safety"), "chat_safety"),
+        [btn(tr(lang, "btn_add_friend"), "chat_addfriend"),
          btn(tr(lang, "btn_chat_tools"), "chat_tools")],
     )
+
+
+def match_card_rows(lang: str, friend: bool, chat_id: int, likes: int, liked: bool):
+    """Glass buttons under the match card (v2.11): like + next/end/report.
+    Friend rooms have no «next partner»."""
+    rows = [[like_button(chat_id, likes, liked, match=True)]]
+    if friend:
+        rows.append([btn(tr(lang, "btn_room_end"), "chat_end")])
+    else:
+        rows.append([btn(tr(lang, "btn_next"), "chat_next"),
+                     btn(tr(lang, "btn_end"), "chat_end"),
+                     btn(tr(lang, "btn_report"), "chat_report")])
+    return rows
+
+
+def like_button(chat_id: int, likes: int, liked: bool, match: bool = False) -> dict:
+    """🤍 n = you have not liked this person yet, ❤️ n = you liked them.
+    ``match`` marks the button of the match card (which also carries
+    next/end/report), so a tap can redraw that whole row."""
+    return btn(f"{'❤️' if liked else '🤍'} {likes}", f"lk:{chat_id}" + (":m" if match else ""))
 
 
 CHAT_ICEBREAKERS = (
@@ -655,7 +750,50 @@ async def chat_partner_flow(user: User) -> None:
             level=lvl, bio=bio, msgs=chat.message_count or 0, mins=mins,
         )
         cid = chat.id
-    await send_controls(user, cid, text=card)
+        # v2.11: like button right under the partner's details
+        likes = await service.like_count(s, partner.id)
+        liked = await service.has_liked(s, u.id, partner.id)
+    await send_controls(user, cid, text=card, keyboard=[[like_button(cid, likes, liked)]])
+
+
+async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
+                           callback_id: Optional[str] = None, on_match_card: bool = False) -> None:
+    """❤️/🤍 on a partner card (v2.11). Works for the chat the card belongs to
+    (also up to a day after it ended); updates the button in place and tells
+    the liked person — once per pair — that someone liked their profile."""
+    adp = adapter(user.platform)
+    liked_now, count, first, target, active = None, 0, False, None, False
+    async with session_scope() as s:
+        chat = await s.get(Chat, chat_id)
+        if chat and user.id in (chat.user_a_id, chat.user_b_id):
+            active = chat.status == "active"
+            fresh = active or not chat.ended_at or utcnow() - chat.ended_at <= timedelta(days=1)
+            target = await s.get(User, chat.user_b_id if chat.user_a_id == user.id else chat.user_a_id)
+            if target is not None and target.status == "active" and fresh:
+                liked_now, count, first = await service.toggle_like(s, user.id, target.id)
+        friend = bool(chat and (chat.kind or "anon") == "friend")
+    if adp and callback_id:
+        note = ("like_unavailable" if liked_now is None
+                else "like_done" if liked_now else "like_undone")
+        try:
+            await adp.answer_callback(callback_id, tr(user.language, note))
+        except PlatformError:
+            pass
+    if liked_now is None:
+        return
+    if adp and message_id:
+        if on_match_card and active:
+            rows = match_card_rows(user.language, friend, chat_id, count, liked_now)
+            rows = [[{**b, "callback_data": f"c:{chat_id}:" + b["callback_data"]}
+                     if b["callback_data"].startswith("chat_") else b for b in row] for row in rows]
+        else:
+            rows = [[like_button(chat_id, count, liked_now, match=on_match_card)]]
+        try:
+            await adp.edit_reply_markup(user.platform_user_id, message_id, rows)
+        except PlatformError as exc:
+            log.debug("like button edit failed: %s", exc)
+    if liked_now and first and target is not None:
+        await send(target, "like_received", count=count)
 
 
 async def chat_safety_flow(user: User) -> None:
@@ -1473,8 +1611,7 @@ async def _enqueue(user: User, gender_filter: str) -> None:
         u = await s.get(User, user.id)
         if not await service.enqueue(s, u, gender_filter):
             return
-    await send(user, "searching", keyboard=kb(
-        [btn(tr(user.language, "btn_stop_search"), "stop_search")]))
+    await send(user, "searching", reply="search")
     await run_match_cycle()
     # item 15: invite recently-active users to fill the queue
     await invite_recently_active(user)
@@ -1536,13 +1673,7 @@ async def run_match_cycle() -> None:
             from .commerce import profile_card
             async with session_scope() as card_session:
                 card = await profile_card(card_session, me, other, card)
-            adp = adapter(me.platform)
-            try:
-                if other.photo_file_id and other.platform == me.platform and adp:
-                    await adp.send_media(me.platform_user_id, "photo", other.photo_file_id, caption=card)
-                delivered.append(await send_controls(me, chat_id, text=card))
-            except PlatformError:
-                delivered.append(False)
+            delivered.append(await send_match_card(me, other, chat_id, card))
         if all(delivered):
             continue
         # Never leave someone paying for an unreachable partner.
@@ -1564,6 +1695,51 @@ async def run_match_cycle() -> None:
             if delivered[index]:
                 await retire_controls(user,chat_id)
                 await send(user,"partner_left",keyboard=search_cta(user.language))
+
+
+async def send_match_card(me: User, other: User, chat_id: int, card: str,
+                          friend: bool = False) -> bool:
+    """v2.11 match delivery (two messages):
+
+    1. a short «partner found» note that installs the normal chat keyboard at
+       the bottom of the screen;
+    2. the partner card (with the photo when it can be shown) carrying the
+       glass row: ❤️/🤍 like, ⏭ next, 🚪 end, 🚩 report — the buttons the user
+       wanted to keep as coloured glass buttons under the match message.
+    Returns False when the person could not be reached at all.
+    """
+    from . import panels
+    adp = adapter(me.platform)
+    if not adp:
+        return False
+    if not await send_controls(me, chat_id, text=tr(
+            me.language, "room_kb_ready" if friend else "chat_kb_ready", name=other.display_name)):
+        return False
+    async with session_scope() as s:
+        likes = await service.like_count(s, other.id)
+        liked = await service.has_liked(s, me.id, other.id)
+    rows = match_card_rows(me.language, friend, chat_id, likes, liked)
+    scoped = [[{**b, "callback_data": f"c:{chat_id}:" + b["callback_data"]}
+               if b["callback_data"].startswith("chat_") else b for b in row] for row in rows]
+    try:
+        if other.photo_file_id and other.platform == me.platform and len(card) <= 1024:
+            try:
+                res = await adp.send_media(me.platform_user_id, "photo", other.photo_file_id,
+                                           caption=card, keyboard=scoped)
+                panels._register(adp, me.platform, me.platform_user_id, res, "chat", chat_id)
+                return True
+            except PlatformError as exc:
+                if exc.error_code == 403:
+                    raise
+                log.info("match photo card failed, falling back to text: %s", exc)
+        await panels.send(adp, me.platform, me.platform_user_id, card, keyboard=rows,
+                          kind="chat", chat_id=chat_id)
+        return True
+    except PlatformError as exc:
+        if exc.error_code in (400, 403):
+            await growth.mark_bot_blocked(me.id, me.platform, str(exc))
+        log.warning("match card send failed to %s/%s: %s", me.platform, me.public_id, exc)
+        return False
 
 
 async def do_next(user: User) -> None:
@@ -1596,7 +1772,7 @@ async def do_next(user: User) -> None:
     if partner:
         await retire_controls(partner,ended_id)
         await send(partner,"partner_left",keyboard=ended_cta(partner.language,ended_id))
-    await send(user,"searching",keyboard=kb([btn(tr(user.language,"btn_stop_search"),"stop_search")]))
+    await send(user,"searching",reply="search")
     await run_match_cycle()
     await invite_recently_active(user)
 
@@ -1675,9 +1851,9 @@ async def do_block(user: User) -> None:
         s.add(Block(blocker_id=u.id, blocked_id=partner.id))
         ended_id = chat.id
         await service.end_chat(s, chat, "left", u.id)
-        await send(partner, "blocked_by_partner", keyboard=search_cta(partner.language))
         await retire_controls(u, ended_id)
         await retire_controls(partner, ended_id)
+        await send(partner, "blocked_by_partner", keyboard=search_cta(partner.language))
     await send(user, "block_done")
     await main_menu(user)
 
@@ -1736,10 +1912,13 @@ async def show_profile(user: User) -> None:
     async with session_scope() as s:
         u = await s.get(User, user.id)
         coins = u.coin_balance
+        likes = await service.like_count(s, user.id)
     # v2.4 light gamification: stats + level badge inside the profile card
     stats = tr(lang, "profile_stats", chats=user.total_chats,
                messages=user.total_messages,
                level=tr(lang, level_key(user.total_chats)))
+    # v2.11: likes received from chat partners
+    stats += "\n" + tr(lang, "profile_likes_line", count=likes)
     rows = [
         [btn(tr(lang, "btn_edit_name"), "edit_name"),
          btn(tr(lang, "btn_edit_age"), "edit_age")],
@@ -2308,6 +2487,20 @@ async def handle_message(platform: str, msg: dict) -> None:
             await growth.restore_from_blocklist(user.id)
             user.bot_blocked = False
 
+        # --- v2.11: normal-keyboard buttons ---
+        # A tap on a bottom-of-screen button arrives as plain text. It is a
+        # command for the bot — never relayed to the partner, never stored as
+        # a name/bio/amount — and it abandons any half-finished input step.
+        from . import keyboards
+        rk_action = keyboards.action_for(msg.get("text") or "") if not _is_forward(msg) else None
+        if (rk_action and user.status == "active" and user.accepted_rules_at
+                and not needs_registration(user)):
+            if user.state:
+                user.state = None
+            await s.commit()
+            await dispatch_keyboard_action(platform, user, from_u, rk_action)
+            return
+
         # --- registration FSM ---
         state = user.state or {}
         step = state.get("step")
@@ -2375,7 +2568,7 @@ async def handle_message(platform: str, msg: dict) -> None:
         # --- admin chat flows ---
         if step and str(step).startswith("adm"):
             from .bot_admin import admin_text_flow
-            if await admin_text_flow(user, text):
+            if await admin_text_flow(user, text, msg):
                 return
         # v2.5 UX: every text-entry step can be abandoned with «لغو» / cancel.
         if step in TEXT_ENTRY_STEPS and text.strip().lower() in CANCEL_WORDS:
@@ -2767,6 +2960,31 @@ async def handle_message(platform: str, msg: dict) -> None:
             await notify_coins_out(user, partner, cid)
 
 
+def _is_forward(msg: dict) -> bool:
+    return bool(msg.get("forward_origin") or msg.get("forward_from") or msg.get("forward_from_chat")
+                or msg.get("forward_sender_name") or msg.get("forward_date"))
+
+
+async def dispatch_keyboard_action(platform: str, user: User, from_u: dict, action: str) -> None:
+    """Run the bot action of a normal-keyboard button (v2.11).
+
+    The keyboard on the user's screen can be out of date (the partner ended
+    the chat a second ago, the bot restarted, an old phone kept the keyboard
+    …). A chat button outside a chat — or a home button inside a chat —
+    therefore re-renders the correct menu + keyboard instead of doing
+    something surprising."""
+    from . import keyboards
+    async with session_scope() as s:
+        in_chat = await service.active_chat_for(s, user.id) is not None
+    if (action in keyboards.CHAT_ACTIONS and not in_chat) or \
+            (action in keyboards.HOME_ACTIONS and in_chat):
+        await main_menu(user)
+        return
+    await handle_callback(platform, {"id": None, "from": from_u,
+                                     "message": {"chat": {"id": from_u.get("id")}},
+                                     "data": action})
+
+
 def partner_unreachable_error(exc: PlatformError) -> bool:
     """403 / «chat not found» / «deactivated»: the partner can never receive."""
     desc = (exc.description or "").lower()
@@ -2847,10 +3065,13 @@ async def handle_callback(platform: str, query: dict) -> None:
     from_u = query.get("from", {})
     msg = query.get("message") or {}
     chat_id = msg.get("chat", {}).get("id")
-    try:
-        await adp.answer_callback(query["id"])
-    except PlatformError:
-        pass
+    # v2.11: normal-keyboard taps are dispatched here without a callback id;
+    # like taps answer themselves (with a ❤️ toast) further down.
+    if query.get("id") and not data.startswith("lk:"):
+        try:
+            await adp.answer_callback(query["id"])
+        except PlatformError:
+            pass
     async with session_scope() as s:
         res = await s.execute(select(User).where(
             User.platform == platform, User.platform_user_id == str(from_u.get("id", ""))))
@@ -2899,6 +3120,20 @@ async def handle_callback(platform: str, query: dict) -> None:
         app_cfg = await service.get_setting(s, "app")
         if app_cfg.get("maintenanceMode") and not await _is_admin(user):
             await send(user, "maintenance")
+            return
+        if data.startswith("lk:"):
+            # v2.11: ❤️/🤍 like on a partner card — lk:<chat_id>[:m]
+            parts = data.split(":")
+            if user.status != "active" or len(parts) not in (2, 3) or not parts[1].isdigit():
+                if query.get("id"):
+                    try:
+                        await adp.answer_callback(query["id"])
+                    except PlatformError:
+                        pass
+                return
+            await s.commit()
+            await toggle_like_flow(user, int(parts[1]), msg.get("message_id"),
+                                   query.get("id"), on_match_card=(parts[-1] == "m"))
             return
         if data.startswith(("gh:", "gi:")):
             if user.status != "active":
@@ -3184,6 +3419,10 @@ async def handle_callback(platform: str, query: dict) -> None:
         if data == "help":
             await send(user, "help_body", keyboard=back_kb(user.language))
             return
+        if data == "home_more":
+            await s.commit()
+            await show_home_more(user)
+            return
         if data == "admin_open":
             await s.commit()
             from .bot_admin import admin_entry
@@ -3234,7 +3473,7 @@ async def handle_callback(platform: str, query: dict) -> None:
         # re-queue the user into the search).
         if data in ("chat_next", "chat_block", "chat_report", "chat_gift",
                     "chat_addfriend", "chat_icebreaker", "chat_wyr", "chat_compat",
-                    "chat_partner", "chat_safety", "chat_tools"):
+                    "chat_partner", "chat_safety", "chat_tools", "chat_more"):
             chat_now = await service.active_chat_for(s, user.id)
             if not chat_now:
                 await s.commit()
@@ -3260,6 +3499,14 @@ async def handle_callback(platform: str, query: dict) -> None:
         if data == "chat_tools":
             await s.commit()
             await chat_tools_flow(user)
+            return
+        if data == "chat_more":
+            # v2.11: «☰ امکانات بیشتر» — coloured glass extras of the chat
+            chat_now = await service.active_chat_for(s, user.id)
+            await s.commit()
+            await send_controls(user, chat_now.id, key="chat_more_title",
+                                keyboard=chat_controls(user.language,
+                                                       friend=(chat_now.kind or "anon") == "friend"))
             return
         if data == "chat_next":
             await s.commit()
@@ -3341,6 +3588,8 @@ async def process_update(platform: str, upd: dict) -> None:
             ProcessedUpdate.platform == platform, ProcessedUpdate.update_id == uid))).scalar_one_or_none()
         if exists:
             return
+    from . import panels
+    scope_token = panels.begin_scope()
     try:
         if "message" in upd and upd["message"]:
             msg = upd["message"]
@@ -3366,7 +3615,9 @@ async def process_update(platform: str, upd: dict) -> None:
             await handle_pre_checkout(platform, upd["pre_checkout_query"])
     except Exception:
         log.exception("update processing failed (%s)", platform)
+        await panels.drain(token=scope_token)
         raise
+    await panels.drain(token=scope_token)
     async with session_scope() as s:
         from .db import ProcessedUpdate
         s.add(ProcessedUpdate(platform=platform, update_id=uid))

@@ -407,3 +407,57 @@ async def test_commerce_upgrade_from_existing_hardening_schema():
             await s.execute(text("SELECT count(*) FROM schema_migrations"))
         ).scalar_one()
         assert versions == 2
+
+
+async def test_v211_shared_lane_claims_are_exclusive_and_ordered_per_actor(monkeypatch):
+    """Many shared-lane workers on real Postgres: every update runs exactly
+    once, one actor's updates never overlap, different actors overlap."""
+    from app import bot, inbox
+    seen, running, overlap = [], {}, [0]
+
+    async def fake_process(platform, payload):
+        actor = payload["message"]["from"]["id"]
+        assert not running.get(actor), "two updates of one actor ran at once"
+        running[actor] = True
+        overlap[0] = max(overlap[0], sum(running.values()))
+        await asyncio.sleep(0.02)
+        seen.append((actor, payload["update_id"]))
+        running[actor] = False
+    monkeypatch.setattr(bot, "process_update", fake_process)
+    uid = 50000
+    for k in range(4):
+        for actor in range(1, 7):
+            uid += 1
+            await inbox.enqueue("telegram", {"update_id": uid, "message": {
+                "message_id": uid, "chat": {"id": actor}, "from": {"id": actor}, "text": str(k)}})
+    workers = [asyncio.create_task(inbox.worker(None)) for _ in range(8)]
+    try:
+        for _ in range(400):
+            if len(seen) == 24:
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        for w in workers:
+            w.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+    assert len(seen) == 24 and len({u for _, u in seen}) == 24
+    for actor in range(1, 7):
+        ids = [u for a, u in seen if a == actor]
+        assert ids == sorted(ids)
+    assert overlap[0] >= 2
+
+
+async def test_v211_concurrent_like_double_tap_keeps_one_row():
+    a, b = await person("71"), await person("72")
+
+    async def tap():
+        async with db.session_scope() as s:
+            return await service.toggle_like(s, a.id, b.id)
+    results = await asyncio.gather(tap(), tap(), return_exceptions=True)
+    assert not [r for r in results if isinstance(r, Exception)], results
+    async with db.session_scope() as s:
+        rows = (await s.execute(select(db.ProfileLike))).scalars().all()
+        assert len(rows) == 1
+        # two toggles → the pair is either liked or not, never counted twice
+        assert await service.like_count(s, b.id) in (0, 1)
+    assert sum(1 for r in results if r[2]) == 1        # «someone liked you» at most once

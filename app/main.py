@@ -406,12 +406,12 @@ async def enforce_idle_timeout() -> None:
                 if user:
                     notices.append((user,chat.id,(chat.kind or "anon") == "friend"))
     for user,cid,friend in notices:
+        await bot_mod.retire_controls(user,cid)   # v2.11: first → home keyboard follows
         if friend:
             await bot_mod.send(user, "friend_room_idle", keyboard=bot_mod.kb(
                 [bot_mod.btn(bot_mod.tr(user.language, "btn_games_hub"), "gh:home")]))
         else:
             await bot_mod.send(user, "chat_idle_timeout", keyboard=bot_mod.search_cta(user.language))
-        await bot_mod.retire_controls(user,cid)
 
 
 async def run_match_tick() -> None:
@@ -455,6 +455,7 @@ async def process_broadcasts() -> None:
 
 async def _run_broadcast(bid: int, active: set) -> None:
     from . import bot as bot_mod
+    media_cache: dict = {}   # v2.11: cross-platform file ids / bytes of this campaign
     try:
         while not RUNTIME.get("restore_in_progress"):
             async with session_scope() as s:
@@ -466,6 +467,8 @@ async def _run_broadcast(bid: int, active: set) -> None:
                     camp.status = "completed"
                     return
                 message,rate = camp.message,max(1,min(camp.rate_limit_per_sec,25))
+                content = dict(camp.content or {})
+                mode = camp.forward_mode or "copy"
                 delivered,failed,cursor = camp.delivered_count,camp.failed_count,camp.last_user_id
             for user in targets:
                 if RUNTIME.get("restore_in_progress"):
@@ -474,7 +477,14 @@ async def _run_broadcast(bid: int, active: set) -> None:
                 try:
                     if adp is None:
                         raise PlatformError("sendMessage",503,"adapter unavailable")
-                    await adp.send_message(user.platform_user_id,message)
+                    if content.get("type"):
+                        # v2.11: media / forwarded broadcast
+                        from . import broadcast_media
+                        await broadcast_media.deliver(adp, user.platform, user.platform_user_id,
+                                                      content, mode, media_cache)
+                    else:
+                        # bulk lane: live chats keep part of the send budget
+                        await adp.send_message(user.platform_user_id,message,bulk=True)
                     delivered += 1
                 except PlatformError as exc:
                     failed += 1
@@ -558,9 +568,18 @@ async def polling_task(platform: str) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_app()
-    from .inbox import worker
+    from .inbox import checkout_lane, concurrency, rebalance, worker
+    try:
+        moved = await rebalance()
+        if moved:
+            log.info("inbox: %s queued updates moved to the shared lane", moved)
+    except Exception:
+        log.exception("inbox rebalance failed")
     tasks = [asyncio.create_task(scheduler_loop())]
-    tasks.extend(asyncio.create_task(worker(i)) for i in range(max(1, settings.update_workers) + 1))
+    # v2.11: N shared workers (parallel across people, ordered per person)
+    # + the dedicated pre-checkout lane (payments must answer within 10 s).
+    tasks.extend(asyncio.create_task(worker(None)) for _ in range(concurrency()))
+    tasks.append(asyncio.create_task(worker(checkout_lane())))
     for plat in ("telegram", "bale"):
         if RUNTIME.get(f"adapter_{plat}") and not RUNTIME.get(f"webhook_set_{plat}"):
             tasks.append(asyncio.create_task(polling_task(plat)))

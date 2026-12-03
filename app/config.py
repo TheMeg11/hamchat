@@ -46,7 +46,11 @@ class Settings(BaseSettings):
     restore_max_bytes: int = 64 * 1024 * 1024
     restore_expanded_max_bytes: int = 32 * 1024 * 1024
     backup_max_bytes: int = 64 * 1024 * 1024
-    update_workers: int = 2
+    update_workers: int = 2           # hash partitions (keep stable while rows are queued)
+    # v2.11 (speed): parallel update workers sharing those partitions. Updates
+    # of ONE person still run strictly in order; different people no longer
+    # wait behind each other (before: only 2 lanes for everybody).
+    update_concurrency: int = 12
     update_max_attempts: int = 8
 
     @property

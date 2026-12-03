@@ -51,8 +51,17 @@ class Persona:
         return [t for t, _ in self.inbox()]
 
     def last_kb(self):
+        """Last keyboard of either kind (v2.11: glass list or normal-keyboard dict)."""
+        kbs = [k for _, k in self.inbox() if isinstance(k, (list, dict)) and k]
+        return kbs[-1] if kbs else []
+
+    def last_glass(self):
         kbs = [k for _, k in self.inbox() if isinstance(k, list) and k]
         return kbs[-1] if kbs else []
+
+    def last_reply_kb(self):
+        kbs = [k for _, k in self.inbox() if isinstance(k, dict) and k.get("keyboard")]
+        return kbs[-1] if kbs else {}
 
     def got(self, key: str, lang: str = "fa") -> bool:
         return tr(lang, key) in self.texts()
@@ -139,6 +148,9 @@ async def pair(adapters_, a: Persona, b: Persona) -> int:
 
 def datas(kb) -> set:
     out = set()
+    if isinstance(kb, dict):    # v2.11 normal keyboard: label -> bot action
+        from app import keyboards
+        return {keyboards.action_for(lbl) or lbl for row in kb.get("keyboard") or [] for lbl in row}
     for row in kb or []:
         for b in row:
             d = b.get("callback_data", "")

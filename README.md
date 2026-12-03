@@ -31,6 +31,15 @@ See [features, pricing defaults, consent, recovery and test evidence](docs/MONET
 - **Admin:** web screen «درآمد دعوت و برداشت‌ها» (`withdrawals.manage`) lists requests, reveals the full destination on demand (audited) and marks requests paid (optional tracking code) or rejected (reason required; the amount returns to the user). Both settings can be edited in the web economy screen and the bot economy panel, with bounds.
 - **Message export:** owner-level transcript access (`chats.view_all`) can download all stored messages of a user (both sides, chat id, partner public id, Tehran timestamps) as UTF-8 txt. In the bot it is the «📥 دریافت پیام‌ها» button after a user search; in the web panel it is in the user dossier. Every export writes a `users.messages_exported` audit row.
 
+## Speed, normal keyboards, likes and media broadcast (2026-12-03, v2.11)
+
+- **Speed:** updates are claimed from one shared lane by `UPDATE_CONCURRENCY` workers (default 12, capped at 4 on SQLite) plus the checkout lane. One person's updates still run strictly in order; different people run in parallel. The per-chat send throttle is now a burst budget (3 sends per second per chat) instead of a fixed 0.5 s gap. Keyboard clean-ups never wait for that budget. Broadcasts may use only 60% of the global send budget. Keyboard stripping runs in the background and is awaited per update only. The PostgreSQL pool raises itself to `2 × UPDATE_CONCURRENCY + 4`, and `inbox.rebalance()` fixes rows left over from an older `UPDATE_WORKERS` value at startup. In a local benchmark (10 cross-platform pairs, 5-message bursts, 60 ms API latency) average delivery went from 2.2 s to 1.3 s and p95 from 4.2 s to 1.9 s.
+- **Normal keyboards (`app/keyboards.py`):** home and chat menus are bottom-of-screen reply keyboards. Home: start chat / play with friends | friends / profile | coins & shop / free coins | ☰ more (anon link, direct message, help, language). Chat: next | end / games & fun | partner card / report-block | ☰ more options (glass: icebreaker, would-you-rather, compatibility, gift, add friend, coins). A tap arrives as text and is intercepted before the relay: it is never sent to the partner, it cancels a half-finished input step, and a stale button re-renders the correct menu. Forwarded messages are never intercepted.
+- **Coloured glass buttons:** inline buttons get Telegram Bot API 9.4 `style` from their action (blue = main action, green = buy/confirm/gift, red = end/report/block). Bale receives the same buttons without colours, and a minimal reply keyboard (`keyboard` + `resize_keyboard`).
+- **Match card:** the «partner found» message has ❤️/🤍 like + next / end / report glass buttons (friend rooms: like + leave).
+- **Likes:** one like per person per person, can be withdrawn (`profile_likes`). The liker stays anonymous. The liked person is told once per pair, and the total is shown on their own profile. Cards can be liked during the chat and up to one day after it ended.
+- **Media / forwarded broadcast (bot admin panel):** any single text, photo, video, GIF, voice, music or file with caption. A forwarded message asks whether to forward it with its source (same-platform users get a real forward; other-platform users get a copy with «↪️ فوروارد از: …») or send it without attribution. Cross-platform media is downloaded once and uploaded once per campaign, then reused by file id. If the source of a forward is deleted mid-campaign, the rest get labelled copies. Albums and web-panel uploads are not supported.
+
 ## Local start
 
 ```sh
@@ -71,6 +80,7 @@ Frontend editable recovered sources live in `frontend/`; checked-in deployable o
 - `app/inbox.py`, `orders.py`, `limits.py`, `http_limits.py`: durable ingress, payment validation and resource limits.
 - `app/db.py`, `migrations.py`, `service.py`: models, versioned forward migrations, atomic economy and matching.
 - `app/bot.py`, `bot_admin.py`, `panels.py`, `i18n.py`: bot flows, roles, chat-bound controls, translations.
+- `app/keyboards.py`, `broadcast_media.py`: normal/glass keyboard building (colours per platform), media and forwarded broadcasts.
 - `app/backup.py`, `uploads.py`, `security.py`: backup/restore, temporary uploads, password/session cryptography.
 - `app/webadmin.py`, `telemetry.py`: authorized panel API and measured monitoring.
 - `tests/`: baseline, security/UX/failure regressions and real PostgreSQL concurrency tests.

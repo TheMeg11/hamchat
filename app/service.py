@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlalchemy import delete, func, select, update, or_
+from sqlalchemy.exc import IntegrityError
 
 from . import db
 from .db import (AdminNotification, AllowlistPhrase, Appeal, AppSetting, AuditLog,
@@ -871,6 +872,8 @@ async def delete_account(session, user: User) -> None:
         (db.AnonThread.owner_id == uid) | (db.AnonThread.sender_id == uid)))
     await session.execute(delete(db.Friend).where(
         (db.Friend.user_id == uid) | (db.Friend.friend_id == uid)))
+    await session.execute(delete(db.ProfileLike).where(
+        (db.ProfileLike.liker_id == uid) | (db.ProfileLike.liked_id == uid)))
     await session.execute(delete(Block).where(
         (Block.blocker_id == uid) | (Block.blocked_id == uid)))
     await session.execute(delete(RecentPair).where(
@@ -1039,3 +1042,45 @@ async def seed(session) -> None:
         if not (await session.execute(select(AllowlistPhrase).where(
                 AllowlistPhrase.phrase == phrase))).scalar_one_or_none():
             session.add(AllowlistPhrase(phrase=phrase, note="جلوگیری از مثبت کاذب", added_by="system"))
+
+
+# ------------------------------------------------------------ v2.11 likes ----
+async def like_count(session, user_id: int) -> int:
+    return int((await session.execute(select(func.count(db.ProfileLike.id)).where(
+        db.ProfileLike.liked_id == user_id, db.ProfileLike.active.is_(True)))).scalar_one() or 0)
+
+
+async def has_liked(session, liker_id: int, liked_id: int) -> bool:
+    return (await session.execute(select(db.ProfileLike.id).where(
+        db.ProfileLike.liker_id == liker_id, db.ProfileLike.liked_id == liked_id,
+        db.ProfileLike.active.is_(True)))).first() is not None
+
+
+async def toggle_like(session, liker_id: int, liked_id: int) -> tuple[bool, int, bool]:
+    """Flip liker's like on liked. Returns (liked_now, new_count, first_time).
+    ``first_time`` is True only when the pair never existed before — the
+    «someone liked you» notice is sent once per pair, not on every toggle."""
+    if liker_id == liked_id:
+        return False, await like_count(session, liked_id), False
+    row = (await session.execute(select(db.ProfileLike).where(
+        db.ProfileLike.liker_id == liker_id, db.ProfileLike.liked_id == liked_id)
+        .with_for_update())).scalar_one_or_none()
+    first = False
+    if row is None:
+        first = True
+        try:
+            async with session.begin_nested():
+                row = db.ProfileLike(liker_id=liker_id, liked_id=liked_id, active=True)
+                session.add(row)
+                await session.flush()
+        except IntegrityError:   # double tap raced another worker
+            first = False
+            row = (await session.execute(select(db.ProfileLike).where(
+                db.ProfileLike.liker_id == liker_id,
+                db.ProfileLike.liked_id == liked_id))).scalar_one()
+            row.active = not row.active
+    else:
+        row.active = not row.active
+    row.updated_at = utcnow()
+    await session.flush()
+    return bool(row.active), await like_count(session, liked_id), first
