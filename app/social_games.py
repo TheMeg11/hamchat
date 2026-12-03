@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 import secrets
-from sqlalchemy import select
+from sqlalchemy import select, update
 from . import db, service, commerce
 from .config import RUNTIME
 from .platform import PlatformError
@@ -17,11 +17,54 @@ LINES = (
     (0, 4, 8),
     (2, 4, 6),
 )
+GAME_KINDS = ("ttt", "coop", "compat")
+PAID_KINDS = ("ttt", "coop")  # host trial / VIP gating — anonymous chats only
+COMPAT_ROUND = 5
 PUZZLES = (("۲ + ۳", "2 + 3", 5), ("۳ × ۲", "3 × 2", 6), ("۸ − ۴", "8 - 4", 4))
 
 
+def _new_data(kind):
+    if kind == "compat":
+        from .compat_questions import QUESTIONS
+        ids = secrets.SystemRandom().sample(range(len(QUESTIONS)), COMPAT_ROUND)
+        return {"qs": ids, "ans": {}}
+    return {"board": ".........", "round": 0}
+
+
+def is_free(chat, kind):
+    """v2.9: friend rooms play everything free; the compatibility test is
+    free everywhere. Only ttt/coop in anonymous chats keep the host trial."""
+    return kind not in PAID_KINDS or (getattr(chat, "kind", None) or "anon") == "friend"
+
+
+async def start_now(chat_id, host_id, kind):
+    """Friend rooms: the guest already consented by opening the invite, so the
+    chosen game starts immediately (no extra accept step, never charged)."""
+    if kind not in GAME_KINDS:
+        raise commerce.ShopError("NOT_FOUND")
+    async with db.session_scope() as s:
+        await s.execute(
+            update(db.SocialGame)
+            .where(db.SocialGame.chat_id == chat_id,
+                   db.SocialGame.status.in_(["invited", "playing"]))
+            .values(status="cancelled")
+        )
+        game = db.SocialGame(
+            id=secrets.token_hex(6),
+            chat_id=chat_id,
+            host_id=host_id,
+            kind=kind,
+            status="playing",
+            expires_at=db.utcnow() + timedelta(minutes=30),
+            data=_new_data(kind),
+        )
+        s.add(game)
+        await s.flush()
+        return game.id
+
+
 async def invite(uid, kind):
-    if kind not in {"ttt", "coop"}:
+    if kind not in GAME_KINDS:
         raise commerce.ShopError("NOT_FOUND")
     async with db.session_scope() as s:
         chat = await service.active_chat_for(s, uid)
@@ -44,17 +87,24 @@ async def invite(uid, kind):
             )
         ).scalar_one_or_none()
         if existing:
+            # re-send the running game's card to the requester at the bottom
+            # of the conversation instead of silently editing an old message
+            if uid == chat.user_a_id:
+                existing.message_a = None
+            else:
+                existing.message_b = None
             return existing.id
-        p = await commerce.profile(s, uid)
-        if p.game_trial_used and not await commerce.owns(s, uid, "games"):
-            raise commerce.ShopError("LOCKED")
+        if not is_free(chat, kind):
+            p = await commerce.profile(s, uid)
+            if p.game_trial_used and not await commerce.owns(s, uid, "games"):
+                raise commerce.ShopError("LOCKED")
         game = db.SocialGame(
             id=secrets.token_hex(6),
             chat_id=chat.id,
             host_id=uid,
             kind=kind,
             expires_at=db.utcnow() + timedelta(minutes=20),
-            data={"board": ".........", "round": 0},
+            data=_new_data(kind),
         )
         s.add(game)
         await s.flush()
@@ -68,7 +118,13 @@ async def act(uid, gid, version, action):
                 select(db.SocialGame).where(db.SocialGame.id == gid).with_for_update()
             )
         ).scalar_one_or_none()
-        if not g or g.version != version or g.expires_at <= db.utcnow():
+        if not g or g.expires_at <= db.utcnow():
+            raise commerce.ShopError("STALE")
+        # Compatibility answers are simultaneous: the partner's answer bumps
+        # the version, so a compat answer is validated by its question index
+        # instead of the global version (stale/double taps are ignored).
+        compat_answer = g.kind == "compat" and g.status == "playing" and action.startswith("q")
+        if g.version != version and not compat_answer:
             raise commerce.ShopError("STALE")
         chat = await s.get(db.Chat, g.chat_id)
         if (
@@ -82,18 +138,41 @@ async def act(uid, gid, version, action):
             s, users[chat.user_a_id], users[chat.user_b_id]
         ):
             raise commerce.ShopError("UNAVAILABLE")
+        chat.last_activity_at = db.utcnow()  # playing counts as chat activity
         if action == "stop":
             g.status = "cancelled"
         elif g.status == "invited":
             if uid == g.host_id or action != "accept":
                 raise commerce.ShopError("STALE")
-            p = await commerce.profile(s, g.host_id)
-            if p.game_trial_used and not await commerce.owns(s, g.host_id, "games"):
-                raise commerce.ShopError("LOCKED")
-            p.game_trial_used = True
+            if not is_free(chat, g.kind):
+                p = await commerce.profile(s, g.host_id)
+                if p.game_trial_used and not await commerce.owns(s, g.host_id, "games"):
+                    raise commerce.ShopError("LOCKED")
+                p.game_trial_used = True
             g.status = "playing"
         elif g.status == "playing":
             data = dict(g.data)
+            if g.kind == "compat":
+                from .compat_questions import QUESTIONS
+                answers = {k: list(v) for k, v in (data.get("ans") or {}).items()}
+                mine = answers.setdefault(str(uid), [])
+                try:
+                    pos_s, opt_s = action[1:].split("_", 1)
+                    pos, opt = int(pos_s), int(opt_s)
+                except ValueError:
+                    raise commerce.ShopError("MOVE")
+                if pos != len(mine) or pos >= len(data["qs"]):
+                    raise commerce.ShopError("QUIET")  # double tap / old card
+                if not 0 <= opt < len(QUESTIONS[data["qs"][pos]]["options"]):
+                    raise commerce.ShopError("MOVE")
+                mine.append(opt)
+                data["ans"] = answers
+                if all(len(answers.get(str(p), [])) >= len(data["qs"])
+                       for p in (chat.user_a_id, chat.user_b_id)):
+                    g.status = "won"
+                g.data = data
+                g.version += 1
+                return g.id
             if g.kind == "ttt":
                 board = list(data["board"])
                 expected = (
@@ -133,32 +212,130 @@ async def act(uid, gid, version, action):
         return g.id
 
 
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def num(user, n):
+    return str(n).translate(_FA_DIGITS) if user.language == "fa" else str(n)
+
+
+def compat_score(g, chat):
+    """(matches, total, percent) of a finished/partial compatibility round."""
+    ans = (g.data or {}).get("ans") or {}
+    a = ans.get(str(chat.user_a_id), [])
+    b = ans.get(str(chat.user_b_id), [])
+    total = len((g.data or {}).get("qs") or []) or COMPAT_ROUND
+    matches = sum(1 for x, y in zip(a, b) if x == y)
+    return matches, total, round(100 * matches / total)
+
+
+def _render_compat(g, chat, user, L, B, end, title):
+    from .compat_questions import QUESTIONS, text_of
+    lang = user.language
+    data = g.data or {}
+    qs = data.get("qs") or []
+    ans = data.get("ans") or {}
+    other_id = chat.user_b_id if user.id == chat.user_a_id else chat.user_a_id
+    mine = ans.get(str(user.id), [])
+    theirs = ans.get(str(other_id), [])
+    total = len(qs)
+    if g.status == "won":
+        matches, total, pct = compat_score(g, chat)
+        lines = [title, ""]
+        for i, qid in enumerate(qs):
+            entry = QUESTIONS[qid]
+            mine_txt = text_of(entry["options"][mine[i]], lang) if i < len(mine) else "—"
+            their_txt = text_of(entry["options"][theirs[i]], lang) if i < len(theirs) else "—"
+            same = i < len(mine) and i < len(theirs) and mine[i] == theirs[i]
+            lines.append(f"{'✅' if same else '❌'} {num(user, i + 1)}. {text_of(entry['q'], lang)}")
+            lines.append(L(f"   تو: {mine_txt}", f"   You: {mine_txt}", f"   Вы: {mine_txt}"))
+            lines.append(L(f"   هم‌بازی: {their_txt}", f"   Partner: {their_txt}",
+                           f"   Партнёр: {their_txt}"))
+        lines.append("")
+        p = num(user, pct)
+        verdict = (
+            L("🔥 هم‌فکرِ هم‌فکر!", "🔥 Perfect match!", "🔥 Идеальное совпадение!") if pct >= 80
+            else L("😊 تفاهم خوبی دارید!", "😊 Great understanding!", "😊 Хорошее взаимопонимание!") if pct >= 60
+            else L("🙂 بد نیست؛ بیشتر آشنا شید!", "🙂 Not bad — get to know each other!",
+                   "🙂 Неплохо — узнайте друг друга лучше!") if pct >= 40
+            else L("🌶 تفاوت‌ها جذابش می‌کنه!", "🌶 Opposites attract!", "🌶 Противоположности притягиваются!")
+        )
+        lines.append(L(f"💞 شما {p}٪ تفاهم دارید", f"💞 You are {p}% compatible",
+                       f"💞 Ваша совместимость: {p}%"))
+        lines.append(verdict)
+        again = [{"text": L("🔁 یه دور دیگه", "🔁 Another round", "🔁 Ещё раунд"),
+                  "callback_data": "m:game:compat"}]
+        return "\n".join(lines), [again]
+    progress = L(
+        f"هم‌بازی: {num(user, len(theirs))}/{num(user, total)} جواب داده",
+        f"Partner answered {len(theirs)}/{total}",
+        f"Партнёр ответил: {len(theirs)}/{total}",
+    )
+    if len(mine) >= total:
+        return (
+            title + "\n\n"
+            + L("✅ جواب‌هات ثبت شد! منتظر هم‌بازی…",
+                "✅ Your answers are in! Waiting for your partner…",
+                "✅ Ответы приняты! Ждём партнёра…")
+            + "\n" + progress
+            + "\n" + L("وقتی هر دو تموم کنید، جواب‌ها کنار هم نمایش داده می‌شن.",
+                        "When you both finish, all answers are revealed side by side.",
+                        "Когда оба закончите, ответы покажут рядом."),
+            [end],
+        )
+    pos = len(mine)
+    entry = QUESTIONS[qs[pos]]
+    text = (
+        title + f" · {num(user, pos + 1)}/{num(user, total)}\n\n"
+        + "❓ " + text_of(entry["q"], lang) + "\n\n"
+        + L("جوابت رو انتخاب کن؛ هم‌بازی تا آخر بازی جوابت رو نمی‌بینه.",
+            "Pick your answer — your partner sees it only at the end.",
+            "Выберите ответ — партнёр увидит его только в конце.")
+        + "\n" + progress
+    )
+    rows = [[B(text_of(opt, lang), f"q{pos}_{i}")] for i, opt in enumerate(entry["options"])]
+    return text, rows + [end]
+
+
 def render(g, chat, user):
     L = lambda fa, en, ru=None: commerce.local(user, fa, en, ru)
     base = f"g:{g.id}:{g.version}:"
     B = lambda label, action: {"text": label, "callback_data": base + action}
     end = [B(L("⏹ پایان بازی", "⏹ End game", "⏹ Завершить"), "stop")]
-    title = (
-        L("🎮 دوز", "🎮 Tic-tac-toe", "🎮 Крестики-нолики")
-        if g.kind == "ttt"
-        else L("🧩 رمز مشترک", "🧩 Shared code", "🧩 Общий код")
-    )
+    title = {
+        "ttt": L("🎮 دوز", "🎮 Tic-tac-toe", "🎮 Крестики-нолики"),
+        "compat": L("💞 تست تفاهم", "💞 Compatibility test", "💞 Тест совместимости"),
+    }.get(g.kind) or L("🧩 رمز مشترک", "🧩 Shared code", "🧩 Общий код")
+    if g.kind == "compat" and g.status in ("playing", "won"):
+        return _render_compat(g, chat, user, L, B, end, title)
     if g.status == "invited":
         rows = (
             [end]
             if user.id == g.host_id
             else [[B(L("✅ قبول دعوت", "✅ Accept", "✅ Принять"), "accept")], end]
         )
-        return (
-            title
-            + "\n"
-            + L(
+        if g.kind == "compat":
+            note = L(
+                "دعوت به تست تفاهم: ۵ سؤال، هرکدوم جدا جواب می‌دید و آخرش جواب‌ها کنار هم با درصد تفاهم نشون داده می‌شه. رایگان.",
+                "Compatibility test invite: 5 questions answered separately, then both answers are revealed with a % score. Free.",
+                "Тест совместимости: 5 вопросов, отвечаете отдельно, затем ответы и % совместимости. Бесплатно.",
+            )
+        elif is_free(chat, g.kind):
+            note = L(
+                "دعوت بازی؛ شروع با پذیرش هم‌بازی. در اتاق دوستان همه بازی‌ها رایگان است.",
+                "Game invitation; starts when your partner accepts. Free in friend rooms.",
+                "Приглашение; начнётся после согласия. В комнате друзей бесплатно.",
+            )
+        else:
+            note = L(
                 "دعوت بازی؛ شروع فقط با پذیرش هم‌چت. یک بازی آزمایشی رایگان، مهمان همیشه رایگان.",
                 "Game invitation. Starts with partner consent. One free hosted trial; guests always free.",
                 "Приглашение. Игра после согласия. Одна пробная игра; гость играет бесплатно.",
-            ),
-            rows,
-        )
+            )
+        if user.id == g.host_id:
+            note += "\n" + L("⏳ منتظر پذیرش هم‌بازی…", "⏳ Waiting for your partner…",
+                              "⏳ Ждём согласия…")
+        return title + "\n" + note, rows
     if g.status not in {"playing"}:
         if g.status == "won" and g.kind == "ttt":
             result = (

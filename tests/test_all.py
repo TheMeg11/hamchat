@@ -3655,7 +3655,7 @@ async def test_inchat_talk_panel_layout_and_strict_menu(adapters):
     cid = await _matched_pair(adapters)
     kb_rows = bot_mod.chat_controls("fa")
     flat = [b["callback_data"] for r in kb_rows for b in r]
-    assert flat == ["chat_icebreaker", "chat_wyr", "chat_fun", "chat_gift",
+    assert flat == ["chat_icebreaker", "chat_wyr", "chat_fun", "chat_gift", "chat_compat",
                     "chat_partner", "chat_addfriend", "chat_next", "chat_end",
                     "chat_safety", "chat_tools"]
     tg.sent.clear()

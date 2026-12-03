@@ -130,6 +130,9 @@ class Chat(Base):
     last_activity_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
     message_count: Mapped[int] = mapped_column(Integer, default=0)
     has_report: Mapped[bool] = mapped_column(Boolean, default=False)
+    # v2.9: "anon" = random anonymous match, "friend" = private game room
+    # opened from a one-time invite link / friends-list invite.
+    kind: Mapped[str] = mapped_column(String(12), default="anon")
 
 
 class ChatMessage(Base):
@@ -650,6 +653,10 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
     "queue_entries": {
         "notified_at": {"postgresql": "TIMESTAMP", "sqlite": "DATETIME"},
     },
+    "chats": {
+        "kind": {"postgresql": "VARCHAR(12) NOT NULL DEFAULT 'anon'",
+                 "sqlite": "VARCHAR(12) NOT NULL DEFAULT 'anon'"},
+    },
 }
 
 
@@ -824,6 +831,21 @@ class SocialGame(Base):
     version: Mapped[int] = mapped_column(Integer, default=0)
     message_a: Mapped[Optional[int]] = mapped_column(BigInteger, default=None)
     message_b: Mapped[Optional[int]] = mapped_column(BigInteger, default=None)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class GameInvite(Base):
+    """v2.9: one-time «play with a friend» invitation (link or friends list)."""
+    __tablename__ = "game_invites"
+    token: Mapped[str] = mapped_column(String(32), primary_key=True)
+    host_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    game: Mapped[str] = mapped_column(String(16))
+    # friends-list invites are addressed to one saved friend; links are open
+    target_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), default=None, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="open")  # open|used|declined|cancelled
+    used_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), default=None)
+    chat_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

@@ -656,6 +656,10 @@ async def end_chat(session, chat: Chat, reason: str, by_user_id: Optional[int] =
     chat.status = "ended" if reason in ("left", "idle_timeout", "next") else "terminated"
     chat.end_reason = reason
     chat.ended_at = utcnow()
+    if (chat.kind or "anon") == "friend":
+        # v2.9: private friend rooms never feed matching history / referral
+        # rewards (a self-made room must not unlock «first chat» bonuses).
+        return
     session.add(RecentPair(user_a_id=chat.user_a_id, user_b_id=chat.user_b_id))
     for uid in (chat.user_a_id, chat.user_b_id):
         u = await session.get(User, uid)
@@ -845,6 +849,8 @@ async def delete_account(session, user: User) -> None:
             q.status = "refunded"
     my_chats = select(Chat.id).where((Chat.user_a_id == uid) | (Chat.user_b_id == uid))
     await session.execute(delete(db.SocialGame).where(db.SocialGame.chat_id.in_(my_chats)))
+    await session.execute(delete(db.GameInvite).where(or_(
+        db.GameInvite.host_id == uid, db.GameInvite.target_id == uid, db.GameInvite.used_by == uid)))
     await session.execute(delete(db.ReconnectRequest).where(or_(db.ReconnectRequest.old_chat_id.in_(my_chats),db.ReconnectRequest.new_chat_id.in_(my_chats))))
     await session.execute(delete(db.TopicLink).where(db.TopicLink.owner_id == uid))
     await session.execute(delete(db.MemberProfile).where(db.MemberProfile.user_id == uid))

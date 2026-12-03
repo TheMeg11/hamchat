@@ -90,7 +90,7 @@ def chat_session(c: Chat, uas: dict[int, User], msgs: list[ChatMessage], has_rep
                 "gender": u.gender}
     return {"id": str(c.id), "participants": [part(c.user_a_id), part(c.user_b_id)],
             "platforms": sorted({uas[c.user_a_id].platform, uas[c.user_b_id].platform}),
-            "crossPlatform": c.cross_platform, "ageGroup": c.age_group,
+            "crossPlatform": c.cross_platform, "ageGroup": c.age_group, "kind": c.kind or "anon",
             "status": {"ended": "ended", "terminated": "terminated_by_mod"}.get(c.status, c.status),
             "messageCount": c.message_count, "hasReport": has_report,
             "reportId": str(report_id) if report_id else None,

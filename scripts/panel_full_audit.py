@@ -20,6 +20,9 @@ from app.main import app
 async def _boot():
     db.init_engine(os.environ["DATABASE_URL"])
     await db.create_all(db.get_engine())
+    # same additive column upgrade the production lifespan runs (the probe DB
+    # file is reused between runs, so it may predate newer columns)
+    await db.ensure_added_columns(db.get_engine())
     # ASGITransport does not run the lifespan bootstrap: seed the probe owner and
     # one bot user directly so every route has something real to act on.
     from sqlalchemy import select

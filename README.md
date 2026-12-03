@@ -17,6 +17,12 @@ A consent-based reconnect flow, 30-day VIP, message pass, starter bundle, member
 
 See [features, pricing defaults, consent, recovery and test evidence](docs/MONETIZATION.md). Reconnect initially references 1,000 Toman (5 wallet coins at the default store rate); no arbitrary paid last-message or block bypass. VIP is not unlimited messaging or queue priority. All prices are configurable; subscriptions never auto-renew.
 
+## Games hub, friend rooms and compatibility test (2026-12-03)
+
+- Main menu «🎮 بازی با دوستان» lists every chat game (compatibility test, tic-tac-toe, co-op, would-you-rather, icebreaker). Picking one creates a **one-time** invite link (`/start g<16 hex>`, 24 h, copy + share buttons on Telegram) or sends an Accept/Decline invite to a saved friend (`app/game_hub.py`, table `game_invites`).
+- Opening the invite opens a private room (`chats.kind = "friend"`): messages and every game are free, no «next», «🚪 پایان اتاق بازی» closes it. Friend rooms never feed matching history or referral rewards. Unregistered guests are sent through signup and land in the room right after.
+- «💞 تست تفاهم» (also in the anonymous chat panel, free, consent-based): 5 random questions from a 120+ question bank (`app/compat_questions.py`, append-only), answered independently; when both finish, answers are shown side by side with «شما n٪ تفاهم دارید».
+
 ## Local start
 
 ```sh
