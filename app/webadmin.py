@@ -580,30 +580,114 @@ def update_stmt(model, values: dict):
 
 
 # --------------------------------------------------------------- users ----
+USER_SORTS = {
+    "id": User.id, "registered": User.registered_at, "lastSeen": User.last_seen_at,
+    "coins": User.coin_balance, "chats": User.total_chats, "messages": User.total_messages,
+    "reports": User.reports_received, "name": User.display_name, "age": User.age,
+}
+
+
+def _active_chat_user_ids():
+    """Subquery-able select of every user currently in an active chat."""
+    from sqlalchemy import union
+    return union(select(Chat.user_a_id).where(Chat.status == "active"),
+                 select(Chat.user_b_id).where(Chat.status == "active"))
+
+
+def _apply_status_filter(query, status: str):
+    from .db import MemberGrant
+    now = utcnow()
+    if status == "incomplete":
+        return query.where(User.age == 0)
+    if status == "blocked_bot":
+        return query.where(User.bot_blocked == True)  # noqa
+    if status in ("temp_banned", "perm_banned"):
+        return query.where(User.status == "banned", User.id.in_(select(Ban.user_id).where(
+            Ban.status == "active", Ban.type == ("permanent" if status == "perm_banned" else "temporary"))))
+    if status == "banned_any":
+        return query.where(User.status == "banned")
+    if status == "online":
+        return query.where(User.last_seen_at >= now - timedelta(seconds=300), User.status != "deleted")
+    if status == "in_chat":
+        return query.where(User.id.in_(_active_chat_user_ids()))
+    if status == "searching":
+        return query.where(User.id.in_(select(QueueEntry.user_id)))
+    if status == "reported":
+        return query.where(User.reports_received > 0)
+    if status == "vip":
+        return query.where(User.id.in_(select(MemberGrant.user_id).where(
+            MemberGrant.sku == "vip30", MemberGrant.expires_at > now)))
+    if status == "violations":
+        return query.where((User.profanity_count + User.contact_violation_count) > 0)
+    if status == "new24h":
+        return query.where(User.registered_at >= now - timedelta(hours=24))
+    if status and status != "all":
+        return query.where(User.status == status)
+    return query
+
+
+async def _enrich_users(s, rows: list[User]) -> list[dict]:
+    """Bulk-fetch live state (queue, chat, bans, entitlements) for a page of users."""
+    from .db import MemberGrant
+    ids = [u.id for u in rows]
+    searching_ids: set[int] = set()
+    ban_map: dict[int, str] = {}
+    chat_map: dict[int, int] = {}
+    vip_ids: set[int] = set()
+    pass_ids: set[int] = set()
+    now = utcnow()
+    if ids:
+        searching_ids = {r[0] for r in (await s.execute(select(QueueEntry.user_id).where(
+            QueueEntry.user_id.in_(ids)))).all()}
+        for b in (await s.execute(select(Ban).where(
+                Ban.user_id.in_(ids), Ban.status == "active"))).scalars():
+            if b.type == "permanent":
+                ban_map[b.user_id] = "perm_banned"
+            elif b.expires_at and b.expires_at > now:
+                ban_map[b.user_id] = "temp_banned"
+        for c in (await s.execute(select(Chat).where(Chat.status == "active", or_(
+                Chat.user_a_id.in_(ids), Chat.user_b_id.in_(ids))))).scalars():
+            chat_map[c.user_a_id] = c.id
+            chat_map[c.user_b_id] = c.id
+        for uid, sku in (await s.execute(select(MemberGrant.user_id, MemberGrant.sku).where(
+                MemberGrant.user_id.in_(ids), MemberGrant.sku.in_(("vip30", "pass60")),
+                MemberGrant.expires_at > now))).all():
+            (vip_ids if sku == "vip30" else pass_ids).add(uid)
+    out = []
+    for u in rows:
+        au = app_user(u)
+        if u.status == "banned":
+            au["status"] = ban_map.get(u.id, "temp_banned")
+        au["searching"] = u.id in searching_ids
+        au["inChat"] = u.id in chat_map
+        au["activeChatId"] = str(chat_map[u.id]) if u.id in chat_map else None
+        au["vipActive"] = u.id in vip_ids
+        au["passActive"] = u.id in pass_ids
+        au["bio"] = u.bio or ""
+        au["hasPhoto"] = bool(u.photo_file_id)
+        au["botStep"] = str((u.state or {}).get("step") or "") if isinstance(u.state, dict) else ""
+        au["profanityCount"] = u.profanity_count or 0
+        au["contactViolationCount"] = u.contact_violation_count or 0
+        out.append(au)
+    return out
+
+
 @router.get("/users")
 async def list_users(request: Request, response: Response, platform: str = "", status: str = "",
                      q: str = Query("", max_length=128), page: int = Query(1, ge=1),
-                     pageSize: int = Query(50, ge=1, le=100), ageGroup: str = "", gender: str = ""):
+                     pageSize: int = Query(50, ge=1, le=100), ageGroup: str = "", gender: str = "",
+                     sortBy: str = "id", sortDir: str = "desc"):
     from .search import normalize_query, contains_literal, normalized_column
     q = normalize_query(q)
     await require(request, "users.view")
     async with db.session_scope() as s:
-        query = select(User).order_by(User.id.desc())
+        col = USER_SORTS.get(sortBy, User.id)
+        order = col.asc() if sortDir == "asc" else col.desc()
+        query = select(User).order_by(order, User.id.desc())
         if platform and platform != "all":
             query = query.where(User.platform == platform)
-        # v2.3.3: the declared-but-never-wired status filter now works; the
-        # special value "incomplete" selects users with age 0 (registration
-        # never completed — see app_user ageGroup).
-        # v2.4: "blocked_bot" selects the isolated bot-blocked list.
-        if status == "incomplete":
-            query = query.where(User.age == 0)
-        elif status == "blocked_bot":
-            query = query.where(User.bot_blocked == True)  # noqa
-        elif status in ("temp_banned", "perm_banned"):
-            query = query.where(User.status == "banned", User.id.in_(select(Ban.user_id).where(
-                Ban.status == "active", Ban.type == ("permanent" if status == "perm_banned" else "temporary"))))
-        elif status and status != "all":
-            query = query.where(User.status == status)
+        # v2.3.3 incomplete / v2.4 blocked_bot / v2.6 live segments
+        query = _apply_status_filter(query, status)
         if ageGroup == "incomplete":
             query = query.where(User.age == 0)
         elif ageGroup == "13-17":
@@ -617,49 +701,396 @@ async def list_users(request: Request, response: Response, platform: str = "", s
                         normalized_column(User.username) == q)
             if q.isascii() and q.isdigit() and len(q) < 19:
                 exact = or_(exact, User.id == int(q))
-            query = query.where(or_(exact, *[contains_literal(col, q) for col in
-                (User.display_name, User.username, User.city)]))
-            query = query.order_by(None).order_by(exact.desc(), User.id.desc())
-        # v2.5 FIX: limit() was applied BEFORE the filters, so a filtered page
-        # could come back empty even though matching rows existed past the 500
-        # newest rows. Apply it last.
+            query = query.where(or_(exact, *[contains_literal(col_, q) for col_ in
+                (User.display_name, User.username, User.city, User.bio)]))
+            query = query.order_by(None).order_by(exact.desc(), order, User.id.desc())
+        # v2.5 FIX: limit() is applied last so filtered pages are never empty.
         total = (await s.execute(select(func.count()).select_from(query.order_by(None).subquery()))).scalar_one()
         response.headers["X-Total-Count"] = str(total)
         response.headers["X-Has-More"] = str(page * pageSize < total).lower()
         rows = list((await s.execute(query.offset((page - 1) * pageSize).limit(pageSize))).scalars())
-        # v2.4 PERF: the old loop ran TWO extra queries per user (active ban +
-        # queue entry) — up to 1000 round-trips for 500 users. Both are now
-        # fetched in one bulk query each and mapped in memory.
-        ids = [u.id for u in rows]
-        searching_ids: set[int] = set()
-        ban_map: dict[int, str] = {}
-        if ids:
-            q_ids = [u.id for u in rows]
-            q_rows = (await s.execute(select(QueueEntry.user_id).where(
-                QueueEntry.user_id.in_(q_ids)))).all()
-            searching_ids = {r[0] for r in q_rows}
-            bans = (await s.execute(select(Ban).where(
-                Ban.user_id.in_(q_ids), Ban.status == "active"))).scalars()
-            now = utcnow()
-            for b in bans:
-                if b.type == "permanent":
-                    ban_map[b.user_id] = "perm_banned"
-                elif b.expires_at and b.expires_at > now:
-                    ban_map[b.user_id] = "temp_banned"
-        out = []
-        for u in rows:
-            au = app_user(u)
-            au["botBlocked"] = bool(u.bot_blocked)
-            if u.status == "banned":
-                au["status"] = ban_map.get(u.id, "temp_banned")
-            au["searching"] = u.id in searching_ids
-            out.append(au)
-        return out
+        # v2.4 PERF: live state is fetched in a handful of bulk queries.
+        return await _enrich_users(s, rows)
+
+
+@router.get("/users/summary")
+async def users_summary(request: Request):
+    """v2.6: segment counters for the clickable summary cards / quick chips."""
+    from .db import MemberGrant
+    await require(request, "users.view")
+    now = utcnow()
+    async with db.session_scope() as s:
+        async def count(*where):
+            return (await s.execute(select(func.count(User.id)).where(*where))).scalar_one()
+        active_chats = (await s.execute(select(func.count(Chat.id)).where(
+            Chat.status == "active"))).scalar_one()
+        return {
+            "total": await count(User.status != "deleted"),
+            "online": await count(User.last_seen_at >= now - timedelta(seconds=300),
+                                  User.status != "deleted"),
+            "inChat": active_chats * 2,
+            "activeChats": active_chats,
+            "searching": (await s.execute(select(func.count(QueueEntry.id)))).scalar_one(),
+            "reported": await count(User.reports_received > 0, User.status != "deleted"),
+            "banned": await count(User.status == "banned"),
+            "incomplete": await count(User.age == 0, User.status != "deleted"),
+            "blockedBot": await count(User.bot_blocked == True),  # noqa
+            "vip": (await s.execute(select(func.count(func.distinct(MemberGrant.user_id))).where(
+                MemberGrant.sku == "vip30", MemberGrant.expires_at > now))).scalar_one(),
+            "new24h": await count(User.registered_at >= now - timedelta(hours=24)),
+            "violations": await count((User.profanity_count + User.contact_violation_count) > 0,
+                                      User.status != "deleted"),
+        }
+
+
+@router.get("/users/{user_id}/dossier")
+async def user_dossier(user_id: str, request: Request):
+    """v2.6: everything about one user in a single permission-scoped request."""
+    from .db import Friend, Block, MemberGrant
+    admin, _ = await require(request, "users.view")
+    async with db.session_scope() as s:
+        perms = await service.role_permissions(s, admin.role)
+        can = lambda p: service.has_perm(admin.role, perms, p)  # noqa: E731
+        u = await _get_user(s, user_id)
+        me = (await _enrich_users(s, [u]))[0]
+        me.update({"birthYear": u.birth_year, "birthMonth": u.birth_month, "birthDay": u.birth_day,
+                   "birthCalendar": u.birth_calendar or "", "acceptedRulesAt": iso(u.accepted_rules_at),
+                   "firstChatAt": iso(u.first_chat_completed_at), "referralCode": u.referral_code,
+                   "referredById": str(u.referred_by_id) if u.referred_by_id else None,
+                   "linkedUserId": str(u.linked_user_id) if u.linked_user_id else None})
+        active = (await s.execute(select(Chat).where(Chat.status == "active", or_(
+            Chat.user_a_id == u.id, Chat.user_b_id == u.id)).order_by(Chat.id.desc()))).scalars().first()
+        active_out = None
+        if active:
+            pid = active.user_b_id if active.user_a_id == u.id else active.user_a_id
+            partner = await s.get(User, pid)
+            active_out = {"id": str(active.id), "startedAt": iso(active.started_at),
+                          "lastActivityAt": iso(active.last_activity_at),
+                          "messageCount": active.message_count, "crossPlatform": active.cross_platform,
+                          "hasReport": active.has_report,
+                          "partner": (await _enrich_users(s, [partner]))[0] if partner else None}
+        queue = (await s.execute(select(QueueEntry).where(QueueEntry.user_id == u.id))).scalar_one_or_none()
+        grants = [{"sku": g.sku, "expiresAt": iso(g.expires_at), "createdAt": iso(g.created_at),
+                   "active": bool(g.expires_at is None or g.expires_at > utcnow())}
+                  for g in (await s.execute(select(MemberGrant).where(MemberGrant.user_id == u.id)
+                            .order_by(MemberGrant.id.desc()).limit(30))).scalars()]
+        txns = []
+        if can("economy.view") or can("users.coins"):
+            txns = [coin_txn(t, u) for t in (await s.execute(select(CoinTransaction).where(
+                CoinTransaction.user_id == u.id).order_by(CoinTransaction.id.desc()).limit(100))).scalars()]
+        bans = [{"id": str(b.id), "type": b.type, "source": b.source, "reason": b.reason,
+                 "status": b.status, "issuedBy": b.issued_by, "issuedAt": iso(b.issued_at),
+                 "expiresAt": iso(b.expires_at)}
+                for b in (await s.execute(select(Ban).where(Ban.user_id == u.id)
+                          .order_by(Ban.id.desc()).limit(50))).scalars()]
+        appeals = [{"id": str(a.id), "banId": str(a.ban_id), "message": a.message, "status": a.status,
+                    "submittedAt": iso(a.submitted_at), "reviewNote": a.review_note or ""}
+                   for a in (await s.execute(select(Appeal).where(Appeal.user_id == u.id)
+                             .order_by(Appeal.id.desc()).limit(30))).scalars()]
+        reports = []
+        if can("reports.view"):
+            rep_rows = list((await s.execute(select(Report).where(or_(
+                Report.reported_id == u.id, Report.reporter_id == u.id)).order_by(
+                Report.id.desc()).limit(50))).scalars())
+            others = {r.reporter_id for r in rep_rows} | {r.reported_id for r in rep_rows}
+            names = {x.id: x.display_name for x in (await s.execute(
+                select(User).where(User.id.in_(others)))).scalars()} if others else {}
+            reports = [{"id": str(r.id), "direction": "received" if r.reported_id == u.id else "sent",
+                        "otherUserId": str(r.reporter_id if r.reported_id == u.id else r.reported_id),
+                        "otherName": names.get(r.reporter_id if r.reported_id == u.id else r.reported_id, "?"),
+                        "chatId": str(r.chat_id) if r.chat_id else None, "reason": r.reason,
+                        "details": r.details, "status": r.status, "createdAt": iso(r.created_at)}
+                       for r in rep_rows]
+        violations = [{"id": str(v.id), "rule": v.rule, "snippet": (v.snippet or "")[:160],
+                       "action": v.action_taken, "createdAt": iso(v.created_at)}
+                      for v in (await s.execute(select(ViolationLog).where(ViolationLog.user_id == u.id)
+                                .order_by(ViolationLog.id.desc()).limit(50))).scalars()]
+        # chats: metadata always (users.view), transcript only when allowed
+        can_all = admin.role == "owner" and can("chats.view_all")
+        can_rep = can("chats.view_reported")
+        chats = []
+        chat_rows = list((await s.execute(select(Chat).where(or_(
+            Chat.user_a_id == u.id, Chat.user_b_id == u.id)).order_by(Chat.id.desc()).limit(30))).scalars())
+        pids = {c.user_b_id if c.user_a_id == u.id else c.user_a_id for c in chat_rows}
+        pnames = {x.id: x for x in (await s.execute(select(User).where(User.id.in_(pids)))).scalars()} if pids else {}
+        for c in chat_rows:
+            pid = c.user_b_id if c.user_a_id == u.id else c.user_a_id
+            p = pnames.get(pid)
+            chats.append({"id": str(c.id), "status": c.status, "endReason": c.end_reason or "",
+                          "startedAt": iso(c.started_at), "endedAt": iso(c.ended_at),
+                          "messageCount": c.message_count, "hasReport": c.has_report,
+                          "partnerId": str(pid), "partnerName": p.display_name if p else "?",
+                          "partnerPublicId": p.public_id if p else "",
+                          "canViewMessages": bool(can_all or (c.has_report and can_rep))})
+        friends = (await s.execute(select(func.count(Friend.id)).where(Friend.user_id == u.id))).scalar_one()
+        blocks_made = (await s.execute(select(func.count(Block.id)).where(Block.blocker_id == u.id))).scalar_one()
+        blocked_by = (await s.execute(select(func.count(Block.id)).where(Block.blocked_id == u.id))).scalar_one()
+        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action="user.dossier_viewed", module="users",
+                            target_type="user", target_id=u.public_id, ip=_ip(request),
+                            details="مشاهده پرونده کامل کاربر")
+        return {"user": me, "activeChat": active_out,
+                "queue": ({"since": iso(getattr(queue, "created_at", None)),
+                           "ageGroup": queue.age_group} if queue else None),
+                "grants": grants, "transactions": txns, "bans": bans, "appeals": appeals,
+                "reports": reports, "violations": violations, "chats": chats,
+                "social": {"friends": friends, "blocksMade": blocks_made, "blockedBy": blocked_by},
+                "permissions": {"edit": can("users.edit"), "coins": can("users.coins"),
+                                "ban": can("users.ban"), "delete": can("users.delete"),
+                                "moderate": can("moderation.manage"),
+                                "message": can("users.edit") or can("support.reply"),
+                                "viewTransactions": can("economy.view") or can("users.coins"),
+                                "viewReports": can("reports.view"),
+                                "chatsScope": "all" if can_all else ("reported_only" if can_rep else "none")}}
+
+
+class DirectMessageBody(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+async def _deliver_direct(u: User, text: str) -> bool:
+    from . import bot as bot_mod, growth
+    from .i18n import tr
+    from .platform import PlatformError
+    adp = bot_mod.adapter(u.platform)
+    if not adp or u.status == "deleted":
+        return False
+    try:
+        await adp.send_message(u.platform_user_id, tr(u.language, "admin_direct_notice", body=text))
+        return True
+    except PlatformError as exc:
+        await growth.mark_bot_blocked(u.id, u.platform, str(exc))
+        return False
+
+
+def _can_message(admin, perms) -> bool:
+    return service.has_perm(admin.role, perms, "users.edit") or service.has_perm(admin.role, perms, "support.reply")
+
+
+@router.post("/users/{user_id}/message")
+async def message_user(user_id: str, body: DirectMessageBody, request: Request):
+    admin, _ = await current_admin(request)
+    async with db.session_scope() as s:
+        perms = await service.role_permissions(s, admin.role)
+        if not _can_message(admin, perms):
+            raise ApiErr(403, "مجوز ارسال پیام به کاربر را ندارید.", "FORBIDDEN")
+        u = await _get_user(s, user_id)
+        text = body.text.strip()
+        if not text:
+            raise ApiErr(400, "متن پیام خالی است.", "EMPTY_MESSAGE")
+    delivered = await _deliver_direct(u, text)
+    async with db.session_scope() as s:
+        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action="user.messaged", module="users",
+                            target_type="user", target_id=u.public_id, ip=_ip(request),
+                            details=("ارسال شد: " if delivered else "ارسال نشد: ") + text[:200])
+    return {"delivered": delivered}
+
+
+class SessionResetBody(BaseModel):
+    actions: list[str] = Field(default_factory=lambda: ["reset_state"])
+    reason: str = ""
+
+
+async def _end_user_chat(s, u: User) -> Optional[int]:
+    from . import bot as bot_mod
+    c = (await s.execute(select(Chat).where(Chat.status == "active", or_(
+        Chat.user_a_id == u.id, Chat.user_b_id == u.id)))).scalars().first()
+    if not c:
+        return None
+    await service.end_chat(s, c, "terminated")
+    c.status = "terminated"
+    people = [await s.get(User, uid) for uid in (c.user_a_id, c.user_b_id)]
+    await s.commit()
+    for p in people:
+        if p:
+            try:
+                await bot_mod.send(p, "chat_ended")
+                await bot_mod.retire_controls(p, c.id)
+            except Exception:  # noqa: BLE001 — delivery is best effort
+                pass
+    return c.id
+
+
+@router.post("/users/{user_id}/session-reset")
+async def reset_user_session(user_id: str, body: SessionResetBody, request: Request):
+    admin, _ = await require(request, "users.edit")
+    allowed = {"reset_state", "end_chat", "clear_bio", "clear_photo", "leave_queue"}
+    acts = [a for a in body.actions if a in allowed]
+    if not acts:
+        raise ApiErr(400, "هیچ عملیات معتبری انتخاب نشده است.", "NO_ACTIONS")
+    done: list[str] = []
+    async with db.session_scope() as s:
+        u = await _get_user(s, user_id)
+        if "end_chat" in acts:
+            perms = await service.role_permissions(s, admin.role)
+            if not service.has_perm(admin.role, perms, "moderation.manage"):
+                raise ApiErr(403, "پایان دادن به گفتگو نیازمند مجوز مدیریت محتوا است.", "FORBIDDEN")
+        if "reset_state" in acts:
+            u.state = None
+            done.append("reset_state")
+        if "leave_queue" in acts or "reset_state" in acts:
+            await s.execute(delete(QueueEntry).where(QueueEntry.user_id == u.id))
+            if "leave_queue" in acts:
+                done.append("leave_queue")
+        if "clear_bio" in acts:
+            u.bio = None
+            done.append("clear_bio")
+        if "clear_photo" in acts:
+            u.photo_file_id = None
+            done.append("clear_photo")
+        if "end_chat" in acts:
+            ended = await _end_user_chat(s, u)
+            if ended:
+                done.append("end_chat")
+        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action="user.session_reset", module="users",
+                            target_type="user", target_id=u.public_id, ip=_ip(request),
+                            details=", ".join(done) + (f" — {body.reason}" if body.reason else ""))
+        out = (await _enrich_users(s, [u]))[0]
+    return {"done": done, "user": out}
+
+
+class EntitlementBody(BaseModel):
+    sku: str
+    action: str = "grant"           # grant | revoke
+    days: int | None = Field(default=None, ge=1, le=365)
+    minutes: int | None = Field(default=None, ge=1, le=60 * 24 * 30)
+    notify: bool = True
+
+
+@router.post("/users/{user_id}/entitlements")
+async def user_entitlements(user_id: str, body: EntitlementBody, request: Request):
+    from .db import MemberGrant
+    admin, _ = await require(request, "users.coins")
+    if body.sku not in ("vip30", "pass60"):
+        raise ApiErr(400, "نوع اشتراک نامعتبر است.", "INVALID_SKU")
+    now = utcnow()
+    async with db.session_scope() as s:
+        u = await _get_user(s, user_id)
+        if body.action == "revoke":
+            await s.execute(update(MemberGrant).where(
+                MemberGrant.user_id == u.id, MemberGrant.sku == body.sku,
+                MemberGrant.expires_at > now).values(expires_at=now))
+            until = None
+        else:
+            span = (timedelta(days=body.days) if body.days else
+                    timedelta(minutes=body.minutes) if body.minutes else
+                    (timedelta(days=30) if body.sku == "vip30" else timedelta(minutes=60)))
+            latest = (await s.execute(select(func.max(MemberGrant.expires_at)).where(
+                MemberGrant.user_id == u.id, MemberGrant.sku == body.sku))).scalar_one()
+            until = max(latest or now, now) + span
+            s.add(MemberGrant(user_id=u.id, sku=body.sku,
+                              purchase_id=("adm" + uuid.uuid4().hex)[:32], expires_at=until))
+        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action=f"user.entitlement_{body.action}",
+                            module="economy", target_type="user", target_id=u.public_id,
+                            ip=_ip(request), details=f"{body.sku} → {iso(until) or 'revoked'}")
+        await s.flush()
+        out = (await _enrich_users(s, [u]))[0]
+    if body.action != "revoke" and body.notify and until:
+        from .i18n import tr
+        label = {"vip30": "⭐ VIP", "pass60": "🎫 پاس پیام"}[body.sku]
+        await _deliver_raw(u, tr(u.language, "admin_vip_granted", label=label,
+                                 until=until.strftime("%Y-%m-%d %H:%M UTC")))
+    return {"user": out, "expiresAt": iso(until)}
+
+
+async def _deliver_raw(u: User, text: str) -> None:
+    from . import bot as bot_mod, growth
+    from .platform import PlatformError
+    adp = bot_mod.adapter(u.platform)
+    if not adp:
+        return
+    try:
+        await adp.send_message(u.platform_user_id, text)
+    except PlatformError as exc:
+        await growth.mark_bot_blocked(u.id, u.platform, str(exc))
+
+
+class BulkBody(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=200)
+    action: str                       # coins | ban | unban | message | reset_state
+    amount: int | None = None
+    reason: str = ""
+    text: str | None = Field(default=None, max_length=2000)
+    type: str | None = None
+    hours: int | None = None
+
+
+@router.post("/users/bulk")
+async def bulk_users(body: BulkBody, request: Request):
+    """v2.6: one-click moderation for many selected users. Each user is
+    processed independently so one failure never aborts the batch."""
+    perm = {"coins": "users.coins", "ban": "users.ban", "unban": "users.ban",
+            "reset_state": "users.edit", "message": None}.get(body.action, "__invalid__")
+    if perm == "__invalid__":
+        raise ApiErr(400, "عملیات گروهی نامعتبر است.", "INVALID_ACTION")
+    if perm:
+        admin, _ = await require(request, perm)
+    else:
+        admin, _ = await current_admin(request)
+        async with db.session_scope() as s:
+            if not _can_message(admin, await service.role_permissions(s, admin.role)):
+                raise ApiErr(403, "مجوز ارسال پیام به کاربر را ندارید.", "FORBIDDEN")
+    if body.action == "coins" and not body.amount:
+        raise ApiErr(400, "مقدار سکه را وارد کنید.", "INVALID_AMOUNT")
+    if body.action in ("coins", "ban") and not body.reason.strip():
+        raise ApiErr(400, "دلیل الزامی است.", "REASON_REQUIRED")
+    if body.action == "message" and not (body.text or "").strip():
+        raise ApiErr(400, "متن پیام خالی است.", "EMPTY_MESSAGE")
+    ok: list[str] = []
+    failed: list[dict] = []
+    for raw_id in dict.fromkeys(body.ids):
+        try:
+            async with db.session_scope() as s:
+                u = await _get_user(s, raw_id)
+                if body.action == "coins":
+                    if body.amount > 0:
+                        await service.credit(s, u, body.amount, "admin_grant", body.reason)
+                    elif await service.debit(s, u, -body.amount, "admin_deduct", body.reason) is None:
+                        raise ApiErr(400, "موجودی کافی نیست.", "INSUFFICIENT_BALANCE")
+                elif body.action == "ban":
+                    await service.ban_user(s, u, body.type or "temporary", "manual_admin", body.reason,
+                                           f"web:{admin.username}", hours=body.hours or 24)
+                elif body.action == "unban":
+                    for b in (await s.execute(select(Ban).where(
+                            Ban.user_id == u.id, Ban.status == "active"))).scalars():
+                        b.status = "revoked"
+                    if u.status == "banned":
+                        u.status = "active"
+                elif body.action == "reset_state":
+                    u.state = None
+                    await s.execute(delete(QueueEntry).where(QueueEntry.user_id == u.id))
+                await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                                    admin_role=admin.role, action=f"user.bulk_{body.action}",
+                                    module="users", target_type="user", target_id=u.public_id,
+                                    ip=_ip(request),
+                                    details=(f"{body.amount:+d} — " if body.action == "coins" else "")
+                                    + (body.reason or (body.text or "")[:120]))
+            if body.action == "message":
+                if not await _deliver_direct(u, body.text.strip()):
+                    raise ApiErr(502, "ارسال نشد.", "DELIVERY_FAILED")
+            elif body.action == "coins":
+                await _notify_user_action(u, "admin_coins_grant" if body.amount > 0 else "admin_coins_deduct",
+                                          amount=abs(body.amount), reason=body.reason,
+                                          balance=u.coin_balance)
+            elif body.action == "ban":
+                await _notify_user_action(u, "admin_ban_notice", reason=body.reason)
+            elif body.action == "unban":
+                await _notify_user_action(u, "admin_unban_notice")
+            ok.append(str(u.id))
+        except ApiErr as exc:
+            failed.append({"id": raw_id, "detail": exc.detail.get("detail"), "code": exc.detail.get("code")})
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"id": raw_id, "detail": "خطای داخلی", "code": type(exc).__name__})
+    return {"ok": ok, "failed": failed, "action": body.action}
 
 
 class UserPatch(BaseModel):
     displayName: str | None = None
     city: str | None = None
+    bio: str | None = None
     age: int | None = None
     gender: str | None = None
     language: str | None = None
@@ -682,6 +1113,8 @@ async def patch_user(user_id: str, body: UserPatch, request: Request):
             u.language = body.language
         if body.city is not None:
             u.city = body.city[:40]
+        if body.bio is not None:
+            u.bio = body.bio.strip()[:120] or None
         await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
                             admin_role=admin.role, action="user.profile_updated", module="users",
                             target_type="user", target_id=u.public_id, ip=_ip(request),

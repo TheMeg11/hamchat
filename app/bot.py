@@ -97,6 +97,7 @@ async def send_controls(user: User, chat_id: int, key: str = "chat_controls_hint
 async def retire_controls(user: User, chat_id: int) -> None:
     """After a chat ends, replace its control panel with a search CTA."""
     from . import panels
+    RUNTIME.get(_COINS_OUT, {}).pop(f"{chat_id}:{user.id}", None)
     try:
         await panels.retire_chat(user.platform, user.platform_user_id, chat_id,
                                  search_cta(user.language))
@@ -117,20 +118,38 @@ def search_cta(lang: str):
 
 async def main_menu(user: User) -> None:
     """v2.2: "دریافت پاداش" replaces the daily-bonus button; language moved to
-    the profile submenu."""
+    the profile submenu.
+    v2.6: while the user is in an active chat, main_menu strictly renders the
+    dedicated talk-focused chat control panel instead of out-of-chat clutter."""
     lang = user.language
-    rows = []
-    # row 1: chat state — "next partner" while chatting, search otherwise
+    partner_name = "—"
     async with session_scope() as s:
         u = await s.get(User, user.id)
         chatting = await service.active_chat_for(s, u.id)
-        queued = (await s.execute(select(QueueEntry).where(
-            QueueEntry.user_id == u.id))).scalar_one_or_none()
+        queued = None
+        if chatting:
+            if u.state and not str((u.state or {}).get("step", "")).startswith("adm"):
+                u.state = None
+            p = await partner_of(s, chatting, u)
+            if p:
+                partner_name = p.display_name
+        else:
+            queued = (await s.execute(select(QueueEntry).where(
+                QueueEntry.user_id == u.id))).scalar_one_or_none()
+    is_adm = await _is_admin(user)
     if chatting:
-        rows.append([btn({"fa":"💬 بازگشت به کنترل گفتگو","en":"💬 Chat controls","ru":"💬 Управление чатом"}.get(lang,"💬"),"chat_back")])
-        rows.append([btn("⏭ " + tr(lang, "btn_next"), "chat_next"),
-                     btn(tr(lang, "btn_end"), "chat_end")])
-    elif queued:
+        ctrl_rows = chat_controls(lang)
+        if is_adm:
+            ctrl_rows = list(ctrl_rows) + [[btn(tr(lang, "btn_admin"), "admin_open")]]
+        await send_controls(
+            user,
+            chatting.id,
+            text=tr(lang, "in_chat_panel_title", name=partner_name),
+            keyboard=ctrl_rows,
+        )
+        return
+    rows = []
+    if queued:
         rows.append([btn(tr(lang, "btn_stop_search"), "stop_search")])
     else:
         rows.append([btn(tr(lang, "btn_search"), "search")])
@@ -143,10 +162,9 @@ async def main_menu(user: User) -> None:
     rows.append([btn(tr(lang, "btn_coins"), "wallet"),
                  btn(tr(lang, "btn_rewards"), "rewards")])
     rows.append([btn(tr(lang, "btn_help"), "help")])
-    if await _is_admin(user):
+    if is_adm:
         rows.append([btn(tr(lang, "btn_admin"), "admin_open")])
-    await send(user, "main_menu", keyboard=kb(*rows), kind="chat" if chatting else "panel",
-               chat_id=chatting.id if chatting else None)
+    await send(user, "main_menu", keyboard=kb(*rows), kind="panel", chat_id=None)
 
 
 async def show_rewards(user: User) -> None:
@@ -228,11 +246,12 @@ async def add_friend_flow(user: User) -> None:
         dup = (await s.execute(select(Friend).where(
             Friend.user_id == u.id, Friend.friend_id == partner.id))).scalar_one_or_none()
         if dup:
-            await send(u, "friend_exists")
+            await send_controls(u, chat.id, key="friend_exists")
             return
         s.add(Friend(user_id=u.id, friend_id=partner.id))
         name = partner.display_name
-    await send(user, "friend_added", name=name)
+        cid = chat.id
+    await send_controls(user, cid, text=tr(user.language, "friend_added", name=name))
 
 
 async def friend_message_flow(user: User, friend_id: int) -> None:
@@ -256,10 +275,347 @@ async def deliver_friend_message(user: User, target_id: Optional[int], text: str
 
 
 def chat_controls(lang: str):
-    return kb([btn(tr(lang, "btn_next"), "chat_next"), btn(tr(lang, "btn_end"), "chat_end")],
-              [btn(tr(lang, "btn_report"), "chat_report"), btn(tr(lang, "btn_block"), "chat_block")],
-              [btn(tr(lang, "btn_gift"), "chat_gift"), btn({"fa":"🎮 سرگرمی و هدیه","en":"🎮 Activities & gifts","ru":"🎮 Игры и подарки"}.get(lang,"🎮 سرگرمی"), "chat_fun")],
-              [btn(tr(lang, "btn_add_friend"), "chat_addfriend")])
+    """Talk-focused active-chat inline panel (v2.6):
+    Row 1: Icebreaker topic | Would-you-rather 2-way dilemma
+    Row 2: 2-player games   | Gift to partner
+    Row 3: Partner card     | Add to friends
+    Row 4: Next partner     | End chat
+    Row 5: Report / Block   | Coins & quick perks
+    """
+    return kb(
+        [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
+         btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
+        [btn(tr(lang, "btn_chat_games"), "chat_fun"),
+         btn(tr(lang, "btn_gift"), "chat_gift")],
+        [btn(tr(lang, "btn_chat_partner"), "chat_partner"),
+         btn(tr(lang, "btn_add_friend"), "chat_addfriend")],
+        [btn(tr(lang, "btn_next"), "chat_next"),
+         btn(tr(lang, "btn_end"), "chat_end")],
+        [btn(tr(lang, "btn_chat_safety"), "chat_safety"),
+         btn(tr(lang, "btn_chat_tools"), "chat_tools")],
+    )
+
+
+CHAT_ICEBREAKERS = (
+    ("اگه همین الان یه بلیت سفر رایگان به هر جای دنیا داشتی، کجا می‌رفتی؟ 🌍",
+     "If you had a free ticket anywhere right now, where would you travel? 🌍",
+     "Если бы у вас был бесплатный билет куда угодно, куда бы вы полетели? 🌍"),
+    ("آخرین آهنگ، فیلم یا سریالی که واقعاً بهت چسبید چی بود؟ 🎬🎧",
+     "What was the last song, movie, or show you genuinely loved? 🎬🎧",
+     "Какой последний фильм, сериал или трек вам действительно понравился? 🎬🎧"),
+    ("یه مهارت یا کار باحالی که بلدی (یا خیلی دوست داری یاد بگیری) چیه؟ ✨",
+     "What is a cool skill you have — or really want to learn? ✨",
+     "Какой необычный навык у вас есть или чему вы мечтаете научиться? ✨"),
+    ("بهترین خاطره یا اتفاق کوچیکی که این هفته حالت رو خوب کرد چی بود؟ 😊",
+     "What small moment made your week better recently? 😊",
+     "Какая приятная мелочь порадовала вас на этой неделе? 😊"),
+    ("اگه می‌تونستی یه قدرت فراطبیعی داشته باشی، چی انتخاب می‌کردی و چرا؟ 🦸",
+     "If you could pick one superpower, what would it be and why? 🦸",
+     "Какую суперспособность вы бы выбрали и почему? 🦸"),
+    ("وقتی دلت می‌خواد ذهنت آروم بشه معمولاً چیکار می‌کنی؟ ☕🌙",
+     "What is your go-to way to unwind and clear your head? ☕🌙",
+     "Как вы обычно отдыхаете и перезагружаетесь? ☕🌙"),
+    ("کدوم غذاست که هیچ‌وقت از خوردنش خسته نمی‌شی؟ 🍕🍢",
+     "What is one food you could never get tired of eating? 🍕🍢",
+     "Какое блюдо вам никогда не надоест? 🍕🍢"),
+    ("اگه یه روز کامل بدون اینترنت و گوشی بودی، چطوری می‌گذروندیش؟ 📵🌿",
+     "How would you spend a full day with no phone or internet? 📵🌿",
+     "Как бы вы провели целый день без телефона и интернета? 📵🌿"),
+    ("عجیب‌ترین یا بامزه‌ترین خوابی که یادت مونده چیه؟ 😄💭",
+     "What is the funniest or weirdest dream you still remember? 😄💭",
+     "Какой самый смешной или необычный сон вам запомнился? 😄💭"),
+    ("به نظرت آدم‌ها توی نگاه اول چه تصوری ازت دارن که با واقعیت فرق داره؟ 🎭",
+     "What is people's first impression of you vs. how you really are? 🎭",
+     "Чем первое впечатление о вас отличается от реальности? 🎭"),
+    ("اگه قرار بود تا آخر عمر فقط توی یک فصل زندگی کنی، کدوم فصل رو انتخاب می‌کردی؟ 🍁🌸",
+     "If you had to live in one season forever, which season would you pick? 🍁🌸",
+     "В каком времени года вы бы жили вечно? 🍁🌸"),
+    ("بهترین نصیحت یا جمله‌ای که تا حالا شنیدی و یادت مونده چیه؟ 💡",
+     "What is the best piece of advice that actually stuck with you? 💡",
+     "Какой лучший совет вам когда-либо давали? 💡"),
+)
+
+CHAT_DILEMMAS = (
+    ("☕ چای داغ دنج", "☕ Cozy hot tea", "☕ Горячий чай",
+     "🧋 قهوه و آیس‌لته", "🧋 Iced coffee / latte", "🧋 Айс-латте / кофе"),
+    ("🏔 کلبه چوبی تو جنگل", "🏔 Cozy forest cabin", "🏔 Домик в лесу",
+     "🏖 ساحل آفتابی کنار دریا", "🏖 Sunny beachside", "🏖 Солнечный пляж"),
+    ("🌙 شب‌بیداری و سکوت شب", "🌙 Night owl vibes", "🌙 Ночная тишина",
+     "🌅 سحرخیزی و انرژی صبح", "🌅 Early morning energy", "🌅 Бодрое утро"),
+    ("🎬 فیلم دیدن تو خونه", "🎬 Movie night at home", "🎬 Кино дома",
+     "🚗 دورهمی و خیابان‌گردی", "🚗 Going out & cruising", "🚗 Прогулка по городу"),
+    ("⏪ سفر به گذشته", "⏪ Travel to the past", "⏪ В прошлое",
+     "⏩ سفر به آینده", "⏩ Travel to the future", "⏩ В будущее"),
+    ("🍕 پیتزای پرملات", "🍕 Loaded pizza", "🍕 Пицца",
+     "🍢 کباب سنتی داغ", "🍢 Traditional kebab", "🍢 Шашлык / кебаб"),
+    ("🗣 گپ عمیق و طولانی", "🗣 Deep late-night talk", "🗣 Душевный разговор",
+     "😂 شوخی و کل‌کل بامزه", "😂 Playful jokes & banter", "😂 Шутки и веселье"),
+    ("✈️ سفر ماجراجویانه کوله‌پشتی", "✈️ Backpacking adventure", "✈️ Поход с рюкзаком",
+     "🏨 سفر لوکس و بی‌دغدغه", "🏨 Relaxing luxury trip", "🏨 Комфортный отель"),
+)
+
+
+def _lang_idx(lang: str) -> int:
+    return {"fa": 0, "en": 1, "ru": 2}.get(lang, 0)
+
+
+def _bounded_dict(key: str, cap: int = 2000):
+    from collections import OrderedDict
+    store = RUNTIME.setdefault(key, OrderedDict())
+    while len(store) > cap:
+        store.pop(next(iter(store)))
+    return store
+
+
+async def chat_icebreaker_flow(user: User) -> None:
+    """Send a non-repeating conversation starter to BOTH chat participants."""
+    from .limits import message_limiter
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        chat = await service.active_chat_for(s, u.id)
+        if not chat:
+            await send(u, "not_in_chat", keyboard=search_cta(u.language))
+            return
+        partner = await partner_of(s, chat, u)
+        cid = chat.id
+    if not message_limiter.allow(f"ice:{user.id}", 5, 60):
+        await send_controls(user, cid, key="chat_rate_limit_soft")
+        return
+    seen_map = _bounded_dict("chat_ice_seen", 2000)
+    used = seen_map.setdefault(cid, set())
+    available = [i for i in range(len(CHAT_ICEBREAKERS)) if i not in used]
+    if not available:
+        used.clear()
+        available = list(range(len(CHAT_ICEBREAKERS)))
+    pick = available[secrets.randbelow(len(available))]
+    used.add(pick)
+    entry = CHAT_ICEBREAKERS[pick]
+    if partner:
+        padp = adapter(partner.platform)
+        if padp:
+            try:
+                await padp.send_message(
+                    partner.platform_user_id,
+                    tr(partner.language, "chat_icebreaker_sent",
+                       question=entry[_lang_idx(partner.language)]),
+                )
+            except PlatformError as exc:
+                log.debug("icebreaker partner send failed: %s", exc)
+    await send_controls(
+        user, cid,
+        text=tr(user.language, "chat_icebreaker_sent",
+                question=entry[_lang_idx(user.language)]),
+    )
+
+
+def _wyr_render(item: tuple, lang: str, rid: str, my_vote: Optional[int],
+                partner_vote: Optional[int]) -> tuple[str, list]:
+    idx = _lang_idx(lang)
+    opt_a = item[idx]
+    opt_b = item[3 + idx]
+    header = {
+        "fa": f"⚖️ چالش دوراهی هم‌زمان!\n\n🅰️ {opt_a}\nیا\n🅱️ {opt_b}\n\n",
+        "en": f"⚖️ Would You Rather?\n\n🅰️ {opt_a}\nor\n🅱️ {opt_b}\n\n",
+        "ru": f"⚖️ Что выберешь?\n\n🅰️ {opt_a}\nили\n🅱️ {opt_b}\n\n",
+    }.get(lang, f"⚖️ چالش دوراهی!\n\n🅰️ {opt_a}\n🅱️ {opt_b}\n\n")
+    if my_vote is not None and partner_vote is not None:
+        my_txt = opt_a if my_vote == 0 else opt_b
+        p_txt = opt_a if partner_vote == 0 else opt_b
+        if my_vote == partner_vote:
+            verdict = {
+                "fa": f"🎉 تفاهم ۱۰۰٪! هر دوتون «{my_txt}» رو انتخاب کردید! 😍\n✍️ از همین‌جا گپ رو ادامه بدید!",
+                "en": f"🎉 100% match! You both picked \"{my_txt}\"! 😍\n✍️ Keep talking about why!",
+                "ru": f"🎉 Полное совпадение! Вы оба выбрали «{my_txt}»! 😍",
+            }.get(lang, f"🎉 هر دو «{my_txt}»!")
+        else:
+            verdict = {
+                "fa": f"😄 سلیقه‌هاتون متفاوته!\n🔹 انتخاب تو: {my_txt}\n🔸 انتخاب هم‌چتت: {p_txt}\n✍️ دلیل انتخابتون رو به هم بگید!",
+                "en": f"😄 Opposite picks!\n🔹 You: {my_txt}\n🔸 Partner: {p_txt}\n✍️ Tell each other why!",
+                "ru": f"😄 Разные вкусы!\n🔹 Вы: {my_txt}\n🔸 Собеседник: {p_txt}",
+            }.get(lang, f"🔹 {my_txt} | 🔸 {p_txt}")
+        return header + verdict, []
+    if my_vote is not None:
+        my_txt = opt_a if my_vote == 0 else opt_b
+        wait = {
+            "fa": f"✅ انتخاب تو ثبت شد: «{my_txt}»\n⏳ منتظر انتخاب هم‌چتت هستیم تا نتیجه رو رو کنیم...",
+            "en": f"✅ Your pick: \"{my_txt}\"\n⏳ Waiting for your partner to vote...",
+            "ru": f"✅ Ваш выбор: «{my_txt}»\n⏳ Ждём выбор собеседника...",
+        }.get(lang, f"✅ {my_txt}")
+        return header + wait, []
+    hint = (
+        {"fa": "🔔 هم‌چتت انتخابش رو کرد! نوبت توئه 👇",
+         "en": "🔔 Your partner voted! Your turn 👇",
+         "ru": "🔔 Собеседник уже выбрал! Ваш ход 👇"}.get(lang, "👇")
+        if partner_vote is not None
+        else {"fa": "👇 بدون اینکه انتخاب هم رو ببینید، گزینه‌ت رو بزن:",
+              "en": "👇 Pick yours — revealed once both vote:",
+              "ru": "👇 Выберите вариант — откроем, когда ответят оба:"}.get(lang, "👇")
+    )
+    rows = [
+        [btn(f"🅰️ {opt_a}", f"wyr:{rid}:0")],
+        [btn(f"🅱️ {opt_b}", f"wyr:{rid}:1")],
+    ]
+    return header + hint, rows
+
+
+async def chat_wyr_flow(user: User) -> None:
+    """Launch an interactive two-player Would-You-Rather card in the active chat."""
+    from .limits import message_limiter
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        chat = await service.active_chat_for(s, u.id)
+        if not chat:
+            await send(u, "not_in_chat", keyboard=search_cta(u.language))
+            return
+        partner = await partner_of(s, chat, u)
+        if not partner:
+            return
+        cid = chat.id
+    if not message_limiter.allow(f"wyr:{user.id}", 4, 60):
+        await send_controls(user, cid, key="chat_rate_limit_soft")
+        return
+    seen_map = _bounded_dict("chat_wyr_seen", 2000)
+    used = seen_map.setdefault(cid, set())
+    available = [i for i in range(len(CHAT_DILEMMAS)) if i not in used]
+    if not available:
+        used.clear()
+        available = list(range(len(CHAT_DILEMMAS)))
+    q_idx = available[secrets.randbelow(len(available))]
+    used.add(q_idx)
+    rid = secrets.token_hex(5)
+    rounds = _bounded_dict("wyr_rounds", 2000)
+    rec = {"chat_id": cid, "idx": q_idx, "votes": {}, "msgs": {}}
+    rounds[rid] = rec
+    item = CHAT_DILEMMAS[q_idx]
+    for person in (user, partner):
+        adp = adapter(person.platform)
+        if not adp:
+            continue
+        txt, kb_rows = _wyr_render(item, person.language, rid, None, None)
+        try:
+            res = await adp.send_message(person.platform_user_id, txt, keyboard=kb_rows)
+            rec["msgs"][person.id] = (res or {}).get("message_id")
+        except PlatformError as exc:
+            log.debug("wyr send failed: %s", exc)
+
+
+async def chat_wyr_vote(user: User, rid: str, choice: int) -> None:
+    """Record a player's vote on a Would-You-Rather dilemma and update both cards."""
+    if choice not in (0, 1):
+        return
+    rounds = _bounded_dict("wyr_rounds", 2000)
+    rec = rounds.get(rid)
+    if not rec:
+        return
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        chat = await service.active_chat_for(s, u.id)
+        if not chat or chat.id != rec["chat_id"]:
+            return
+        partner = await partner_of(s, chat, u)
+        if not partner:
+            return
+    if user.id in rec["votes"]:
+        return
+    rec["votes"][user.id] = choice
+    item = CHAT_DILEMMAS[rec["idx"]]
+    for person, other in ((user, partner), (partner, user)):
+        adp = adapter(person.platform)
+        mid = rec["msgs"].get(person.id)
+        if not adp or not mid:
+            continue
+        txt, kb_rows = _wyr_render(
+            item, person.language, rid,
+            rec["votes"].get(person.id),
+            rec["votes"].get(other.id),
+        )
+        try:
+            await adp.edit_message(person.platform_user_id, mid, txt, keyboard=kb_rows)
+        except Exception as exc:  # noqa: BLE001 — never break the vote on a stale card
+            log.debug("wyr edit failed: %s", exc)
+    if len(rec["votes"]) >= 2:
+        rounds.pop(rid, None)
+
+
+async def chat_partner_flow(user: User) -> None:
+    """Show a rich summary card of the current anonymous chat partner."""
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        chat = await service.active_chat_for(s, u.id)
+        if not chat:
+            await send(u, "not_in_chat", keyboard=search_cta(u.language))
+            return
+        partner = await partner_of(s, chat, u)
+        if not partner:
+            await send(u, "not_in_chat", keyboard=search_cta(u.language))
+            return
+        lang = u.language
+        gender = GENDER_LABEL.get(partner.gender or "male", GENDER_LABEL["male"])[lang]
+        lvl = tr(lang, level_key(partner.total_chats or 0))
+        mins = max(1, int((utcnow() - (chat.started_at or utcnow())).total_seconds() // 60))
+        bio = partner.bio or {"fa": "ثبت نشده", "en": "—", "ru": "—"}.get(lang, "—")
+        card = tr(
+            lang, "chat_partner_card",
+            name=partner.display_name, age=partner.age, gender=gender,
+            level=lvl, bio=bio, msgs=chat.message_count or 0, mins=mins,
+        )
+        cid = chat.id
+    await send_controls(user, cid, text=card)
+
+
+async def chat_safety_flow(user: User) -> None:
+    """Compact safety submenu inside an active chat: Report / Block / Back."""
+    async with session_scope() as s:
+        chat = await service.active_chat_for(s, user.id)
+        if not chat:
+            await send(user, "not_in_chat", keyboard=search_cta(user.language))
+            return
+        cid = chat.id
+    lang = user.language
+    rows = kb(
+        [btn(tr(lang, "btn_report"), "chat_report"),
+         btn(tr(lang, "btn_block"), "chat_block")],
+        [btn(tr(lang, "btn_chat_back_panel"), "chat_back")],
+    )
+    await send(user, "chat_safety_title", keyboard=rows, kind="chat", chat_id=cid)
+
+
+async def chat_tools_flow(user: User) -> None:
+    """Quick wallet & perks drawer inside an active chat without home-menu clutter."""
+    from .db import MemberGrant
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        chat = await service.active_chat_for(s, u.id)
+        if not chat:
+            await send(u, "not_in_chat", keyboard=search_cta(u.language))
+            return
+        coins = u.coin_balance
+        vip_until = (await s.execute(select(func.max(MemberGrant.expires_at)).where(
+            MemberGrant.user_id == u.id, MemberGrant.sku == "vip30"))).scalar_one()
+        pass_until = (await s.execute(select(func.max(MemberGrant.expires_at)).where(
+            MemberGrant.user_id == u.id, MemberGrant.sku == "pass60"))).scalar_one()
+        cid = chat.id
+    lang = user.language
+    now = utcnow()
+    perk_lines = []
+    if vip_until and vip_until > now:
+        perk_lines.append("⭐ VIP: " + vip_until.strftime("%Y-%m-%d"))
+    if pass_until and pass_until > now:
+        perk_lines.append("🎫 Pass: " + pass_until.strftime("%H:%M UTC"))
+    perks = "\n".join(perk_lines) if perk_lines else (
+        {"fa": "✨ اشتراک فعالی نداری (می‌تونی پاس پیام یا VIP بگیری)",
+         "en": "✨ No active VIP / message pass",
+         "ru": "✨ Нет активного VIP / пропуска"}.get(lang, "")
+    )
+    rows = kb(
+        [btn(tr(lang, "btn_store"), "m:coins"),
+         btn({"fa": "⭐ VIP و پاس پیام", "en": "⭐ VIP & Pass", "ru": "⭐ VIP и пропуск"}.get(lang, "⭐ VIP"), "m:cat:vip")],
+        [btn(tr(lang, "btn_bonus"), "bonus"),
+         btn(tr(lang, "btn_profile"), "profile")],
+        [btn(tr(lang, "btn_chat_back_panel"), "chat_back")],
+    )
+    await send(user, "chat_tools_title", coins=coins, perks=perks,
+               keyboard=rows, kind="chat", chat_id=cid)
 
 
 async def partner_of(session, chat: Chat, user: User) -> Optional[User]:
@@ -833,19 +1189,108 @@ async def start_gift(user: User) -> None:
             await send(user, "not_in_chat", keyboard=search_cta(user.language))
             return
         store_cfg = await service.get_setting(s, "store")
-    rows = []
+        cid = chat.id
+    rows = [[btn(
+        {"fa": "🌹☕ هدیه نمایشی با سکه کیف‌پول", "en": "🌹☕ Visual gifts (wallet coins)", "ru": "🌹☕ Виртуальный подарок"}.get(user.language, "🌹 هدیه نمایشی"),
+        "m:visual",
+    )]]
     for coins in GIFT_COINS:
         stars = service.coins_price_stars(store_cfg, coins)   # 1 star = 20 coins
         toman = service.coins_price_toman(store_cfg, coins)   # 500 Toman = 1 coin
         label = tr(user.language, "pay_stars", stars=stars, coins=coins) \
             if user.platform == "telegram" else tr(user.language, "pay_bale", toman=toman, coins=coins)
         rows.append([btn("🎁 " + label, f"gift_{coins}")])
-    rows.append([btn(tr(user.language, "btn_back"), "chat_back")])
+    rows.append([btn(tr(user.language, "btn_chat_back_panel"), "chat_back")])
     example_coins = 100
     price = f"⭐ {service.coins_price_stars(store_cfg, example_coins)} استارز" \
         if user.platform == "telegram" \
         else f"💳 {service.coins_price_toman(store_cfg, example_coins):,} تومان".replace(",", "٬")
-    await send(user, "gift_title", price=price, coins=example_coins, keyboard=rows)
+    await send(user, "gift_title", price=price, coins=example_coins, keyboard=rows,
+               kind="chat", chat_id=cid)
+
+
+# ---- v2.7: coins ran out mid-chat ------------------------------------------
+# When a chatter's balance drops below the per-message cost, BOTH sides hear
+# about it once: the depleted user gets «buy coins / end», the partner gets
+# «buy coins / gift coins to partner / end». When the balance comes back (any
+# credit path: purchase, gift, daily reward, promo, admin) both are told the
+# chat continues and get the normal chat panel back.
+_COINS_OUT = "coins_out"
+
+
+def _coins_out_map() -> dict:
+    from collections import OrderedDict
+    m = RUNTIME.setdefault(_COINS_OUT, OrderedDict())
+    while len(m) > 5000:
+        m.pop(next(iter(m)))
+    return m
+
+
+def coins_out_self_kb(lang: str):
+    return [[btn(tr(lang, "btn_coins_buy"), "m:coins")],
+            [btn(tr(lang, "btn_chat_end_now"), "chat_end")]]
+
+
+def coins_out_partner_kb(lang: str):
+    return [[btn(tr(lang, "btn_coins_buy"), "m:coins"),
+             btn(tr(lang, "btn_gift_partner"), "chat_gift")],
+            [btn(tr(lang, "btn_chat_end_now"), "chat_end")]]
+
+
+async def _message_cost_for(s, user_id: int) -> int:
+    """Coins the user pays per message right now (0 = free: pass / free economy)."""
+    from .commerce import pass_active
+    if await pass_active(s, user_id):
+        return 0
+    eco = await service.get_setting(s, "economy")
+    return max(0, int(eco.get("messageCost", 1) or 0))
+
+
+async def notify_coins_out(user: User, partner: Optional[User], chat_id: int,
+                           *, self_only: bool = False) -> None:
+    """Tell the depleted user (always) and the partner (once per depletion)."""
+    key = f"{chat_id}:{user.id}"
+    first = key not in _coins_out_map()
+    _coins_out_map()[key] = True
+    await send(user, "coins_out_self", keyboard=coins_out_self_kb(user.language),
+               kind="chat", chat_id=chat_id)
+    if partner is not None and first and not self_only:
+        await send(partner, "coins_out_partner", keyboard=coins_out_partner_kb(partner.language),
+                   kind="chat", chat_id=chat_id)
+
+
+async def notify_coins_back(user: User, partner: Optional[User], chat_id: int) -> None:
+    if _coins_out_map().pop(f"{chat_id}:{user.id}", None) is None:
+        return  # nobody was told the coins ran out — nothing to resolve
+    await send_controls(user, chat_id, text=tr(user.language, "coins_back_self"))
+    if partner is not None:
+        await send_controls(partner, chat_id, text=tr(partner.language, "coins_back_partner"))
+
+
+async def on_coin_events(events: dict) -> None:
+    """service.COIN_LISTENERS hook — runs after the wallet change committed."""
+    for uid, (before, after) in events.items():
+        try:
+            async with session_scope() as s:
+                user = await s.get(User, uid)
+                if user is None:
+                    continue
+                chat = await service.active_chat_for(s, uid)
+                if chat is None:
+                    continue
+                cost = await _message_cost_for(s, uid)
+                partner = await partner_of(s, chat, user)
+                cid = chat.id
+            if before >= cost > after and cost > 0:
+                await notify_coins_out(user, partner, cid)
+            elif after >= cost and (before < cost or cost == 0):
+                await notify_coins_back(user, partner, cid)
+        except Exception:  # cosmetic notification — never break the wallet path
+            log.exception("coin transition notify failed for user %s", uid)
+
+
+if on_coin_events not in service.COIN_LISTENERS:
+    service.COIN_LISTENERS.append(on_coin_events)
 
 
 async def send_gift_invoice(user: User, coins: int) -> None:
@@ -1531,6 +1976,10 @@ async def show_coin_store(user: User) -> None:
         pay_tg = app_cfg.get("paymentsTelegramEnabled", True) and bool(settings.telegram_bot_token)
         pay_bale = app_cfg.get("paymentsBaleEnabled", False) and bool(settings.bale_provider_token)
         has_any = False
+        # v2.7: opened from inside an active chat (e.g. «coins ran out» notice) —
+        # the way back is the chat panel, not the home menu.
+        live_chat = await service.active_chat_for(s, user.id)
+        live_chat_id = live_chat.id if live_chat else None
     for p in pkgs:
         if user.platform == "telegram" and p.telegram_enabled and pay_tg:
             rows.append([btn(tr(user.language, "pay_stars",
@@ -1545,8 +1994,17 @@ async def show_coin_store(user: User) -> None:
     if has_any:
         # v2.2 (item 3): custom amount — the user picks the coin count
         rows.append([btn(tr(user.language, "store_custom"), "custom_coins")])
+    chat_back_row = [btn(tr(user.language, "btn_chat_back_panel"), "chat_back")]
     if not rows:
-        await send(user, "pay_unavailable", keyboard=back_kb(user.language))
+        if live_chat_id:
+            await send(user, "pay_unavailable", keyboard=[chat_back_row],
+                       kind="chat", chat_id=live_chat_id)
+        else:
+            await send(user, "pay_unavailable", keyboard=back_kb(user.language))
+        return
+    if live_chat_id:
+        rows.append(chat_back_row)
+        await send(user, "store_title", keyboard=rows, kind="chat", chat_id=live_chat_id)
         return
     # back goes to the wallet (parent menu in 2.1)
     rows.append([btn("👛 " + tr(user.language, "btn_coins"), "wallet"),
@@ -1995,12 +2453,19 @@ async def handle_message(platform: str, msg: dict) -> None:
         eco = await service.get_setting(s, "economy")
         from .commerce import pass_active
         cost = 0 if await pass_active(s,user.id) else eco.get("messageCost", 1)
+        depleted = False
         if cost > 0:
-            txn = await service.debit(s, user, cost, "message_cost", "هزینه ارسال پیام",
-                                      idempotency_key=source_key)
+            # the message path reports its own transition AFTER delivery, so the
+            # partner sees the last message before the «out of coins» notice
+            with service.coin_watch_muted(s):
+                txn = await service.debit(s, user, cost, "message_cost", "هزینه ارسال پیام",
+                                          idempotency_key=source_key)
             if txn is None:
-                await send(user, "no_coins", keyboard=back_kb(user.language))
+                cid = chat.id
+                await s.commit()
+                await notify_coins_out(user, partner, cid)
                 return
+            depleted = txn.balance_after < cost
 
         await s.commit()  # release wallet/connection before waiting on platform I/O
         delivered = False
@@ -2021,8 +2486,9 @@ async def handle_message(platform: str, msg: dict) -> None:
 
         if not delivered:
             if cost > 0:
-                await service.credit(s, user, cost, "refund", "بازگشت هزینه پیام ارسال‌نشده",
-                                     idempotency_key=f"refund:{source_key}" if source_key else None)
+                with service.coin_watch_muted(s):
+                    await service.credit(s, user, cost, "refund", "بازگشت هزینه پیام ارسال‌نشده",
+                                         idempotency_key=f"refund:{source_key}" if source_key else None)
             await send(user, "invalid_input")
             return
 
@@ -2039,6 +2505,10 @@ async def handle_message(platform: str, msg: dict) -> None:
         await s.execute(update(User).where(User.id == user.id).values(total_messages=User.total_messages + 1))
         # first valid chat activity unlocks referral rewards (spec: first valid chat)
         await service.on_first_chat_completed(s, user)
+        if depleted:
+            cid = chat.id
+            await s.commit()
+            await notify_coins_out(user, partner, cid)
 
 
 async def relay_media(src, dst, partner: User, msg: dict, mtype: str,
@@ -2434,17 +2904,46 @@ async def handle_callback(platform: str, query: dict) -> None:
             await s.commit()
             await start_purchase(user, data[4:])
             return
+        if data.startswith("wyr:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2] in ("0", "1"):
+                user.state = None
+                await s.commit()
+                await chat_wyr_vote(user, parts[1], int(parts[2]))
+            return
         # v2.5: stale-keyboard guard. A chat-control button pressed after the
         # chat already ended (old panel not editable, restart, …) must explain
         # itself instead of silently doing something else (e.g. «next» used to
         # re-queue the user into the search).
         if data in ("chat_next", "chat_block", "chat_report", "chat_gift",
-                    "chat_addfriend"):
+                    "chat_addfriend", "chat_icebreaker", "chat_wyr",
+                    "chat_partner", "chat_safety", "chat_tools"):
             chat_now = await service.active_chat_for(s, user.id)
             if not chat_now:
                 await s.commit()
                 await send(user, "not_in_chat", keyboard=search_cta(user.language))
                 return
+            user.state = None
+        if data == "chat_icebreaker":
+            await s.commit()
+            await chat_icebreaker_flow(user)
+            return
+        if data == "chat_wyr":
+            await s.commit()
+            await chat_wyr_flow(user)
+            return
+        if data == "chat_partner":
+            await s.commit()
+            await chat_partner_flow(user)
+            return
+        if data == "chat_safety":
+            await s.commit()
+            await chat_safety_flow(user)
+            return
+        if data == "chat_tools":
+            await s.commit()
+            await chat_tools_flow(user)
+            return
         if data == "chat_next":
             await s.commit()
             await do_next(user)

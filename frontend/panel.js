@@ -1,5 +1,7 @@
 import {createMonetizationScreen} from "./components/monetization.js";
 import {createPasswordChangeForm} from "./components/password-change.js";
+import {createAccessibility, isTypingTarget} from "./components/accessibility.js";
+import {createUsersManager} from "./components/users-manager.js";
 function E9(e, t) {
   for (var n = 0; n < t.length; n++) {
     const r = t[n];
@@ -20951,21 +20953,45 @@ function He({
     ],
   });
 }
-function Sr({ tabs: e, value: t, onChange: n, className: r }) {
+function Sr({ tabs: e, value: t, onChange: n, className: r, label: lbl, idPrefix: pfx }) {
+  // v2.6: WAI-ARIA tablist with roving tabindex; arrows follow RTL reading order.
+  const autoId = b.useId();
+  const prefix = pfx || "tab" + autoId.replace(/:/g, "");
+  const listRef = b.useRef(null);
+  const move = (ev, idx) => {
+    let next = null;
+    if (ev.key === "ArrowLeft") next = (idx + 1) % e.length;
+    else if (ev.key === "ArrowRight") next = (idx - 1 + e.length) % e.length;
+    else if (ev.key === "Home") next = 0;
+    else if (ev.key === "End") next = e.length - 1;
+    if (next === null) return;
+    ev.preventDefault();
+    n(e[next].value);
+    requestAnimationFrame(() => listRef.current?.querySelectorAll('[role="tab"]')[next]?.focus());
+  };
   return u.jsx("div", {
+    ref: listRef,
+    role: "tablist",
+    "aria-label": lbl,
     className: Gt(
       "inline-flex flex-wrap items-center gap-1 rounded-xl border border-[#2a3042] bg-[#161925] p-1",
       r,
     ),
-    children: e.map((i) => {
+    children: e.map((i, idx) => {
       const l = i.value === t;
       return u.jsxs(
         "button",
         {
           type: "button",
+          role: "tab",
+          id: `${prefix}-${i.value}`,
+          "aria-selected": l,
+          "aria-controls": pfx ? `${prefix}-panel-${i.value}` : void 0,
+          tabIndex: l ? 0 : -1,
           onClick: () => n(i.value),
+          onKeyDown: (ev) => move(ev, idx),
           className: Gt(
-            "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-semibold transition",
+            "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#97a4fb]/45",
             l
               ? "bg-[#232840] text-[#aeb8ff] shadow-sm"
               : "text-[#949db3] hover:text-[#e7eaf3]",
@@ -20974,6 +21000,7 @@ function Sr({ tabs: e, value: t, onChange: n, className: r }) {
             u.jsx("span", { children: i.label }),
             i.count !== void 0 &&
               u.jsx("span", {
+                "aria-label": `(${ve(i.count)})`,
                 className: Gt(
                   "tabular-nums rounded-full px-1.5 py-0.5 text-[10px]",
                   l
@@ -21288,6 +21315,14 @@ function Rr({
                       u.jsx(
                         "th",
                         {
+                          scope: "col",
+                          "aria-sort": A.sortValue
+                            ? o === A.key
+                              ? f === "asc"
+                                ? "ascending"
+                                : "descending"
+                              : "none"
+                            : void 0,
                           className: Gt(
                             "px-4 py-3.5 whitespace-nowrap",
                             A.className,
@@ -21296,6 +21331,7 @@ function Rr({
                             ? u.jsxs("button", {
                                 type: "button",
                                 onClick: () => _(A.key),
+                                title: "مرتب‌سازی بر اساس این ستون",
                                 className:
                                   "inline-flex items-center gap-1.5 transition hover:text-[#e7eaf3]",
                                 children: [
@@ -21327,9 +21363,25 @@ function Rr({
                       "tr",
                       {
                         onClick: l ? () => l(A) : void 0,
+                        tabIndex: l ? 0 : void 0,
+                        onKeyDown: l
+                          ? (ev) => {
+                              if (ev.target !== ev.currentTarget) return;
+                              if (ev.key === "Enter" || ev.key === " ") {
+                                ev.preventDefault();
+                                l(A);
+                              } else if (ev.key === "ArrowDown") {
+                                ev.preventDefault();
+                                ev.currentTarget.nextElementSibling?.focus();
+                              } else if (ev.key === "ArrowUp") {
+                                ev.preventDefault();
+                                ev.currentTarget.previousElementSibling?.focus();
+                              }
+                            }
+                          : void 0,
                         className: Gt(
                           "transition-colors hover:bg-[#232840]/45",
-                          l && "cursor-pointer",
+                          l && "cursor-pointer kanar-row-focus",
                         ),
                         children: t.map((E) =>
                           u.jsx(
@@ -21399,6 +21451,7 @@ function Rr({
         ],
       });
 }
+const A11y = createAccessibility({b,u,Te,xr,icons:{search:Ts,menu:UL,user:nB,bolt:sB}});
 const Qu = [
     {
       path: "/",
@@ -21604,7 +21657,24 @@ function nU() {
     [E, k] = b.useState(!1),
     [M, z] = b.useState(!1),
     [C, T] = b.useState([]),
-    [O, $] = b.useState(() => new Date());
+    [O, $] = b.useState(() => new Date()),
+    [kbdOpen, setKbdOpen] = b.useState(!1),
+    qaRef = b.useRef(null),
+    notifRef = b.useRef(null),
+    profRef = b.useRef(null);
+  A11y.useDismiss(M, z, qaRef);
+  A11y.useDismiss(_, A, notifRef);
+  A11y.useDismiss(E, k, profRef);
+  const openPalette = b.useCallback(() => w(!0), []),
+    openShortcuts = b.useCallback(() => setKbdOpen(!0), []),
+    a11yNotify = b.useCallback((m) => l.info(m), []);
+  A11y.useGlobalShortcuts({ navigate: d, openPalette, openShortcuts, notify: a11yNotify });
+  b.useEffect(() => {
+    if (!p) return;
+    const onKey = (K) => K.key === "Escape" && v(!1);
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [p]);
   (b.useEffect(() => {
     const I = window.setInterval(() => $(new Date()), 1e3);
     return () => window.clearInterval(I);
@@ -21617,17 +21687,7 @@ function nU() {
     b.useEffect(() => {
       (v(!1), A(!1), k(!1), z(!1));
     }, [o.pathname]),
-    b.useEffect(() => {
-      const I = (K) => {
-        (K.ctrlKey || K.metaKey) &&
-          K.key.toLowerCase() === "k" &&
-          (K.preventDefault(), w((xe) => !xe));
-      };
-      return (
-        window.addEventListener("keydown", I),
-        () => window.removeEventListener("keydown", I)
-      );
-    }, []));
+    b.useEffect(() => {}, []));
   const F = b.useMemo(
       () => Qu.find((I) => I.path === o.pathname) || Qu[0],
       [o.pathname],
@@ -21710,6 +21770,7 @@ function nU() {
                 ? u.jsx("button", {
                     type: "button",
                     onClick: () => v(!1),
+                    "aria-label": "بستن منو",
                     className:
                       "rounded-lg p-1.5 text-[#949db3] hover:bg-[#252a39] hover:text-[#e7eaf3]",
                     children: u.jsx(B0, { className: "size-4" }),
@@ -21718,6 +21779,8 @@ function nU() {
                     type: "button",
                     onClick: () => h((K) => !K),
                     title: f ? "باز کردن منو" : "جمع کردن منو",
+                    "aria-label": f ? "باز کردن منوی کناری" : "جمع کردن منوی کناری",
+                    "aria-expanded": !f,
                     className:
                       "hidden rounded-lg p-1.5 text-[#949db3] transition hover:bg-[#252a39] hover:text-[#e7eaf3] lg:inline-flex",
                     children: f
@@ -21752,6 +21815,8 @@ function nU() {
                           {
                             to: je.path,
                             title: f && !I ? je.label : void 0,
+                            "aria-current": J ? "page" : void 0,
+                            "aria-label": f && !I ? je.label + (oe ? "" : " (دسترسی محدود)") : void 0,
                             className: Gt(
                               "group relative flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all",
                               J
@@ -21833,7 +21898,9 @@ function nU() {
   return u.jsxs("div", {
     className: "flex min-h-dvh bg-[#12141c] text-[#e7eaf3]",
     children: [
+      u.jsx(A11y.SkipLink, {}),
       u.jsx("aside", {
+        "aria-label": "منوی کناری",
         className: Gt(
           "sticky top-0 hidden h-dvh shrink-0 border-l border-[#2a3042] transition-[width] duration-200 lg:block",
           f ? "w-[70px]" : "w-[264px]",
@@ -21847,6 +21914,9 @@ function nU() {
           onMouseDown: (I) => {
             I.target === I.currentTarget && v(!1);
           },
+          role: "dialog",
+          "aria-modal": !0,
+          "aria-label": "منوی اصلی",
           children: u.jsx("aside", {
             className:
               "h-full w-[280px] max-w-[85vw] border-l border-[#2a3042] shadow-2xl",
@@ -21870,6 +21940,7 @@ function nU() {
                       type: "button",
                       onClick: () => v(!0),
                       "aria-label": "باز کردن منو",
+                      "aria-expanded": p,
                       className:
                         "inline-flex size-9 items-center justify-center rounded-xl border border-[#2a3042] bg-[#1a1e2a] text-[#c4cad9] hover:bg-[#252a39] lg:hidden",
                       children: u.jsx(UL, { className: "size-4.5" }),
@@ -21913,6 +21984,8 @@ function nU() {
                   children: u.jsxs("button", {
                     type: "button",
                     onClick: () => w(!0),
+                    "aria-keyshortcuts": "Control+K",
+                    "aria-haspopup": "dialog",
                     className:
                       "flex h-9.5 w-full items-center justify-between gap-2 rounded-xl border border-[#2a3042] bg-[#1a1e2a]/90 px-3.5 text-xs text-[#687189] transition hover:border-[#363d52] hover:text-[#c4cad9]",
                     children: [
@@ -21970,12 +22043,27 @@ function nU() {
                         "inline-flex size-9 items-center justify-center rounded-xl border border-[#2a3042] bg-[#1a1e2a] text-[#c4cad9] hover:bg-[#252a39] md:hidden",
                       children: u.jsx(Ts, { className: "size-4" }),
                     }),
+                    u.jsx(A11y.A11yMenu, {}),
+                    u.jsx("button", {
+                      type: "button",
+                      onClick: openShortcuts,
+                      "aria-label": "راهنمای میانبرهای صفحه‌کلید",
+                      title: "میانبرهای صفحه‌کلید (?)",
+                      "aria-keyshortcuts": "Shift+Slash",
+                      className: "a11y-icon-btn a11y-hide-mobile",
+                      children: u.jsx("span", { "aria-hidden": !0, className: "a11y-icon-glyph", children: "?" }),
+                    }),
                     u.jsxs("div", {
                       className: "relative",
+                      ref: qaRef,
                       children: [
                         u.jsxs(Ae, {
                           size: "sm",
                           variant: "secondary",
+                          "data-popover-trigger": !0,
+                          "aria-haspopup": "menu",
+                          "aria-expanded": M,
+                          "aria-label": "اقدام سریع",
                           onClick: () => {
                             (z((I) => !I), A(!1), k(!1));
                           },
@@ -21990,6 +22078,8 @@ function nU() {
                         }),
                         M &&
                           u.jsxs("div", {
+                            role: "menu",
+                            "aria-label": "میانبرهای عملیاتی",
                             className:
                               "kanar-card-elevated absolute left-0 mt-2 w-60 rounded-2xl p-2 z-50",
                             children: [
@@ -21999,6 +22089,16 @@ function nU() {
                                 children: "میانبرهای عملیاتی",
                               }),
                               [
+                                {
+                                  label: "کاربران گزارش‌شده",
+                                  icon: Pp,
+                                  to: "/users?status=reported",
+                                },
+                                {
+                                  label: "کاربران در حال گفتگو",
+                                  icon: Vs,
+                                  to: "/users?status=in_chat",
+                                },
                                 {
                                   label: "ارسال پیام همگانی جدید",
                                   icon: Mp,
@@ -22029,6 +22129,7 @@ function nU() {
                                   "button",
                                   {
                                     type: "button",
+                                    role: "menuitem",
                                     onClick: () => d(I.to),
                                     className:
                                       "flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-right text-xs font-medium text-[#c4cad9] transition hover:bg-[#252a39] hover:text-[#e7eaf3]",
@@ -22048,13 +22149,17 @@ function nU() {
                     }),
                     u.jsxs("div", {
                       className: "relative",
+                      ref: notifRef,
                       children: [
                         u.jsxs("button", {
                           type: "button",
+                          "data-popover-trigger": !0,
+                          "aria-haspopup": "dialog",
+                          "aria-expanded": _,
                           onClick: () => {
                             (A((I) => !I), z(!1), k(!1));
                           },
-                          "aria-label": "اعلان‌ها",
+                          "aria-label": U > 0 ? `اعلان‌ها (${ve(U)} خوانده‌نشده)` : "اعلان‌ها",
                           className:
                             "relative inline-flex size-9 items-center justify-center rounded-xl border border-[#2a3042] bg-[#1a1e2a] text-[#c4cad9] transition hover:border-[#363d52] hover:bg-[#252a39]",
                           children: [
@@ -22069,6 +22174,8 @@ function nU() {
                         }),
                         _ &&
                           u.jsxs("div", {
+                            role: "dialog",
+                            "aria-label": "اعلان‌های سیستم",
                             className:
                               "kanar-card-elevated absolute left-0 mt-2 w-80 max-w-[90vw] rounded-2xl p-3 z-50",
                             children: [
@@ -22140,9 +22247,14 @@ function nU() {
                     }),
                     u.jsxs("div", {
                       className: "relative",
+                      ref: profRef,
                       children: [
                         u.jsxs("button", {
                           type: "button",
+                          "data-popover-trigger": !0,
+                          "aria-haspopup": "dialog",
+                          "aria-expanded": E,
+                          "aria-label": `حساب کاربری: ${e?.fullName || "مدیر"}`,
                           onClick: () => {
                             (k((I) => !I), A(!1), z(!1));
                           },
@@ -22172,6 +22284,8 @@ function nU() {
                         }),
                         E &&
                           u.jsxs("div", {
+                            role: "dialog",
+                            "aria-label": "حساب مدیریت",
                             className:
                               "kanar-card-elevated absolute left-0 mt-2 w-72 rounded-2xl p-3 z-50",
                             children: [
@@ -22303,7 +22417,10 @@ function nU() {
             }),
           }),
           u.jsx("main", {
-            className: "kanar-hero-glow flex-1 px-4 py-6 sm:px-6 lg:px-8",
+            id: "main-content",
+            tabIndex: -1,
+            "aria-label": F.label,
+            className: "kanar-hero-glow kanar-main flex-1 px-4 py-6 sm:px-6 lg:px-8",
             children: u.jsx("div", {
               className: "mx-auto max-w-[1440px]",
               children: u.jsx(B$, {}),
@@ -22311,68 +22428,30 @@ function nU() {
           }),
         ],
       }),
-      u.jsx(xr, {
+      u.jsx(A11y.SmartCommandPalette, {
         open: g,
         onClose: () => {
           (w(!1), S(""));
         },
-        title: "جستجوی سراسری در پنل مدیریت کل هم‌چت",
-        description: "نام ماژول، بخش یا کلیدواژه مورد نظر را وارد کنید.",
-        children: u.jsxs("div", {
-          className: "space-y-3",
-          children: [
-            u.jsxs("div", {
-              className: "relative",
-              children: [
-                u.jsx(Ts, {
-                  className:
-                    "pointer-events-none absolute top-3 right-3.5 size-4 text-[#687189]",
-                }),
-                u.jsx("input", {
-                  autoFocus: !0,
-                  value: j,
-                  onChange: (I) => S(I.target.value),
-                  placeholder:
-                    "مثلاً: پشتیبان‌گیری، اقتصاد، مسدودیت، بله، Railway...",
-                  className:
-                    "h-10 w-full rounded-xl border border-[#2a3042] bg-[#161925] pr-10 pl-4 text-xs text-[#e7eaf3] placeholder:text-[#687189] focus:border-[#97a4fb] focus:outline-none",
-                }),
-              ],
-            }),
-            u.jsx("div", {
-              className: "max-h-72 space-y-1 overflow-y-auto",
-              children: H.map((I) => {
-                const K = I.icon;
-                return u.jsxs(
-                  "button",
-                  {
-                    type: "button",
-                    onClick: () => {
-                      (d(I.path), w(!1), S(""));
-                    },
-                    className:
-                      "flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-right transition hover:bg-[#232840]",
-                    children: [
-                      u.jsxs("span", {
-                        className:
-                          "flex items-center gap-2.5 text-xs font-semibold text-[#e7eaf3]",
-                        children: [
-                          u.jsx(K, { className: "size-4 text-[#97a4fb]" }),
-                          I.label,
-                        ],
-                      }),
-                      u.jsx("span", {
-                        className: "text-[11px] text-[#687189]",
-                        children: I.group,
-                      }),
-                    ],
-                  },
-                  I.path,
-                );
-              }),
-            }),
-          ],
-        }),
+        routes: Qu,
+        navigate: d,
+        hasPermission: n,
+        onShortcuts: openShortcuts,
+      }),
+      u.jsx(A11y.ShortcutsDialog, {
+        open: kbdOpen,
+        onClose: () => setKbdOpen(!1),
+      }),
+      u.jsx(A11y.MobileQuickNav, {
+        items: [
+          { path: "/", label: "نمای کلی", short: "خانه", icon: RL, permission: "dashboard.view" },
+          { path: "/users", label: "کاربران", icon: Pp, permission: "users.view" },
+          { path: "/reports", label: "گزارش‌ها", icon: Ed, permission: "reports.view" },
+        ].filter((I) => n(I.permission)),
+        pathname: o.pathname,
+        navigate: d,
+        onMenu: () => v(!0),
+        onSearch: () => w(!0),
       }),
     ],
   });
@@ -57795,1160 +57874,6 @@ function gme() {
     ],
   });
 }
-function bme() {
-  const { hasPermission: e, isOwner: t } = Bt(),
-    n = ln(),
-    [r, i] = b.useState([]),
-    [l, o] = b.useState([]),
-    [d, f] = b.useState([]),
-    [h, p] = b.useState([]),
-    [v, g] = b.useState([]),
-    [w, j] = b.useState(!0),
-    [S, _] = b.useState(""),
-    [A, E] = b.useState("all"),
-    [k, M] = b.useState("all"),
-    [z, C] = b.useState("all"),
-    [T, O] = b.useState("all"),
-    [$, F] = b.useState(null),
-    [U, H] = b.useState("profile"),
-    [me, ae] = b.useState(!1),
-    [re, R] = b.useState("grant"),
-    [I, K] = b.useState("50"),
-    [xe, je] = b.useState(""),
-    [L, J] = b.useState(!1),
-    [oe, we] = b.useState("temporary"),
-    [Ce, Le] = b.useState("24"),
-    [Ee, ht] = b.useState(""),
-    [be, te] = b.useState(!1),
-    [ke, ce] = b.useState({
-      displayName: "",
-      city: "",
-      age: 20,
-      gender: "male",
-    }),
-    [Ut, Qe] = b.useState(!1),
-    [Be, _t] = b.useState(!1),
-    [searchPage, setSearchPage] = b.useState(1),
-    [searchTotal, setSearchTotal] = b.useState(0),
-    [searchBusy, setSearchBusy] = b.useState(false),
-    [searchError, setSearchError] = b.useState(""),
-    _r = async () => {
-      const W = await sc.list({q:S, platform:A, status:k, ageGroup:z, gender:T, page:searchPage, pageSize:50});
-      i(W); setSearchTotal(W.total); j(false);
-    };
-  b.useEffect(() => { setSearchPage(1); }, [S,A,k,z,T]);
-  b.useEffect(() => {
-    const controller = new AbortController();
-    setSearchBusy(true); setSearchError("");
-    const timer = setTimeout(() => {
-      sc.list({q:S, platform:A, status:k, ageGroup:z, gender:T, page:searchPage, pageSize:50}, controller.signal)
-        .then(W => {i(W); setSearchTotal(W.total);})
-        .catch(error => {if(error.name !== "AbortError") setSearchError(error.message);})
-        .finally(() => {if(!controller.signal.aborted){setSearchBusy(false);j(false);}});
-    }, 300);
-    return () => {clearTimeout(timer);controller.abort();};
-  }, [S,A,k,z,T,searchPage]);
-  b.useEffect(() => {
-    if (!$) return;
-    if (e("economy.view")) ix.getAll().then(W => o(W.transactions)).catch(() => {});
-    if (e("bans.manage")) bd.getAll().then(W => f(W.bans)).catch(() => {});
-    if (e("reports.view")) ax.list().then(p).catch(() => {});
-    if (e("chats.view_reported") || e("chats.view_all")) rx.list({userId:$.id}).then(W => g(W.chats)).catch(() => {});
-  }, [$?.id]);
-  const Br = r,
-    li = b.useMemo(() => ($ ? l.filter((W) => W.userId === $.id) : []), [l, $]),
-    Da = b.useMemo(() => ($ ? d.filter((W) => W.userId === $.id) : []), [d, $]),
-    Ra = b.useMemo(
-      () =>
-        $
-          ? h.filter(
-              (W) => W.reported.userId === $.id || W.reporter.userId === $.id,
-            )
-          : [],
-      [h, $],
-    ),
-    ja = b.useMemo(
-      () =>
-        $
-          ? v.filter((W) => W.participants.some((Xe) => Xe.userId === $.id))
-          : [],
-      [v, $],
-    ),
-    ro = (W) => {
-      (F(W), H("profile"));
-    },
-    Wn = async () => {
-      if (!$) return;
-      const W = Number(I);
-      if (!W || W <= 0 || !xe.trim()) {
-        n.warning("مقدار معتبر و علت تغییر سکه را وارد کنید");
-        return;
-      }
-      if (re === "deduct" && W > ($.coinBalance || 0)) {
-        n.error(
-          "موجودی کاربر " +
-            ($.coinBalance || 0) +
-            " سکه است؛ کسر " +
-            W +
-            " ممکن نیست",
-        );
-        return;
-      }
-      _t(!0);
-      try {
-        const Xe = re === "grant" ? W : -W,
-          or = await sc.adjustCoins($.id, Xe, xe.trim());
-        (i((Xn) => Xn.map((Vt) => (Vt.id === or.user.id ? or.user : Vt))),
-          F(or.user),
-          o((Xn) => [or.transaction, ...Xn]),
-          ae(!1),
-          je(""),
-          n.success(
-            re === "grant" ? "سکه با موفقیت اعطا شد" : "سکه از کیف‌پول کسر شد",
-          ));
-      } catch (xe9) {
-        n.error((xe9 && xe9.message) || "خطا در ثبت تراکنش سکه");
-      } finally {
-        _t(!1);
-      }
-    },
-    ao = async () => {
-      if (!$) return;
-      const W = $.status === "temp_banned" || $.status === "perm_banned";
-      if (!Ee.trim()) {
-        n.warning("ذکر دلیل اقدام الزامی است");
-        return;
-      }
-      _t(!0);
-      try {
-        const Xe = await sc.toggleBan($.id, {
-          action: W ? "unban" : "ban",
-          type: oe,
-          hours: Number(Ce) || 24,
-          reason: Ee.trim(),
-        });
-        (i((Xn) => Xn.map((Vt) => (Vt.id === Xe.id ? Xe : Vt))), F(Xe));
-        const or = await bd.getAll();
-        (f(or.bans),
-          J(!1),
-          ht(""),
-          n.success(
-            W ? "مسدودیت کاربر برداشته شد" : "مسدودیت با موفقیت اعمال شد",
-          ));
-      } finally {
-        _t(!1);
-      }
-    },
-    oi = async () => {
-      if ($) {
-        _t(!0);
-        try {
-          const W = await sc.updateProfile($.id, ke);
-          (i((Xe) => Xe.map((or) => (or.id === W.id ? W : or))),
-            F(W),
-            te(!1),
-            n.success("پروفایل کاربر بروزرسانی شد"));
-        } finally {
-          _t(!1);
-        }
-      }
-    },
-    ci = async () => {
-      if ($) {
-        _t(!0);
-        try {
-          (await sc.deleteAccount($.id, "حذف توسط مدیر از پنل سوپرادمین"),
-            i((W) =>
-              W.map((Xe) =>
-                Xe.id === $.id ? { ...Xe, status: "deleted", online: !1 } : Xe,
-              ),
-            ),
-            F((W) => (W ? { ...W, status: "deleted", online: !1 } : null)),
-            Qe(!1),
-            n.success("حساب کاربر به وضعیت حذف‌شده منتقل شد"));
-        } finally {
-          _t(!1);
-        }
-      }
-    },
-    ui = (W) =>
-      W === "active"
-        ? u.jsx(fe, { tone: "mint", children: "فعال" })
-        : W === "temp_banned"
-          ? u.jsx(fe, { tone: "amber", children: "مسدود موقت" })
-          : W === "perm_banned"
-            ? u.jsx(fe, { tone: "rose", children: "مسدود دائم" })
-            : u.jsx(fe, { tone: "neutral", children: "حذف‌شده" }),
-    io = [
-      {
-        key: "user",
-        header: "کاربر و شناسه",
-        sortValue: (W) => W.displayName,
-        render: (W) =>
-          u.jsxs("div", {
-            className: "flex items-center gap-2.5",
-            children: [
-              u.jsxs("div", {
-                className:
-                  "relative grid size-9 shrink-0 place-items-center rounded-xl border border-[#2a3042] bg-[#232840] text-xs font-bold text-[#aeb8ff]",
-                children: [
-                  W.displayName.slice(0, 1),
-                  W.online &&
-                    u.jsx("span", {
-                      className:
-                        "absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-[#1a1e2a] bg-[#86dcb8]",
-                    }),
-                ],
-              }),
-              u.jsxs("div", {
-                children: [
-                  u.jsx("p", {
-                    className: "font-bold text-[#e7eaf3]",
-                    children: W.displayName,
-                  }),
-                  u.jsxs("p", {
-                    className: "font-mono text-[11px] text-[#949db3]",
-                    dir: "ltr",
-                    children: [
-                      W.publicId,
-                      " ",
-                      W.username ? `· ${W.username}` : "",
-                    ],
-                  }),
-                ],
-              }),
-            ],
-          }),
-      },
-      {
-        key: "platform",
-        header: "پلتفرم",
-        sortValue: (W) => W.platform,
-        render: (W) =>
-          u.jsxs("div", {
-            className: "space-y-1",
-            children: [
-              u.jsx(sr, { platform: W.platform }),
-              u.jsxs("p", {
-                className: "font-mono text-[10px] text-[#687189]",
-                dir: "ltr",
-                children: ["ID: ", W.platformUserId],
-              }),
-            ],
-          }),
-      },
-      {
-        key: "demographics",
-        header: "جنسیت / سن / شهر",
-        sortValue: (W) => W.age,
-        render: (W) =>
-          u.jsxs("div", {
-            children: [
-              u.jsxs("p", {
-                className: "text-xs font-medium text-[#e7eaf3]",
-                children: [
-                  W.gender === "male" ? "آقا" : "خانم",
-                  " · ",
-                  ve(W.age),
-                  " سال",
-                ],
-              }),
-              u.jsxs("div", {
-                className: "mt-1 flex items-center gap-1.5",
-                children: [
-                  u.jsxs(fe, {
-                    tone:
-                      W.ageGroup === "13-17"
-                        ? "lavender"
-                        : W.ageGroup === "incomplete"
-                          ? "amber"
-                          : "neutral",
-                    children: [
-                      W.ageGroup === "incomplete"
-                        ? "وضعیت: ثبت‌نام ناقص"
-                        : "رده ",
-                      W.ageGroup === "incomplete" ? "" : W.ageGroup,
-                    ],
-                  }),
-                  u.jsx("span", {
-                    className: "text-[11px] text-[#949db3]",
-                    children: W.city,
-                  }),
-                ],
-              }),
-            ],
-          }),
-      },
-      {
-        key: "coins",
-        header: "کیف‌پول",
-        sortValue: (W) => W.coinBalance,
-        render: (W) =>
-          u.jsx("span", {
-            className: "tabular-nums font-bold text-[#f1c27a]",
-            children: Yt(W.coinBalance),
-          }),
-      },
-      {
-        key: "activity",
-        header: "چت / گزارش",
-        sortValue: (W) => W.totalChats,
-        render: (W) =>
-          u.jsxs("div", {
-            className: "text-[11px]",
-            children: [
-              u.jsxs("p", {
-                className: "text-[#c4cad9]",
-                children: [
-                  ve(W.totalChats),
-                  " چت · ",
-                  ve(W.totalMessages),
-                  " پیام",
-                ],
-              }),
-              u.jsxs("p", {
-                className:
-                  W.reportsReceived > 0 ? "text-[#f5a3bb]" : "text-[#687189]",
-                children: [ve(W.reportsReceived), " گزارش دریافتی"],
-              }),
-            ],
-          }),
-      },
-      {
-        key: "status",
-        header: "وضعیت",
-        sortValue: (W) => W.status,
-        render: (W) =>
-          u.jsxs("div", {
-            className: "space-y-1",
-            children: [
-              ui(W.status),
-              W.searching &&
-                u.jsx(fe, { tone: "sky", children: "در صف جستجو" }),
-            ],
-          }),
-      },
-      {
-        key: "actions",
-        header: "مدیریت",
-        render: (W) =>
-          u.jsxs(Ae, {
-            size: "xs",
-            variant: "secondary",
-            onClick: (Xe) => {
-              (Xe.stopPropagation(), ro(W));
-            },
-            children: [u.jsx(EL, { className: "size-3.5" }), "پرونده"],
-          }),
-      },
-    ];
-  return e("users.view")
-    ? w
-      ? u.jsx(nn, {})
-      : u.jsxs("div", {
-          className: "space-y-6",
-          children: [
-            u.jsx(tn, {
-              title: "مدیریت کاربران",
-              description:
-                "جستجوی پیشرفته، بررسی پروفایل، کیف‌پول، تراکنش‌ها، سوابق مسدودیت، گزارش‌ها و دسترسی مجاز به تاریخچه چت.",
-            }),
-            u.jsxs("div", {
-              className: "grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4",
-              children: [
-                u.jsx(He, {
-                  label: "نتایج جستجو",
-                  value: searchTotal,
-                  icon: u.jsx(Pp, { className: "size-5" }),
-                  tone: "accent",
-                }),
-                u.jsx(He, {
-                  label: "کاربران آنلاین",
-                  value: r.filter((W) => W.online).length,
-                  icon: u.jsx(VT, { className: "size-5" }),
-                  tone: "mint",
-                }),
-                u.jsx(He, {
-                  label: "مسدود (موقت و دائم)",
-                  value: r.filter(
-                    (W) =>
-                      W.status === "temp_banned" || W.status === "perm_banned",
-                  ).length,
-                  icon: u.jsx(lx, { className: "size-5" }),
-                  tone: "rose",
-                }),
-                u.jsx(He, {
-                  label: "مجموع سکه در کیف‌پول‌ها",
-                  value: Yt(r.reduce((W, Xe) => W + Xe.coinBalance, 0)),
-                  icon: u.jsx(Cs, { className: "size-5" }),
-                  tone: "amber",
-                }),
-              ],
-            }),
-            u.jsx(Ze, {
-              className: "p-4",
-              children: u.jsxs("div", {
-                className:
-                  "grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-6",
-                children: [
-                  u.jsxs("div", {
-                    className: "relative xl:col-span-2",
-                    children: [
-                      u.jsx(Ts, {
-                        className:
-                          "pointer-events-none absolute top-3 right-3.5 size-4 text-[#687189]",
-                      }),
-                      u.jsx("input", {
-                        value: S,
-                        onChange: (W) => _(W.target.value),
-                        placeholder:
-                          "نام، @یوزرنیم، شناسه کاربر، آیدی تلگرام/بله یا شهر",
-                        "aria-label": "جستجوی کاربران",
-                        type: "search",
-                        className:
-                          "h-10 w-full rounded-xl border border-[#2a3042] bg-[#161925] pr-10 pl-3.5 text-xs text-[#e7eaf3] placeholder:text-[#687189] focus:border-[#97a4fb] focus:outline-none",
-                      }),
-                    ],
-                  }),
-                  u.jsxs(Xt, {
-                    value: A,
-                    onChange: (W) => E(W.target.value),
-                    children: [
-                      u.jsx("option", {
-                        value: "all",
-                        children: "همه پلتفرم‌ها",
-                      }),
-                      u.jsx("option", {
-                        value: "telegram",
-                        children: "تلگرام",
-                      }),
-                      u.jsx("option", { value: "bale", children: "بله" }),
-                    ],
-                  }),
-                  u.jsxs(Xt, {
-                    value: k,
-                    onChange: (W) => M(W.target.value),
-                    children: [
-                      u.jsx("option", {
-                        value: "all",
-                        children: "همه وضعیت‌ها",
-                      }),
-                      u.jsx("option", { value: "active", children: "فعال" }),
-                      u.jsx("option", {
-                        value: "temp_banned",
-                        children: "مسدود موقت",
-                      }),
-                      u.jsx("option", {
-                        value: "perm_banned",
-                        children: "مسدود دائم",
-                      }),
-                      u.jsx("option", {
-                        value: "blocked_bot",
-                        children: "بلاک‌کرده ربات",
-                      }),
-                      u.jsx("option", {
-                        value: "deleted",
-                        children: "حذف‌شده",
-                      }),
-                    ],
-                  }),
-                  u.jsxs(Xt, {
-                    value: z,
-                    onChange: (W) => C(W.target.value),
-                    children: [
-                      u.jsx("option", {
-                        value: "all",
-                        children: "همه رده‌های سنی",
-                      }),
-                      u.jsx("option", {
-                        value: "13-17",
-                        children: "نوجوانان (۱۳ تا ۱۷)",
-                      }),
-                      u.jsx("option", {
-                        value: "18-60",
-                        children: "بزرگسالان (۱۸ تا ۶۰)",
-                      }),
-                      u.jsx("option", {
-                        value: "incomplete",
-                        children: "ثبت‌نام ناقص (سن ۰)",
-                      }),
-                    ],
-                  }),
-                  u.jsxs(Xt, {
-                    value: T,
-                    onChange: (W) => O(W.target.value),
-                    children: [
-                      u.jsx("option", {
-                        value: "all",
-                        children: "همه جنسیت‌ها",
-                      }),
-                      u.jsx("option", { value: "male", children: "آقا" }),
-                      u.jsx("option", { value: "female", children: "خانم" }),
-                    ],
-                  }),
-                ],
-              }),
-            }),
-            u.jsxs("div", {className:"flex flex-wrap items-center justify-between gap-3", children:[
-              u.jsx("span", {role:"status", "aria-live":"polite", children: searchBusy ? "در حال جستجو…" : searchError || `${ve(searchTotal)} کاربر یافت شد`}),
-              u.jsxs("div", {className:"flex gap-3", children:[
-                u.jsx(Ae,{disabled:searchPage<=1 || searchBusy,onClick:()=>setSearchPage(p=>p-1),children:"قبلی"}),
-                u.jsx("span",{children:`صفحه ${ve(searchPage)}`}),
-                u.jsx(Ae,{disabled:searchPage*50>=searchTotal || searchBusy,onClick:()=>setSearchPage(p=>p+1),children:"بعدی"})
-              ]})
-            ]}),
-            u.jsx(Rr, { data: Br, columns: io, onRowClick: ro, pageSize:50 }),
-            u.jsx(xr, {
-              open: !!$,
-              onClose: () => F(null),
-              size: "xl",
-              title: $ ? `پرونده کاربر: ${$.displayName} (${$.publicId})` : "",
-              description: $
-                ? `ثبت‌نام: ${tt($.registeredAt)} · آخرین بازدید: ${tt($.lastSeenAt)}`
-                : "",
-              children:
-                $ &&
-                u.jsxs("div", {
-                  className: "space-y-5",
-                  children: [
-                    u.jsxs("div", {
-                      className:
-                        "flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#2a3042] bg-[#161925] p-4",
-                      children: [
-                        u.jsxs("div", {
-                          className: "flex flex-wrap items-center gap-2",
-                          children: [
-                            u.jsx(sr, { platform: $.platform }),
-                            ui($.status),
-                            u.jsxs(fe, {
-                              tone: "lavender",
-                              children: ["رده سنی ", $.ageGroup],
-                            }),
-                            u.jsx(fe, {
-                              tone: "amber",
-                              children: Yt($.coinBalance),
-                            }),
-                          ],
-                        }),
-                        u.jsxs("div", {
-                          className: "flex flex-wrap items-center gap-2",
-                          children: [
-                            e("users.coins") &&
-                              u.jsxs(Ae, {
-                                size: "xs",
-                                variant: "secondary",
-                                onClick: () => {
-                                  (R("grant"), ae(!0));
-                                },
-                                children: [
-                                  u.jsx(Cs, {
-                                    className: "size-3.5 text-[#f1c27a]",
-                                  }),
-                                  "اعطا / کسر سکه",
-                                ],
-                              }),
-                            e("users.edit") &&
-                              u.jsxs(Ae, {
-                                size: "xs",
-                                variant: "secondary",
-                                onClick: () => {
-                                  (ce({
-                                    displayName: $.displayName,
-                                    city: $.city,
-                                    age: $.age,
-                                    gender: $.gender,
-                                  }),
-                                    te(!0));
-                                },
-                                children: [
-                                  u.jsx(lT, { className: "size-3.5" }),
-                                  "ویرایش پروفایل",
-                                ],
-                              }),
-                            e("users.ban") &&
-                              $.status !== "deleted" &&
-                              u.jsx(Ae, {
-                                size: "xs",
-                                variant:
-                                  $.status === "active" ? "danger" : "success",
-                                onClick: () => J(!0),
-                                children:
-                                  $.status === "active"
-                                    ? u.jsxs(u.Fragment, {
-                                        children: [
-                                          u.jsx(lx, { className: "size-3.5" }),
-                                          "مسدودسازی",
-                                        ],
-                                      })
-                                    : u.jsxs(u.Fragment, {
-                                        children: [
-                                          u.jsx(Dr, { className: "size-3.5" }),
-                                          "رفع مسدودیت",
-                                        ],
-                                      }),
-                              }),
-                            e("users.delete") &&
-                              $.status !== "deleted" &&
-                              u.jsxs(Ae, {
-                                size: "xs",
-                                variant: "danger",
-                                onClick: () => Qe(!0),
-                                children: [
-                                  u.jsx(wc, { className: "size-3.5" }),
-                                  "حذف حساب",
-                                ],
-                              }),
-                          ],
-                        }),
-                      ],
-                    }),
-                    u.jsx(Sr, {
-                      value: U,
-                      onChange: H,
-                      tabs: [
-                        { value: "profile", label: "پروفایل و آمار" },
-                        {
-                          value: "wallet",
-                          label: "کیف‌پول و تراکنش‌ها",
-                          count: li.length,
-                        },
-                        {
-                          value: "bans",
-                          label: "سوابق مسدودیت",
-                          count: Da.length,
-                        },
-                        {
-                          value: "reports",
-                          label: "گزارش‌ها",
-                          count: Ra.length,
-                        },
-                        {
-                          value: "chats",
-                          label: "تاریخچه چت‌ها",
-                          count: ja.length,
-                        },
-                      ],
-                    }),
-                    U === "profile" &&
-                      u.jsx("div", {
-                        className:
-                          "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3",
-                        children: [
-                          { label: "شناسه عمومی هم‌چت", val: $.publicId },
-                          { label: "شناسه پلتفرم", val: $.platformUserId },
-                          {
-                            label: "نام کاربری",
-                            val: $.username || "ثبت نشده",
-                          },
-                          {
-                            label: "جنسیت و سن",
-                            val: `${$.gender === "male" ? "آقا" : "خانم"} — ${ve($.age)} سال`,
-                          },
-                          {
-                            label: "شهر و زبان",
-                            val: `${$.city} (${$.language.toUpperCase()})`,
-                          },
-                          {
-                            label: "کل چت‌ها و پیام‌ها",
-                            val: `${ve($.totalChats)} چت / ${ve($.totalMessages)} پیام`,
-                          },
-                          {
-                            label: "تعداد دعوت موفق",
-                            val: `${ve($.referralCount)} کاربر`,
-                          },
-                          {
-                            label: "گزارش‌های دریافتی / ارسالی",
-                            val: `${ve($.reportsReceived)} / ${ve($.reportsSent)}`,
-                          },
-                          {
-                            label: "دفعات مسدودیت",
-                            val: `${ve($.banCount)} بار`,
-                          },
-                        ].map((W) =>
-                          u.jsxs(
-                            "div",
-                            {
-                              className:
-                                "rounded-xl border border-[#2a3042] bg-[#161925] p-3",
-                              children: [
-                                u.jsx("p", {
-                                  className: "text-[11px] text-[#687189]",
-                                  children: W.label,
-                                }),
-                                u.jsx("p", {
-                                  className:
-                                    "mt-1 text-xs font-bold text-[#e7eaf3]",
-                                  children: W.val,
-                                }),
-                              ],
-                            },
-                            W.label,
-                          ),
-                        ),
-                      }),
-                    U === "wallet" &&
-                      u.jsx("div", {
-                        className: "space-y-2.5",
-                        children:
-                          li.length === 0
-                            ? u.jsx("p", {
-                                className:
-                                  "py-6 text-center text-xs text-[#949db3]",
-                                children:
-                                  "تراکنشی در نمونه فعلی برای این کاربر ثبت نشده است.",
-                              })
-                            : li.map((W) =>
-                                u.jsxs(
-                                  "div",
-                                  {
-                                    className:
-                                      "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2a3042] bg-[#161925] px-4 py-3 text-xs",
-                                    children: [
-                                      u.jsxs("div", {
-                                        children: [
-                                          u.jsx("p", {
-                                            className:
-                                              "font-semibold text-[#e7eaf3]",
-                                            children: W.description,
-                                          }),
-                                          u.jsx("p", {
-                                            className:
-                                              "mt-0.5 text-[11px] text-[#687189]",
-                                            children: tt(W.createdAt),
-                                          }),
-                                        ],
-                                      }),
-                                      u.jsxs("div", {
-                                        className: "text-left",
-                                        children: [
-                                          u.jsx("p", {
-                                            className:
-                                              W.amount >= 0
-                                                ? "font-bold text-[#86dcb8]"
-                                                : "font-bold text-[#f5a3bb]",
-                                            children:
-                                              W.amount >= 0
-                                                ? `+${Yt(W.amount)}`
-                                                : Yt(W.amount),
-                                          }),
-                                          u.jsxs("p", {
-                                            className:
-                                              "text-[10px] text-[#949db3]",
-                                            children: [
-                                              "مانده: ",
-                                              Yt(W.balanceAfter),
-                                            ],
-                                          }),
-                                        ],
-                                      }),
-                                    ],
-                                  },
-                                  W.id,
-                                ),
-                              ),
-                      }),
-                    U === "bans" &&
-                      u.jsx("div", {
-                        className: "space-y-2.5",
-                        children:
-                          Da.length === 0
-                            ? u.jsx("p", {
-                                className:
-                                  "py-6 text-center text-xs text-[#949db3]",
-                                children:
-                                  "سابقه مسدودیتی برای این کاربر وجود ندارد.",
-                              })
-                            : Da.map((W) =>
-                                u.jsxs(
-                                  "div",
-                                  {
-                                    className:
-                                      "rounded-xl border border-[#2a3042] bg-[#161925] p-3.5 text-xs",
-                                    children: [
-                                      u.jsxs("div", {
-                                        className:
-                                          "flex flex-wrap items-center justify-between gap-2",
-                                        children: [
-                                          u.jsxs("div", {
-                                            className:
-                                              "flex items-center gap-2",
-                                            children: [
-                                              u.jsx(fe, {
-                                                tone:
-                                                  W.type === "permanent"
-                                                    ? "rose"
-                                                    : "amber",
-                                                children:
-                                                  W.type === "permanent"
-                                                    ? "مسدودیت دائم"
-                                                    : "مسدودیت موقت",
-                                              }),
-                                              u.jsx(fe, {
-                                                tone:
-                                                  W.status === "active"
-                                                    ? "rose"
-                                                    : "neutral",
-                                                children:
-                                                  W.status === "active"
-                                                    ? "فعال"
-                                                    : W.status === "revoked"
-                                                      ? "لغوشده"
-                                                      : "منقضی",
-                                              }),
-                                            ],
-                                          }),
-                                          u.jsx("span", {
-                                            className:
-                                              "text-[11px] text-[#687189]",
-                                            children: tt(W.issuedAt),
-                                          }),
-                                        ],
-                                      }),
-                                      u.jsx("p", {
-                                        className: "mt-2 text-[#c4cad9]",
-                                        children: W.reason,
-                                      }),
-                                      u.jsxs("p", {
-                                        className:
-                                          "mt-1 text-[11px] text-[#687189]",
-                                        children: ["صادرکننده: ", W.issuedBy],
-                                      }),
-                                    ],
-                                  },
-                                  W.id,
-                                ),
-                              ),
-                      }),
-                    U === "reports" &&
-                      u.jsx("div", {
-                        className: "space-y-2.5",
-                        children:
-                          Ra.length === 0
-                            ? u.jsx("p", {
-                                className:
-                                  "py-6 text-center text-xs text-[#949db3]",
-                                children:
-                                  "گزارشی مرتبط با این کاربر ثبت نشده است.",
-                              })
-                            : Ra.map((W) =>
-                                u.jsxs(
-                                  "div",
-                                  {
-                                    className:
-                                      "rounded-xl border border-[#2a3042] bg-[#161925] p-3.5 text-xs",
-                                    children: [
-                                      u.jsxs("div", {
-                                        className:
-                                          "flex items-center justify-between",
-                                        children: [
-                                          u.jsxs("span", {
-                                            className:
-                                              "font-bold text-[#e7eaf3]",
-                                            children: [
-                                              W.id,
-                                              " — ",
-                                              fx[W.reason],
-                                            ],
-                                          }),
-                                          u.jsx(fe, {
-                                            tone:
-                                              W.status === "pending"
-                                                ? "amber"
-                                                : "mint",
-                                            children: W.status,
-                                          }),
-                                        ],
-                                      }),
-                                      u.jsx("p", {
-                                        className: "mt-1.5 text-[#949db3]",
-                                        children: W.details,
-                                      }),
-                                    ],
-                                  },
-                                  W.id,
-                                ),
-                              ),
-                      }),
-                    U === "chats" &&
-                      u.jsxs("div", {
-                        className: "space-y-3",
-                        children: [
-                          !t &&
-                            u.jsxs("div", {
-                              className:
-                                "flex items-center gap-2 rounded-xl border border-[#4d3b1e] bg-[#33291a]/50 px-3.5 py-2.5 text-[11px] text-[#f1c27a]",
-                              children: [
-                                u.jsx(zr, { className: "size-3.5 shrink-0" }),
-                                "مطابق سیاست دسترسی، نقش غیر از Owner صرفاً مجاز به مشاهده مکالمات دارای گزارش است.",
-                              ],
-                            }),
-                          ja.length === 0
-                            ? u.jsx("p", {
-                                className:
-                                  "py-6 text-center text-xs text-[#949db3]",
-                                children:
-                                  "مکالمه قابل مشاهده‌ای در بازه نگهداری ۳۰ روزه یافت نشد.",
-                              })
-                            : ja.map((W) =>
-                                u.jsxs(
-                                  "div",
-                                  {
-                                    className:
-                                      "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2a3042] bg-[#161925] p-3.5 text-xs",
-                                    children: [
-                                      u.jsxs("div", {
-                                        className: "flex items-center gap-2.5",
-                                        children: [
-                                          u.jsx(Vs, {
-                                            className: "size-4 text-[#97a4fb]",
-                                          }),
-                                          u.jsxs("div", {
-                                            children: [
-                                              u.jsxs("p", {
-                                                className:
-                                                  "font-bold text-[#e7eaf3]",
-                                                children: [
-                                                  W.id,
-                                                  " (",
-                                                  W.participants[0].displayName,
-                                                  " ↔ ",
-                                                  W.participants[1].displayName,
-                                                  ")",
-                                                ],
-                                              }),
-                                              u.jsxs("p", {
-                                                className:
-                                                  "text-[11px] text-[#949db3]",
-                                                children: [
-                                                  ve(W.messageCount),
-                                                  " پیام · شروع: ",
-                                                  tt(W.startedAt),
-                                                ],
-                                              }),
-                                            ],
-                                          }),
-                                        ],
-                                      }),
-                                      u.jsxs("div", {
-                                        className: "flex items-center gap-2",
-                                        children: [
-                                          W.hasReport &&
-                                            u.jsx(fe, {
-                                              tone: "rose",
-                                              children: "دارای گزارش",
-                                            }),
-                                          u.jsxs(fe, {
-                                            tone: "neutral",
-                                            children: [
-                                              "انقضا: ",
-                                              tt(W.expiresAt).split("—")[0],
-                                            ],
-                                          }),
-                                        ],
-                                      }),
-                                    ],
-                                  },
-                                  W.id,
-                                ),
-                              ),
-                        ],
-                      }),
-                  ],
-                }),
-            }),
-            u.jsx(xr, {
-              open: me,
-              onClose: () => ae(!1),
-              size: "sm",
-              title: "تغییر دستی موجودی سکه کاربر",
-              footer: u.jsxs(u.Fragment, {
-                children: [
-                  u.jsx(Ae, {
-                    variant: "ghost",
-                    onClick: () => ae(!1),
-                    children: "انصراف",
-                  }),
-                  u.jsx(Ae, {
-                    variant: "primary",
-                    loading: Be,
-                    onClick: Wn,
-                    children: "ثبت در دفتر کل سکه",
-                  }),
-                ],
-              }),
-              children: u.jsxs("div", {
-                className: "space-y-4",
-                children: [
-                  u.jsx(Sr, {
-                    value: re,
-                    onChange: R,
-                    tabs: [
-                      { value: "grant", label: "اعطای سکه (+)" },
-                      { value: "deduct", label: "کسر سکه (-)" },
-                    ],
-                  }),
-                  u.jsx("p", {
-                    className: "text-xs text-[#687189]",
-                    children:
-                      "موجودی فعلی: " + ($ ? $.coinBalance || 0 : 0) + " سکه",
-                  }),
-                  u.jsx(Ke, {
-                    label: "تعداد سکه",
-                    type: "number",
-                    min: 1,
-                    value: I,
-                    onChange: (W) => K(W.target.value),
-                  }),
-                  u.jsx(Ke, {
-                    label: "علت ثبت در دفتر کل (الزامی برای ممیزی)",
-                    placeholder: "مثلاً: جبران خطای پرداخت یا هدیه پشتیبانی",
-                    value: xe,
-                    onChange: (W) => je(W.target.value),
-                  }),
-                ],
-              }),
-            }),
-            u.jsx(xr, {
-              open: L,
-              onClose: () => J(!1),
-              size: "sm",
-              title:
-                $?.status === "active"
-                  ? "مسدودسازی کاربر"
-                  : "رفع مسدودیت کاربر",
-              footer: u.jsxs(u.Fragment, {
-                children: [
-                  u.jsx(Ae, {
-                    variant: "ghost",
-                    onClick: () => J(!1),
-                    children: "انصراف",
-                  }),
-                  u.jsx(Ae, {
-                    variant: $?.status === "active" ? "danger" : "success",
-                    loading: Be,
-                    onClick: ao,
-                    children: "تأیید و اعمال",
-                  }),
-                ],
-              }),
-              children: u.jsxs("div", {
-                className: "space-y-4",
-                children: [
-                  $?.status === "active" &&
-                    u.jsxs(u.Fragment, {
-                      children: [
-                        u.jsxs(Xt, {
-                          label: "نوع مسدودیت",
-                          value: oe,
-                          onChange: (W) => we(W.target.value),
-                          children: [
-                            u.jsx("option", {
-                              value: "temporary",
-                              children: "مسدودیت موقت (بدون امکان اعتراض)",
-                            }),
-                            u.jsx("option", {
-                              value: "permanent",
-                              children: "مسدودیت دائم (دارای امکان ثبت اعتراض)",
-                            }),
-                          ],
-                        }),
-                        oe === "temporary" &&
-                          u.jsx(Ke, {
-                            label: "مدت مسدودیت (ساعت)",
-                            type: "number",
-                            min: 1,
-                            value: Ce,
-                            onChange: (W) => Le(W.target.value),
-                          }),
-                      ],
-                    }),
-                  u.jsx(Ke, {
-                    label: "دلیل اقدام (ثبت در گزارش ممیزی)",
-                    placeholder: "توضیح شفاف برای سوابق نظارتی...",
-                    value: Ee,
-                    onChange: (W) => ht(W.target.value),
-                  }),
-                ],
-              }),
-            }),
-            u.jsx(xr, {
-              open: be,
-              onClose: () => te(!1),
-              size: "sm",
-              title: "ویرایش مشخصات پروفایل کاربر",
-              footer: u.jsxs(u.Fragment, {
-                children: [
-                  u.jsx(Ae, {
-                    variant: "ghost",
-                    onClick: () => te(!1),
-                    children: "انصراف",
-                  }),
-                  u.jsx(Ae, {
-                    variant: "primary",
-                    loading: Be,
-                    onClick: oi,
-                    children: "ذخیره تغییرات",
-                  }),
-                ],
-              }),
-              children: u.jsxs("div", {
-                className: "space-y-3.5",
-                children: [
-                  u.jsx(Ke, {
-                    label: "نام نمایشی",
-                    value: ke.displayName,
-                    onChange: (W) =>
-                      ce((Xe) => ({ ...Xe, displayName: W.target.value })),
-                  }),
-                  u.jsx(Ke, {
-                    label: "شهر",
-                    value: ke.city,
-                    onChange: (W) =>
-                      ce((Xe) => ({ ...Xe, city: W.target.value })),
-                  }),
-                  u.jsxs("div", {
-                    className: "grid grid-cols-2 gap-3",
-                    children: [
-                      u.jsx(Ke, {
-                        label: "سن (۱۳ تا ۶۰)",
-                        type: "number",
-                        min: 13,
-                        max: 60,
-                        value: ke.age,
-                        onChange: (W) =>
-                          ce((Xe) => ({ ...Xe, age: Number(W.target.value) })),
-                      }),
-                      u.jsxs(Xt, {
-                        label: "جنسیت",
-                        value: ke.gender,
-                        onChange: (W) =>
-                          ce((Xe) => ({ ...Xe, gender: W.target.value })),
-                        children: [
-                          u.jsx("option", { value: "male", children: "آقا" }),
-                          u.jsx("option", {
-                            value: "female",
-                            children: "خانم",
-                          }),
-                        ],
-                      }),
-                    ],
-                  }),
-                ],
-              }),
-            }),
-            u.jsx(y5, {
-              open: Ut,
-              onClose: () => Qe(!1),
-              onConfirm: ci,
-              loading: Be,
-              title: "حذف حساب کاربری",
-              message: `آیا از حذف حساب «${$?.displayName}» مطمئن هستید؟ مطابق سیاست حریم خصوصی، دسترسی کاربر فوراً قطع شده و داده‌ها در چرخه پاک‌سازی قرار می‌گیرند.`,
-              confirmLabel: "حذف قطعی حساب",
-            }),
-          ],
-        })
-    : u.jsx(en, {});
-}
 function xme() {
   const { hasPermission: e } = Bt(),
     t = ln(),
@@ -66460,6 +65385,7 @@ function Vme() {
 }
 const MonetizationScreen = createMonetizationScreen({b,u,Te,Ke,Ae,ln,Bt});
 const PasswordChangeForm = createPasswordChangeForm({b,u,ln,Te,Ke,Ae});
+const UsersManagerScreen = createUsersManager({b,u,Te,Bt,ln,Ae,fe,Ke,Xt,Ms,xr,sr,ve,tt,JB,Ma,Yl,Sr,isTypingTarget,icons:{open:EL,reset:mT,coins:Cs,ban:lx,check:Xr,copy:cx}});
 
 function Hme() {
   const { hasPermission: e, admin: t } = Bt(),
@@ -67083,7 +66009,7 @@ function qme() {
               element: u.jsx(Kme, {}),
               children: [
                 u.jsx(zt, { path: "/", element: u.jsx(gme, {}) }),
-                u.jsx(zt, { path: "/users", element: u.jsx(bme, {}) }),
+                u.jsx(zt, { path: "/users", element: u.jsx(UsersManagerScreen, {}) }),
                 u.jsx(zt, { path: "/chats", element: u.jsx(xme, {}) }),
                 u.jsx(zt, { path: "/reports", element: u.jsx(wme, {}) }),
                 u.jsx(zt, { path: "/moderation", element: u.jsx(jme, {}) }),
