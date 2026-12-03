@@ -344,7 +344,8 @@ async def test_start_resumes_signup_without_losing_collected_fields(step,extra,a
     await bot.process_update("telegram",{"update_id":93001,"message":{"message_id":1,"chat":{"id":9300},"from":{"id":9300},"text":"/start"}})
     async with db.session_scope() as s:
         user=await s.get(db.User,user.id)
-        assert user.state==state
+        # v2.8 adds a step timestamp ("ts"); every collected field must survive
+        assert {k:v for k,v in user.state.items() if k!="ts"}==state
         assert not (await s.execute(select(db.QueueEntry).where(db.QueueEntry.user_id==user.id))).scalar_one_or_none()
 
 

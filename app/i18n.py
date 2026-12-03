@@ -426,6 +426,27 @@ S = {
     "btn_chat_tools": {"fa": "👛 سکه و امکانات", "en": "👛 Coins & perks", "ru": "👛 Монеты и опции"},
     "btn_chat_back_panel": {"fa": "💬 بازگشت به پنل گفتگو", "en": "💬 Back to chat panel", "ru": "💬 К панели чата"},
 
+    # ------------------------------------------- v2.8 chat UX hardening ----
+    "chat_input_closed": {"fa": "ℹ️ کاری که نیمه‌کاره گذاشته بودی بسته شد و پیامت برای هم‌چتت ارسال شد 💬",
+                          "en": "ℹ️ The unfinished step was closed and your message was sent to your partner 💬",
+                          "ru": "ℹ️ Незавершённое действие закрыто, а сообщение отправлено собеседнику 💬"},
+    "chat_flow_cancelled": {"fa": "✅ لغو شد. برگشتی به گفتگو 💬", "en": "✅ Cancelled. Back to your chat 💬", "ru": "✅ Отменено. Возврат к чату 💬"},
+    "msg_rejected_type": {"fa": "🚫 این نوع پیام (مثل تاس، نظرسنجی، استوری یا مکان‌نما) در چت ناشناس ارسال نمی‌شه.\n💡 متن، عکس، ویس، ویدیو، گیف و فایل قابل ارسالن ✅",
+                          "en": "🚫 This kind of message (dice, poll, story, venue…) can't be sent in an anonymous chat.\n💡 Text, photos, voice, video, GIFs and files work ✅",
+                          "ru": "🚫 Такой тип сообщения (кубик, опрос, история, место…) нельзя отправить в анонимном чате.\n💡 Текст, фото, голос, видео, GIF и файлы — можно ✅"},
+    "msg_not_delivered": {"fa": "⚠️ پیامت به هم‌چت نرسید (مشکل موقت ارتباط). هزینه‌اش برگشت داده شد؛ چند لحظه بعد دوباره بفرست 🔁",
+                          "en": "⚠️ Your message didn't reach your partner (temporary connection issue). It was not charged — please send it again in a moment 🔁",
+                          "ru": "⚠️ Сообщение не доставлено (временная ошибка связи). Монеты возвращены — отправьте ещё раз чуть позже 🔁"},
+    "partner_unreachable": {"fa": "🔌 هم‌چتت دیگه در دسترس نیست (ربات رو بسته یا حسابش غیرفعال شده)، برای همین گفتگو تموم شد. هزینهٔ آخرین پیامت برگشت داده شد.\n🔍 برای پیدا کردن هم‌چت جدید دکمهٔ زیر رو بزن 👇",
+                            "en": "🔌 Your partner is no longer reachable (they blocked the bot or deactivated their account), so the chat has ended. Your last message was not charged.\n🔍 Tap below to find a new partner 👇",
+                            "ru": "🔌 Собеседник больше недоступен (заблокировал бота или удалил аккаунт), чат завершён. Последнее сообщение не списано.\n🔍 Нажмите ниже, чтобы найти нового собеседника 👇"},
+    "still_searching": {"fa": "🔍⏳ هنوز داریم برات هم‌چت پیدا می‌کنیم؛ این پیام برای کسی ارسال نشد.\n🔔 به محض وصل شدن خبرت می‌کنیم.",
+                        "en": "🔍⏳ Still looking for a partner — this message wasn't sent to anyone.\n🔔 We'll notify you as soon as you're connected.",
+                        "ru": "🔍⏳ Всё ещё ищем собеседника — это сообщение никому не отправлено.\n🔔 Сообщим, как только вас соединим."},
+    "edit_not_relayed": {"fa": "✏️ ویرایش پیام برای هم‌چتت ارسال نمی‌شه؛ اگه لازمه، متن درست رو دوباره بفرست.",
+                         "en": "✏️ Edits aren't sent to your partner — if needed, send the corrected text again.",
+                         "ru": "✏️ Правки не пересылаются собеседнику — при необходимости отправьте исправленный текст заново."},
+
     # ---------------------------------------- v2.7 coins ran out mid-chat ----
     "coins_out_self": {"fa": "🪙😕 سکه شما تمام شد!\n\n🛒 با استفاده از پنل زیر سکه خریداری کنید که چت ادامه پیدا کنه 💬",
                        "en": "🪙😕 You're out of coins!\n\n🛒 Buy coins with the panel below so the chat can continue 💬",

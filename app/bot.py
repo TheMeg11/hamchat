@@ -31,6 +31,69 @@ TEXT_ENTRY_STEPS = frozenset({
 })
 CANCEL_WORDS = frozenset({"لغو", "cancel", "/cancel"})
 
+# ---- v2.8: in-chat input guard ---------------------------------------------
+# A text-entry step (edit age, promo code, custom amount, bio…) must never
+# swallow chat messages. Decision table for «user is in an active chat AND has
+# a pending step»:
+#   stale   – step started before this chat (or has no timestamp) → drop it,
+#             relay the message silently;
+#   cancel  – «لغو»/cancel → drop it, show the chat panel;
+#   process – input fits the step (digits for amounts, a code-like token for a
+#             promo, a photo for the photo step, text for free-text steps);
+#   close   – input does not fit → drop the step, tell the user briefly and
+#             relay the message to the partner (chat has priority).
+CHAT_NUMERIC_STEPS = frozenset({"custom_coins", "edit_age"})
+CHAT_TEXT_STEPS = frozenset({"bio", "edit_name", "anon_msg", "anon_reply",
+                             "direct_msg_target", "direct_msg_text", "friend_msg"})
+_PROMO_TOKEN = __import__("re").compile(r"^[A-Za-z0-9_\-]{3,32}$")
+_ANY_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+IN_CHAT_STEP_TTL = 600  # seconds a deliberately opened step stays armed in a chat
+
+
+async def _conversation_moved_on(s, chat: Chat, user: User, state: Optional[dict]) -> bool:
+    """True when the user's text is most likely a chat reply rather than the
+    answer to the step they opened: the partner wrote since the step started
+    (e.g. «how old are you?» → «25» is NOT an age edit), or it is too old."""
+    import time as _time
+    from datetime import datetime as _dt, timezone as _tz
+    from .db import state_started_at
+    ts = state_started_at(state)
+    if _time.time() - ts > IN_CHAT_STEP_TTL:
+        return True
+    since = _dt.fromtimestamp(ts, _tz.utc).replace(tzinfo=None)
+    other = chat.user_b_id if chat.user_a_id == user.id else chat.user_a_id
+    with s.no_autoflush:
+        spoke = (await s.execute(select(ChatMessage.id).where(
+            ChatMessage.chat_id == chat.id, ChatMessage.sender_id == other,
+            ChatMessage.created_at >= since).limit(1))).first()
+    return spoke is not None
+
+
+def chat_input_decision(state: Optional[dict], chat: Chat, text: str, msg: dict) -> str:
+    from datetime import timezone as _tz
+    from .db import state_started_at
+    step = str((state or {}).get("step") or "")
+    if not step:
+        return "none"
+    started = chat.started_at.replace(tzinfo=_tz.utc).timestamp() if chat.started_at else 0.0
+    if state_started_at(state) < started:
+        return "stale"
+    raw = (text or "").strip()
+    is_text = bool(msg.get("text"))
+    if is_text and raw.lower() in CANCEL_WORDS:
+        return "cancel"
+    if step in CHAT_NUMERIC_STEPS:
+        return "process" if is_text and raw.translate(_ANY_DIGITS).isdigit() else "close"
+    if step == "m_promo":
+        return "process" if is_text and _PROMO_TOKEN.match(raw) else "close"
+    if step == "photo":
+        return "process" if msg.get("photo") else "close"
+    if step in CHAT_TEXT_STEPS or step.startswith("adm"):
+        return "process" if is_text else "close"
+    return "stale"  # registration / appeal / unknown steps never belong to a chat
+
 
 def kb(*rows):
     return [list(r) for r in rows]
@@ -705,6 +768,8 @@ async def cmd_start(user: User, payload: str = "") -> None:
                 blocked = await s.execute(select(Block).where(
                     Block.blocker_id == target.id, Block.blocked_id == u.id))
                 if blocked.scalar_one_or_none():
+                    # v2.8: say it explicitly instead of a silent main menu
+                    await send(u, "anon_sender_blocked_notice")
                     await main_menu(u)
                     return
                 u.state = _st_with_after(u.state, {"step": "anon_msg", "target": target.id, **({"topic":topic.id} if topic else {})})
@@ -1406,6 +1471,11 @@ async def run_match_cycle() -> None:
             ua, ub, _charged = matched
             chat = await service.active_chat_for(s, ua.id)
             chat_id = chat.id
+            # v2.8: a half-finished input step must not follow anyone into a chat
+            for person in (ua, ub):
+                row = await s.get(User, person.id)
+                if row is not None and (row.state or {}).get("step"):
+                    row.state = None
         delivered = []
         for me, other in ((ua,ub),(ub,ua)):
             card = tr(me.language, "matched", name=other.display_name, age=other.age,
@@ -2038,13 +2108,16 @@ async def start_custom_invoice(user: User, coins: int) -> None:
         app_cfg = await service.get_setting(s, "app")
         pay_tg = app_cfg.get("paymentsTelegramEnabled", True) and bool(settings.telegram_bot_token)
         pay_bale = app_cfg.get("paymentsBaleEnabled", False) and bool(settings.bale_provider_token)
-        if user.platform == "telegram" and not pay_tg:
-            await send(u, "pay_unavailable")
+        u.state = None  # v2.8: never leave the user stuck in the amount step
+        if (user.platform == "telegram" and not pay_tg) or (user.platform == "bale" and not pay_bale):
+            live = await service.active_chat_for(s, u.id)
+            await s.commit()
+            if live:
+                await send(u, "pay_unavailable", kind="chat", chat_id=live.id,
+                           keyboard=[[btn(tr(u.language, "btn_chat_back_panel"), "chat_back")]])
+            else:
+                await send(u, "pay_unavailable", keyboard=back_kb(u.language))
             return
-        if user.platform == "bale" and not pay_bale:
-            await send(u, "pay_unavailable")
-            return
-        u.state = None
         if not store_cfg.get("customMinCoins", 10) <= coins <= store_cfg.get("customMaxCoins", 5000):
             return
         amount = service.coins_price_stars(store_cfg, coins) if u.platform == "telegram" else service.coins_price_toman(store_cfg, coins) * 10
@@ -2148,6 +2221,27 @@ async def handle_message(platform: str, msg: dict) -> None:
         # --- registration FSM ---
         state = user.state or {}
         step = state.get("step")
+        # v2.8: chat messages always win over a forgotten/unfitting input step
+        if (step and user.status == "active" and not needs_registration(user)
+                and (not text.startswith("/") or text.strip().lower() == "/cancel")):
+            with s.no_autoflush:  # don't take the SQLite write lock before nested flows run
+                live_chat = await service.active_chat_for(s, user.id)
+            if live_chat is not None:
+                decision = chat_input_decision(state, live_chat, text, msg)
+                if decision == "process" and await _conversation_moved_on(s, live_chat, user, state):
+                    decision = "close"
+                if decision == "cancel":
+                    user.state = None
+                    live_id = live_chat.id
+                    await s.commit()
+                    await send_controls(user, live_id, text=tr(user.language, "chat_flow_cancelled"))
+                    return
+                if decision in ("stale", "close"):
+                    log.info("in-chat input step %s dropped (%s) for user %s", step, decision, user.id)
+                    user.state = None
+                    state, step = {}, None
+                    if decision == "close":
+                        await send(user, "chat_input_closed")
         if step in {"birth_year", "birth_month", "birth_day", "edit_age", "custom_coins"}:
             text = text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
         if step == "m_promo" and (not text.startswith("/") or text.strip().lower()=="/cancel"):
@@ -2162,8 +2256,23 @@ async def handle_message(platform: str, msg: dict) -> None:
             return
         if text.startswith("/"):
             if step=="m_promo": user.state=None
-            await s.commit()
             cmd, _, args = text.partition(" ")
+            low_cmd = cmd.split("@")[0].lower()
+            # v2.8: a command always abandons a pending (post-signup) text step.
+            # /skip and /cancel used to fall through to the main menu while the
+            # step stayed armed, so the next random text became the bio/name.
+            if (step and not needs_registration(user) and not str(step).startswith("adm")
+                    and step in TEXT_ENTRY_STEPS | {"m_promo"}):
+                user.state = None
+                if low_cmd in ("/skip", "/cancel"):
+                    await s.commit()
+                    if low_cmd == "/skip" and step in ("bio", "photo"):
+                        await show_profile(user)
+                    else:
+                        await send(user, "flow_cancelled")
+                        await main_menu(user)
+                    return
+            await s.commit()
             # v2.3.4: unfinished signups may only use the harmless commands —
             # /search, /profile, /store … used to bypass the whole signup.
             if (needs_registration(user) and cmd.split("@")[0].lower()
@@ -2201,8 +2310,12 @@ async def handle_message(platform: str, msg: dict) -> None:
                     log.exception("restore upload download failed")
         # --- profile photo upload step ---
         if step == "photo":
-            if msg.get("photo"):
-                user.photo_file_id = msg["photo"][-1].get("file_id")
+            if not msg.get("photo"):
+                # v2.8: text/stickers here used to answer «profile updated»
+                # although nothing changed — ask again (لغو / /skip still work).
+                await send(user, "ask_photo")
+                return
+            user.photo_file_id = msg["photo"][-1].get("file_id")
             user.state = None
             await send(user, "profile_updated")
             await show_profile(user)
@@ -2379,8 +2492,15 @@ async def handle_message(platform: str, msg: dict) -> None:
             # answer with the "not in chat" hint + CTAs instead (admins keep
             # the menu: they drive the panel with text).
             is_admin = await _is_admin(user)
+            queued = (await s.execute(select(QueueEntry.id).where(
+                QueueEntry.user_id == user.id))).first() is not None
             await s.commit()
-            if is_admin:
+            if queued and not is_admin:
+                # v2.8: still in the queue — «you're not in a chat, press search»
+                # was confusing while the bot is already searching.
+                await send(user, "still_searching", keyboard=kb(
+                    [btn(tr(user.language, "btn_stop_search"), "stop_search")]))
+            elif is_admin:
                 await main_menu(user)
             else:
                 await send(user, "not_in_chat", keyboard=kb(
@@ -2420,6 +2540,18 @@ async def handle_message(platform: str, msg: dict) -> None:
             mtype = "contact"
         else:
             mtype = "unsupported"
+
+        # v2.8: dice / polls / stories / venues / service messages used to fall
+        # through to the media relay, crash AFTER charging and surface as
+        # «invalid input». Tell the user clearly and charge nothing.
+        if mtype == "unsupported":
+            await send(user, "msg_rejected_type")
+            return
+        # v2.8: reject oversize cross-platform media BEFORE charging/downloading
+        if (media and partner.platform != platform
+                and int(media.get("file_size") or 0) > settings.cross_media_max_bytes):
+            await send(user, "msg_rejected_media_big")
+            return
 
         # admin media type switch
         media_key = {"animation": "gif"}.get(mtype, mtype)
@@ -2469,8 +2601,11 @@ async def handle_message(platform: str, msg: dict) -> None:
 
         await s.commit()  # release wallet/connection before waiting on platform I/O
         delivered = False
+        failure = "transient"
         padp = adapter(partner.platform)
         try:
+            if padp is None:
+                raise PlatformError("relay", 0, "partner adapter unavailable")
             if mtype == "text":
                 # v2.5: relayed messages carry NO keyboard — the chat's single
                 # control panel (sent at match time) owns the buttons, so stale
@@ -2479,17 +2614,33 @@ async def handle_message(platform: str, msg: dict) -> None:
                 delivered = True
             else:
                 delivered = await relay_media(adp, padp, partner, msg, mtype, media, text)
-        except UnsupportedMethod:
-            await send(user, "msg_rejected_cross")
+        except UnsupportedMethod as exc:
+            failure = "too_big" if "exceed" in (exc.description or "") else "cross"
         except PlatformError as exc:
-            log.warning("relay failed: %s", exc)
+            failure = "unreachable" if partner_unreachable_error(exc) else "transient"
+            log.warning("relay failed (%s): %s", failure, exc)
+        except Exception:  # network/timeouts/download errors — never crash after charging
+            log.exception("relay crashed for chat %s", chat.id)
 
         if not delivered:
+            # v2.8: precise feedback instead of the generic «invalid input»,
+            # and the cost of an undelivered message is always refunded.
             if cost > 0:
                 with service.coin_watch_muted(s):
                     await service.credit(s, user, cost, "refund", "بازگشت هزینه پیام ارسال‌نشده",
                                          idempotency_key=f"refund:{source_key}" if source_key else None)
-            await send(user, "invalid_input")
+            if failure == "unreachable":
+                cid = chat.id
+                await service.end_chat(s, chat, "partner_unreachable", None)
+                await s.commit()
+                await growth.mark_bot_blocked(partner.id, partner.platform,
+                                              "forbidden: partner unreachable during relay")
+                await retire_controls(partner, cid)
+                await retire_controls(user, cid)
+                await send(user, "partner_unreachable", keyboard=search_cta(user.language))
+                return
+            await send(user, {"too_big": "msg_rejected_media_big",
+                              "cross": "msg_rejected_cross"}.get(failure, "msg_not_delivered"))
             return
 
         # store message record
@@ -2509,6 +2660,44 @@ async def handle_message(platform: str, msg: dict) -> None:
             cid = chat.id
             await s.commit()
             await notify_coins_out(user, partner, cid)
+
+
+def partner_unreachable_error(exc: PlatformError) -> bool:
+    """403 / «chat not found» / «deactivated»: the partner can never receive."""
+    desc = (exc.description or "").lower()
+    if exc.error_code == 403:
+        return True
+    return exc.error_code == 400 and any(m in desc for m in (
+        "chat not found", "user not found", "deactivated", "blocked", "kicked"))
+
+
+_EDIT_HINTED = "edit_hinted"
+
+
+async def handle_edited_message(platform: str, msg: dict) -> None:
+    """v2.8: edits are never relayed — say so once per chat so the sender does
+    not assume the partner saw the corrected text."""
+    from_u = msg.get("from") or {}
+    if not from_u.get("id") or (msg.get("chat") or {}).get("type", "private") != "private":
+        return
+    async with session_scope() as s:
+        user = (await s.execute(select(User).where(
+            User.platform == platform, User.platform_user_id == str(from_u["id"])))).scalar_one_or_none()
+        if user is None:
+            return
+        chat = await service.active_chat_for(s, user.id)
+        if chat is None:
+            return
+        cid = chat.id
+    from collections import OrderedDict
+    hinted = RUNTIME.setdefault(_EDIT_HINTED, OrderedDict())
+    key = f"{cid}:{user.id}"
+    if key in hinted:
+        return
+    hinted[key] = True
+    while len(hinted) > 5000:
+        hinted.pop(next(iter(hinted)))
+    await send(user, "edit_not_relayed")
 
 
 async def relay_media(src, dst, partner: User, msg: dict, mtype: str,
@@ -3038,7 +3227,7 @@ async def process_update(platform: str, upd: dict) -> None:
             else:
                 await handle_message(platform, msg)
         elif "edited_message" in upd and upd["edited_message"]:
-            pass  # edits are not relayed
+            await handle_edited_message(platform, upd["edited_message"])  # never relayed
         elif "callback_query" in upd and upd["callback_query"]:
             await handle_callback(platform, upd["callback_query"])
         elif "pre_checkout_query" in upd and upd["pre_checkout_query"]:
