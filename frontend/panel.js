@@ -2,6 +2,7 @@ import {createMonetizationScreen} from "./components/monetization.js";
 import {createPasswordChangeForm} from "./components/password-change.js";
 import {createAccessibility, isTypingTarget} from "./components/accessibility.js";
 import {createUsersManager} from "./components/users-manager.js";
+import {createReferralEarningsScreen} from "./components/referral-earnings.js";
 function E9(e, t) {
   for (var n = 0; n < t.length; n++) {
     const r = t[n];
@@ -14906,6 +14907,7 @@ const Gd = Date.now(),
     "payments.view",
     "payments.refund",
     "referrals.view",
+    "withdrawals.manage",
     "daily_rewards.manage",
     "media.configure",
     "matching.configure",
@@ -14960,6 +14962,7 @@ const Gd = Date.now(),
         "payments.view",
         "payments.refund",
         "referrals.view",
+        "withdrawals.manage",
         "daily_rewards.manage",
         "media.configure",
         "matching.configure",
@@ -16081,6 +16084,8 @@ const Gd = Date.now(),
     dailyBonus: 5,
     genderFilterMatchCost: 5,
     referralRewardPerParty: 20,
+    referralCommissionPercent: 20,
+    referralMinWithdrawToman: 1e5,
     updatedAt: Re(5),
     updatedBy: "آرش کاظمی",
   },
@@ -21529,6 +21534,13 @@ const Qu = [
       group: "اقتصاد و فروش",
       icon: Q3,
       permission: "referrals.view",
+    },
+    {
+      path: "/referral-earnings",
+      label: "درآمد دعوت و برداشت‌ها",
+      group: "اقتصاد و فروش",
+      icon: wm,
+      permission: "withdrawals.manage",
     },
     {
       path: "/daily-rewards",
@@ -59850,6 +59862,14 @@ const _me = c1({
       .int()
       .min(0, "حداقل ۰ سکه")
       .max(1e3, "حداکثر ۱۰۰۰ سکه"),
+    referralCommissionPercent: ed()
+      .int()
+      .min(0, "حداقل ۰ درصد")
+      .max(90, "حداکثر ۹۰ درصد"),
+    referralMinWithdrawToman: ed()
+      .int()
+      .min(1e3, "حداقل ۱٬۰۰۰ تومان")
+      .max(1e8, "حداکثر ۱۰۰٬۰۰۰٬۰۰۰ تومان"),
   }),
   d3 = {
     registration_reward: "هدیه ثبت‌نام اولیه",
@@ -59891,6 +59911,8 @@ function Ame() {
             dailyBonus: R.config.dailyBonus,
             genderFilterMatchCost: R.config.genderFilterMatchCost,
             referralRewardPerParty: R.config.referralRewardPerParty,
+            referralCommissionPercent: R.config.referralCommissionPercent ?? 20,
+            referralMinWithdrawToman: R.config.referralMinWithdrawToman ?? 1e5,
           }));
       })
       .finally(() => w(!1));
@@ -60107,6 +60129,12 @@ function Ame() {
             icon: u.jsx(JT, { className: "size-5" }),
             tone: "accent",
           }),
+          u.jsx(He, {
+            label: "سهم دعوت از خرید",
+            value: `${ve(i.referralCommissionPercent ?? 20)}٪`,
+            icon: u.jsx(JT, { className: "size-5" }),
+            tone: "mint",
+          }),
         ],
       }),
       u.jsx(Sr, {
@@ -60181,6 +60209,26 @@ function Ame() {
                       disabled: !e("economy.configure"),
                       error: F.formState.errors.referralRewardPerParty?.message,
                       ...F.register("referralRewardPerParty", {
+                        valueAsNumber: !0,
+                      }),
+                    }),
+                    u.jsx(Ke, {
+                      label: "سهم دعوت‌کننده از خرید دوستان (درصد)",
+                      type: "number",
+                      hint: "از هر خرید واقعی (تومان بله / استارز تلگرام) کاربرِ دعوت‌شده، برای همیشه به درآمد دعوت معرف واریز می‌شود. ۰ = غیرفعال",
+                      disabled: !e("economy.configure"),
+                      error: F.formState.errors.referralCommissionPercent?.message,
+                      ...F.register("referralCommissionPercent", {
+                        valueAsNumber: !0,
+                      }),
+                    }),
+                    u.jsx(Ke, {
+                      label: "حداقل برداشت درآمد دعوت (تومان)",
+                      type: "number",
+                      hint: "کاربر از این مبلغ به بالا می‌تواند درخواست واریز به کارت/شبا بدهد؛ تبدیل به سکه همیشه آزاد است.",
+                      disabled: !e("economy.configure"),
+                      error: F.formState.errors.referralMinWithdrawToman?.message,
+                      ...F.register("referralMinWithdrawToman", {
                         valueAsNumber: !0,
                       }),
                     }),
@@ -63018,6 +63066,12 @@ const b6 = [
       group: "اقتصاد و پرداخت‌ها",
     },
     {
+      key: "withdrawals.manage",
+      label: "بررسی و پرداخت برداشت‌های درآمد دعوت",
+      group: "اقتصاد و پرداخت‌ها",
+      restricted: !0,
+    },
+    {
       key: "daily_rewards.manage",
       label: "مدیریت جوایز روزانه",
       group: "اقتصاد و پرداخت‌ها",
@@ -65384,6 +65438,7 @@ function Vme() {
     : u.jsx(en, {});
 }
 const MonetizationScreen = createMonetizationScreen({b,u,Te,Ke,Ae,ln,Bt});
+const ReferralEarningsScreen = createReferralEarningsScreen({b,u,Te,Ke,Ae,ln,Bt,fe,xr,Ms,ve});
 const PasswordChangeForm = createPasswordChangeForm({b,u,ln,Te,Ke,Ae});
 const UsersManagerScreen = createUsersManager({b,u,Te,Bt,ln,Ae,fe,Ke,Xt,Ms,xr,sr,ve,tt,JB,Ma,Yl,Sr,isTypingTarget,icons:{open:EL,reset:mT,coins:Cs,ban:lx,check:Xr,copy:cx}});
 
@@ -66016,6 +66071,7 @@ function qme() {
                 u.jsx(zt, { path: "/bans", element: u.jsx(Sme, {}) }),
                 u.jsx(zt, { path: "/economy", element: u.jsx(Ame, {}) }),
                 u.jsx(zt, { path: "/monetization", element: u.jsx(MonetizationScreen, {}) }),
+                u.jsx(zt, { path: "/referral-earnings", element: u.jsx(ReferralEarningsScreen, {}) }),
                 u.jsx(zt, { path: "/store", element: u.jsx(Nme, {}) }),
                 u.jsx(zt, { path: "/payments", element: u.jsx(kme, {}) }),
                 u.jsx(zt, { path: "/referrals", element: u.jsx(Ome, {}) }),

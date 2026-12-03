@@ -693,6 +693,8 @@ from .webadmin import router as admin_router, ApiErr  # noqa: E402
 app.include_router(admin_router)
 from .commerce_admin import router as commerce_router
 app.include_router(commerce_router)
+from .ref_wallet_admin import router as ref_wallet_router  # noqa: E402  (v2.10)
+app.include_router(ref_wallet_router)
 
 
 @app.exception_handler(ApiErr)

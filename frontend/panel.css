@@ -2845,3 +2845,11 @@ html[data-font-scale="125"] header [class*="md:hidden"] { display: inline-flex !
 /* dossier: stable height while switching tabs; numbers in chips read LTR */
 .um-dossier { min-height: min(68dvh, 40rem); }
 .um-chip[dir="ltr"] { unicode-bidi: isolate; }
+
+/* v2.10: referral earnings / withdrawals screen */
+.rw-screen h1 { color: var(--hc-text); }
+.rw-error { color: var(--hc-rose); font-size: 0.8rem; }
+.rw-amount { font-variant-numeric: tabular-nums; font-weight: 700; white-space: nowrap; }
+.rw-method { display: inline-block; padding: 0.05rem 0.45rem; border-radius: 999px; border: 1px solid var(--hc-border); font-size: 0.68rem; color: var(--hc-muted); }
+.rw-top { font-size: 0.78rem; line-height: 1.9; color: var(--hc-text); }
+.um-stat.tone-mint .um-stat-value { color: var(--hc-mint); }

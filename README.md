@@ -23,6 +23,14 @@ See [features, pricing defaults, consent, recovery and test evidence](docs/MONET
 - Opening the invite opens a private room (`chats.kind = "friend"`): messages and every game are free, no «next», «🚪 پایان اتاق بازی» closes it. Friend rooms never feed matching history or referral rewards. Unregistered guests are sent through signup and land in the room right after.
 - «💞 تست تفاهم» (also in the anonymous chat panel, free, consent-based): 5 random questions from a 120+ question bank (`app/compat_questions.py`, append-only), answered independently; when both finish, answers are shown side by side with «شما n٪ تفاهم دارید».
 
+## Referral earnings and message export (2026-12-03, v2.10)
+
+- **Invite counter:** «سکه رایگان → دعوت دوستان» shows how many people came with the user's link, how many completed signup and how many invites were rewarded.
+- **Lifetime commission:** every real-money purchase (Bale Toman, Telegram Stars valued at `coinsPerStar × tomanPerCoin`) of an invited user credits the inviter `referralCommissionPercent` (default 20%) in Toman. The hook runs in `orders.settle` inside a SAVEPOINT and is idempotent per payment; `orders.refund` reverses it. The first referrer keeps the invite.
+- **Wallet (`rw:` callbacks, `app/ref_wallet.py`):** convert any amount to coins instantly, or cash out the full balance once it reaches `referralMinWithdrawToman` (default 100,000) to a Luhn-checked card or mod-97-checked IBAN. The destination is stored encrypted. The form refuses to run inside an active chat.
+- **Admin:** web screen «درآمد دعوت و برداشت‌ها» (`withdrawals.manage`) lists requests, reveals the full destination on demand (audited) and marks requests paid (optional tracking code) or rejected (reason required; the amount returns to the user). Both settings can be edited in the web economy screen and the bot economy panel, with bounds.
+- **Message export:** owner-level transcript access (`chats.view_all`) can download all stored messages of a user (both sides, chat id, partner public id, Tehran timestamps) as UTF-8 txt. In the bot it is the «📥 دریافت پیام‌ها» button after a user search; in the web panel it is in the user dossier. Every export writes a `users.messages_exported` audit row.
+
 ## Local start
 
 ```sh

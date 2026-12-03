@@ -252,6 +252,44 @@ export function createUsersManager(deps) {
     const section = (title, ...children) =>
       el("section", { className: "um-section", "aria-label": title }, el("h4", { className: "um-section-title" }, title), ...children);
 
+    // v2.10: full txt export of every stored message (both sides). Owner-level
+    // transcript permission; the server writes an audit-log entry per export.
+    async function exportMessages() {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const res = await fetch(`/api/admin/v1/users/${encodeURIComponent(userId)}/messages-export`, {
+          credentials: "same-origin",
+          headers: { Accept: "text/plain" },
+        });
+        if (!res.ok) {
+          let detail = "خطا در دریافت فایل؛ دوباره تلاش کنید.";
+          try {
+            const j = await res.json();
+            if (typeof j?.detail === "string") detail = j.detail;
+          } catch {}
+          throw new Error(detail);
+        }
+        const blob = await res.blob();
+        const m = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") || "");
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = m ? m[1] : `hamchat-messages-${x?.publicId || userId}.txt`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        notice.success(`فایل پیام‌ها دریافت شد — ${num(Number(res.headers.get("X-Export-Messages") || 0))} پیام در ${num(Number(res.headers.get("X-Export-Chats") || 0))} گفتگو`);
+      } catch (e) {
+        notice.error("دریافت پیام‌ها انجام نشد", e.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+    const exportBtn = () =>
+      perms.exportMessages &&
+      u.jsx(Ae, { size: "xs", variant: "outline", loading: busy, disabled: busy, onClick: exportMessages, "data-testid": "um-export-messages", children: "📥 دریافت پیام‌ها (txt)" });
+
     async function loadTranscript(chatId) {
       setTranscript((t) => ({ ...t, [chatId]: { loading: true } }));
       try {
@@ -280,6 +318,8 @@ export function createUsersManager(deps) {
           stat("گزارش ارسالی", num(x.reportsSent)),
           stat("تخلف کلامی / تماس", `${num(x.profanityCount)} / ${num(x.contactViolationCount)}`, x.profanityCount + x.contactViolationCount ? "amber" : ""),
           stat("دعوت موفق", num(x.referralCount)),
+          data.refWallet && stat("با لینک آمده / ثبت‌نام کامل", `${num(data.refWallet.came)} / ${num(data.refWallet.registered)}`),
+          data.refWallet && stat("درآمد دعوت: مانده / کل (ت)", `${num(data.refWallet.balance)} / ${num(data.refWallet.earned)}`, data.refWallet.balance > 0 ? "amber" : ""),
           stat("دوستان / بلاک‌ها", `${num(data.social.friends)} / ${num(data.social.blocksMade)}`),
         ),
         section(
@@ -540,6 +580,7 @@ export function createUsersManager(deps) {
               ? "فقط متن گفتگوهای گزارش‌شده قابل مشاهده است (حریم خصوصی)."
               : "مجوز مشاهده متن گفتگو ندارید؛ فقط اطلاعات کلی نمایش داده می‌شود.",
         ),
+        perms.exportMessages && el("div", { className: "um-row-actions" }, exportBtn()),
         data.chats.length === 0 && el("p", { className: "um-muted" }, "هنوز گفتگویی ثبت نشده است."),
         ...data.chats.map((c) => {
           const tr_ = transcript[c.id];
@@ -730,6 +771,7 @@ export function createUsersManager(deps) {
           el(
             "div",
             { className: "um-row-actions" },
+            exportBtn(),
             u.jsx(Ae, { size: "xs", variant: "outline", disabled: !hasPrev, onClick: onPrev, "aria-keyshortcuts": "Alt+ArrowUp", children: "→ کاربر قبلی" }),
             u.jsx(Ae, { size: "xs", variant: "outline", disabled: !hasNext, onClick: onNext, "aria-keyshortcuts": "Alt+ArrowDown", children: "کاربر بعدی ←" }),
           ),

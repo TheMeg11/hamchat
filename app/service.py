@@ -21,6 +21,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "genderFilterMatchCost": 5, "referralRewardPerParty": 50,
                 "nameChangeCost": 10, "ageChangeCost": 10, "birthdayReward": 10,
                 "accountLinkReward": 50,
+                # v2.10: lifetime referral commission on real-money purchases
+                "referralCommissionPercent": 20, "referralMinWithdrawToman": 100000,
                 "updatedBy": "system", "updatedAt": None},
     # v2.4: friend-list feature + signup-rescue cadence + panel alerting
     "growth": {"rescueEnabled": True, "rescueMaxPerDay": 200,
@@ -66,7 +68,7 @@ ROLE_DEFAULT_PERMISSIONS = {
     "senior_admin": ["dashboard.view", "users.view", "users.edit", "users.ban", "users.coins",
                      "chats.view_reported", "reports.view", "reports.resolve", "moderation.manage",
                      "bans.manage", "economy.view", "store.manage", "payments.view", "payments.refund",
-                     "referrals.view", "daily_rewards.manage", "media.configure", "broadcast.send",
+                     "referrals.view", "withdrawals.manage", "daily_rewards.manage", "media.configure", "broadcast.send",
                      "support.view", "support.reply", "audit.view", "backups.view", "backups.create",
                      "monitoring.view", "platforms.manage"],
     "moderator": ["dashboard.view", "users.view", "chats.view_reported", "reports.view",
@@ -81,7 +83,7 @@ PERMISSION_KEYS = [
     "chats.view_reported", "chats.view_all", "reports.view", "reports.resolve",
     "moderation.manage", "bans.manage", "appeals.review", "economy.view", "economy.configure",
     "store.manage", "payments.view", "payments.refund", "referrals.view",
-    "daily_rewards.manage", "media.configure", "matching.configure", "broadcast.send",
+    "withdrawals.manage", "daily_rewards.manage", "media.configure", "matching.configure", "broadcast.send",
     "support.view", "support.reply", "admins.manage", "roles.manage", "audit.view",
     "backups.view", "backups.create", "backups.restore", "platforms.manage",
     "settings.manage", "privacy.manage", "security.manage", "monitoring.view",
@@ -849,6 +851,11 @@ async def delete_account(session, user: User) -> None:
             q.status = "refunded"
     my_chats = select(Chat.id).where((Chat.user_a_id == uid) | (Chat.user_b_id == uid))
     await session.execute(delete(db.SocialGame).where(db.SocialGame.chat_id.in_(my_chats)))
+    # v2.10: financial records (like payments) are kept; an unpaid cash-out
+    # of a deleted account is cancelled so nobody pays to an erased user.
+    await session.execute(update(db.WithdrawalRequest).where(
+        db.WithdrawalRequest.user_id == uid, db.WithdrawalRequest.status == "pending").values(
+        status="cancelled", admin_note="حساب کاربر حذف شد", decided_at=utcnow(), decided_by="system"))
     await session.execute(delete(db.GameInvite).where(or_(
         db.GameInvite.host_id == uid, db.GameInvite.target_id == uid, db.GameInvite.used_by == uid)))
     await session.execute(delete(db.ReconnectRequest).where(or_(db.ReconnectRequest.old_chat_id.in_(my_chats),db.ReconnectRequest.new_chat_id.in_(my_chats))))
