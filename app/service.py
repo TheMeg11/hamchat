@@ -174,6 +174,87 @@ async def notify(session, title: str, body: str, severity="info", route="/") -> 
 
 
 # --------------------------------------------------------------- economy ----
+# ---- v2.7 wallet-transition watch -------------------------------------------
+# Every successful wallet change records (balance_before, balance_after) per user
+# on the ORM session. When the transaction COMMITS, registered listeners get the
+# net transition per user (first "before", last "after") in a background task —
+# never inside the transaction and never for rolled-back changes. bot.py uses it
+# to tell both sides of an active chat when someone's coins are recharged.
+COIN_LISTENERS: list = []
+_COIN_TASKS: set = set()
+
+
+def _record_coin_event(session, user_id: int, before: int, after: int) -> None:
+    info = session.info
+    if info.get("coin_watch_mute"):
+        return
+    events = info.setdefault("coin_events", {})
+    first = events.get(user_id, (before, after))[0]
+    events[user_id] = (first, after)
+
+
+def _coin_after_commit(sync_session) -> None:
+    events = sync_session.info.pop("coin_events", None)
+    if not events or not COIN_LISTENERS:
+        return
+    try:
+        import asyncio
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    for listener in list(COIN_LISTENERS):
+        task = loop.create_task(listener(dict(events)))
+        _COIN_TASKS.add(task)
+        task.add_done_callback(_COIN_TASKS.discard)
+
+
+def _coin_after_rollback(sync_session, previous_transaction=None) -> None:
+    # A rollback of the outer transaction discards the pending batch (a missed
+    # cosmetic notice is fine, a notice for coins that never moved is not).
+    # SAVEPOINT rollbacks keep it: wallet changes never run inside savepoints.
+    if previous_transaction is not None and getattr(previous_transaction, "nested", False):
+        return
+    sync_session.info.pop("coin_events", None)
+
+
+def _install_coin_watch() -> None:
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    if not event.contains(Session, "after_commit", _coin_after_commit):
+        event.listen(Session, "after_commit", _coin_after_commit)
+        event.listen(Session, "after_soft_rollback", _coin_after_rollback)
+
+
+_install_coin_watch()
+
+
+class coin_watch_muted:
+    """Context manager: wallet changes inside are NOT reported to listeners
+    (used where the caller handles the transition itself, e.g. message cost)."""
+
+    def __init__(self, session):
+        self.session = session
+
+    def __enter__(self):
+        self.prev = self.session.info.get("coin_watch_mute")
+        self.session.info["coin_watch_mute"] = True
+        return self
+
+    def __exit__(self, *exc):
+        if self.prev:
+            self.session.info["coin_watch_mute"] = self.prev
+        else:
+            self.session.info.pop("coin_watch_mute", None)
+        return False
+
+
+async def drain_coin_events() -> None:
+    """Await pending wallet-transition listeners (tests / graceful shutdown)."""
+    import asyncio
+    while _COIN_TASKS:
+        await asyncio.gather(*list(_COIN_TASKS), return_exceptions=True)
+
+
 async def _wallet_change(session, user, amount, type_, description, reference_id, idempotency_key):
     from sqlalchemy.orm.attributes import set_committed_value
     # Flush pending profile/state changes, then serialize ALL wallet operations.
@@ -194,6 +275,7 @@ async def _wallet_change(session, user, amount, type_, description, reference_id
     if balance is None:
         return None
     set_committed_value(user, "coin_balance", balance)
+    _record_coin_event(session, user.id, balance - amount, balance)
     txn = CoinTransaction(user_id=user.id, amount=amount, balance_after=balance,
         type=type_, description=description, reference_id=reference_id,
         idempotency_key=idempotency_key or None)

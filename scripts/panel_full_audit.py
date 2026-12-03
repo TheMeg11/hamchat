@@ -20,6 +20,21 @@ from app.main import app
 async def _boot():
     db.init_engine(os.environ["DATABASE_URL"])
     await db.create_all(db.get_engine())
+    # ASGITransport does not run the lifespan bootstrap: seed the probe owner and
+    # one bot user directly so every route has something real to act on.
+    from sqlalchemy import select
+    from app import security
+    async with db.session_scope() as s:
+        if (await s.execute(select(db.WebAdmin).where(
+                db.WebAdmin.username == "probe.admin"))).scalar_one_or_none() is None:
+            s.add(db.WebAdmin(username="probe.admin", full_name="Probe", email="",
+                              password_hash=security.hash_password("ProbePass123!x"),
+                              role="owner", must_change_password=False, status="active"))
+        if await s.get(db.User, 1) is None:
+            s.add(db.User(id=1, platform="telegram", platform_user_id="9001",
+                          display_name="Audit User", gender="male", age=25,
+                          city="تهران", coin_balance=100, accepted_rules_at=db.utcnow(),
+                          public_id="U1325EE12"))
 
 B = "http://t"
 
@@ -46,6 +61,9 @@ async def main():
         gets = [
             "/dashboard/metrics", "/dashboard/metrics?range=7d", "/dashboard/metrics?range=30d",
             "/users", "/users?status=incomplete", "/users?status=active", "/users?q=U1325EE12",
+            "/users?status=online", "/users?status=in_chat", "/users?status=searching",
+            "/users?status=reported", "/users?status=vip", "/users?status=banned_any",
+            "/users?sortBy=coins&sortDir=asc", "/users/summary",
             "/chats", "/monitoring/railway", "/moderation", "/reports", "/bans",
             "/economy", "/store/packages", "/payments", "/referrals", "/daily-rewards",
             "/settings/media", "/settings/matching", "/settings/privacy",
@@ -73,6 +91,31 @@ async def main():
         r = await c.post(f"{B}/api/admin/v1/users/1/ban", **C,
                          json={"action": "unban", "reason": "audit"}, headers=H)
         rec("POST users/1 unban", r)
+        # --- v2.6 user-management endpoints ---
+        rec("GET users/1/dossier", await c.get(f"{B}/api/admin/v1/users/1/dossier", **C))
+        rec("GET users/999999/dossier 404", await c.get(f"{B}/api/admin/v1/users/999999/dossier", **C),
+            expect_ok=False)
+        r = await c.post(f"{B}/api/admin/v1/users/1/message", **C,
+                         json={"text": "audit"}, headers=H)
+        rec("POST users/1/message", r)
+        r = await c.post(f"{B}/api/admin/v1/users/1/session-reset", **C,
+                         json={"actions": ["reset_state", "leave_queue"]}, headers=H)
+        rec("POST users/1/session-reset", r)
+        r = await c.post(f"{B}/api/admin/v1/users/1/entitlements", **C,
+                         json={"sku": "vip30", "action": "grant", "days": 1}, headers=H)
+        rec("POST users/1/entitlements grant", r)
+        r = await c.post(f"{B}/api/admin/v1/users/1/entitlements", **C,
+                         json={"sku": "vip30", "action": "revoke"}, headers=H)
+        rec("POST users/1/entitlements revoke", r)
+        r = await c.post(f"{B}/api/admin/v1/users/1/entitlements", **C,
+                         json={"sku": "bogus"}, headers=H)
+        rec("POST entitlements invalid sku 400", r, expect_ok=False)
+        r = await c.post(f"{B}/api/admin/v1/users/bulk", **C,
+                         json={"ids": ["1"], "action": "reset_state"}, headers=H)
+        rec("POST users/bulk reset_state", r)
+        r = await c.post(f"{B}/api/admin/v1/users/bulk", **C,
+                         json={"ids": ["1"], "action": "nope"}, headers=H)
+        rec("POST users/bulk invalid 400", r, expect_ok=False)
         r = await c.post(f"{B}/api/admin/v1/moderation/dictionary", **C,
                          json={"word": "کلمه_تست", "severity": "block"}, headers=H)
         rec("POST moderation dictionary", r, expect_ok=(r.status_code != 404))

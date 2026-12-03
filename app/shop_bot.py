@@ -31,21 +31,32 @@ async def say(user, text, rows=None):
         async with db.session_scope() as s:
             chatting = await service.active_chat_for(s, user.id)
         if chatting:
+            rows = [
+                [b for b in r if b.get("callback_data") != "back_home"]
+                for r in rows
+            ]
+            rows = [r for r in rows if r]
             rows.append(
                 [
                     button(
                         L(
                             user,
-                            "💬 بازگشت به گفتگو و گزارش / بلاک",
-                            "💬 Chat controls / report / block",
-                            "💬 Чат / жалоба / блокировка",
+                            "💬 بازگشت به پنل گفتگو",
+                            "💬 Back to chat panel",
+                            "💬 К панели чата",
                         ),
                         "chat_back",
                     )
                 ]
             )
         return await panels.send(
-            adp, user.platform, user.platform_user_id, text, keyboard=rows
+            adp,
+            user.platform,
+            user.platform_user_id,
+            text,
+            keyboard=rows,
+            kind="chat" if chatting else "panel",
+            chat_id=chatting.id if chatting else None,
         )
 
 

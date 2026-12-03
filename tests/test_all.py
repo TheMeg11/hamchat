@@ -34,6 +34,8 @@ TEST_DB = "/tmp/kanar_test.db"
 # ------------------------------------------------------------- fixtures ----
 @pytest_asyncio.fixture(autouse=True)
 async def clean_db():
+    from app import service as _svc
+    await _svc.drain_coin_events()
     if Path(TEST_DB).exists():
         Path(TEST_DB).unlink()
     from app.limits import login_limiter, message_limiter
@@ -41,6 +43,7 @@ async def clean_db():
     message_limiter.entries.clear()
     RUNTIME.pop("restore_in_progress", None)
     RUNTIME.pop("backup_in_progress", None)
+    RUNTIME.pop("coins_out", None)
     db.init_engine(f"sqlite+aiosqlite:///{TEST_DB}")
     await db.create_all(db.get_engine())
     async with db.session_scope() as s:
@@ -60,6 +63,10 @@ class FakeAdapter:
 
     async def edit_reply_markup(self, chat_id, message_id, keyboard=None):
         self.edits.append((chat_id, message_id, keyboard))
+        return {"message_id": message_id, "ok": True}
+
+    async def edit_message(self, chat_id, message_id, text, keyboard=None):
+        self.edits.append((chat_id, message_id, keyboard, text))
         return {"message_id": message_id, "ok": True}
 
     async def send_message(self, chat_id, text, keyboard=None, reply_to=None):
@@ -3608,3 +3615,319 @@ async def test_admin_user_search_by_id_and_username(adapters):
     assert "TwinA" in "".join(str(t[1]) for t in tg.sent)
     # unknown -> helpful not-found message
     assert "یافت نشد" in await search("999999999")
+
+
+# ------------------------------------------------ v2.6 in-chat talk panel ----
+async def _matched_pair(adapters, a=("telegram", 9701, "PanelA"), b=("bale", 9702, "PanelB")):
+    from app import bot as bot_mod
+    await register_via_bot(adapters, a[0], str(a[1]), a[2], 25, "male")
+    await register_via_bot(adapters, b[0], str(b[1]), b[2], 24, "female")
+    for i, (plat, pid) in enumerate(((a[0], a[1]), (b[0], b[1]))):
+        _UPD_SEQ[0] += 1
+        await bot_mod.process_update(plat, {"update_id": _UPD_SEQ[0], "callback_query": {
+            "id": f"ps{i}", "from": {"id": pid}, "message": {"chat": {"id": pid}}, "data": "search"}})
+        _UPD_SEQ[0] += 1
+        await bot_mod.process_update(plat, {"update_id": _UPD_SEQ[0], "callback_query": {
+            "id": f"pg{i}", "from": {"id": pid}, "message": {"chat": {"id": pid}}, "data": "gf_everyone"}})
+    async with db.session_scope() as s:
+        chat = (await s.execute(select(Chat).where(Chat.status == "active"))).scalars().first()
+        assert chat is not None
+        return chat.id
+
+
+async def _press(platform, pid, data):
+    from app import bot as bot_mod
+    _UPD_SEQ[0] += 1
+    await bot_mod.process_update(platform, {"update_id": _UPD_SEQ[0], "callback_query": {
+        "id": f"cb{_UPD_SEQ[0]}", "from": {"id": pid}, "message": {"chat": {"id": pid}}, "data": data}})
+
+
+def _datas(kb_rows):
+    return {b.get("callback_data", "").split(":")[-1] if b.get("callback_data", "").startswith("c:")
+            else b.get("callback_data") for r in (kb_rows or []) for b in r}
+
+
+@pytest.mark.asyncio
+async def test_inchat_talk_panel_layout_and_strict_menu(adapters):
+    """v2.6: the active-chat panel is talk-focused and /start shows it directly."""
+    from app import bot as bot_mod
+    tg, _ = adapters
+    cid = await _matched_pair(adapters)
+    kb_rows = bot_mod.chat_controls("fa")
+    flat = [b["callback_data"] for r in kb_rows for b in r]
+    assert flat == ["chat_icebreaker", "chat_wyr", "chat_fun", "chat_gift",
+                    "chat_partner", "chat_addfriend", "chat_next", "chat_end",
+                    "chat_safety", "chat_tools"]
+    tg.sent.clear()
+    _UPD_SEQ[0] += 1
+    await bot_mod.process_update("telegram", {"update_id": _UPD_SEQ[0], "message": {
+        "message_id": 5, "chat": {"id": 9701}, "from": {"id": 9701}, "text": "/start"}})
+    kbs = [t_[2] for t_ in tg.sent if t_[2]]
+    assert kbs, tg.sent
+    raw = {b["callback_data"] for r in kbs[-1] for b in r}
+    assert f"c:{cid}:chat_icebreaker" in raw and "search" not in raw and "store" not in raw
+
+
+@pytest.mark.asyncio
+async def test_inchat_icebreaker_partner_safety_tools(adapters):
+    tg, bale = adapters
+    cid = await _matched_pair(adapters)
+    tg.sent.clear(); bale.sent.clear()
+    await _press("telegram", 9701, f"c:{cid}:chat_icebreaker")
+    assert any("💡" in str(t_[1]) for t_ in bale.sent), bale.sent
+    assert any("💡" in str(t_[1]) and t_[2] for t_ in tg.sent)
+    tg.sent.clear()
+    await _press("telegram", 9701, f"c:{cid}:chat_partner")
+    assert any("PanelB" in str(t_[1]) for t_ in tg.sent)
+    tg.sent.clear()
+    await _press("telegram", 9701, f"c:{cid}:chat_safety")
+    d = _datas([t_[2] for t_ in tg.sent if t_[2]][-1])
+    assert {"chat_report", "chat_block", "chat_back"} <= d
+    tg.sent.clear()
+    await _press("telegram", 9701, f"c:{cid}:chat_tools")
+    d = _datas([t_[2] for t_ in tg.sent if t_[2]][-1])
+    assert {"m:coins", "chat_back"} <= d and "search" not in d
+    tg.sent.clear()
+    await _press("telegram", 9701, f"c:{cid}:chat_gift")
+    d = _datas([t_[2] for t_ in tg.sent if t_[2]][-1])
+    assert {"m:visual", "chat_back"} <= d
+
+
+@pytest.mark.asyncio
+async def test_inchat_wyr_vote_reveals_after_both(adapters):
+    tg, bale = adapters
+    cid = await _matched_pair(adapters)
+    tg.sent.clear(); bale.sent.clear()
+    await _press("telegram", 9701, f"c:{cid}:chat_wyr")
+    card = [t_ for t_ in tg.sent if t_[2] and any(
+        b["callback_data"].startswith("wyr:") for r in t_[2] for b in r)]
+    assert card and any("⚖️" in str(t_[1]) for t_ in bale.sent)
+    rid = card[-1][2][0][0]["callback_data"].split(":")[1]
+    await _press("telegram", 9701, f"wyr:{rid}:0")
+    assert any(e[2] == [] or e[2] is None for e in tg.edits if len(e) == 4)
+    await _press("bale", 9702, f"wyr:{rid}:0")
+    assert any("🎉" in e[3] for e in bale.edits if len(e) == 4)
+    # replaying a finished round is a no-op, not an error
+    await _press("bale", 9702, f"wyr:{rid}:1")
+
+
+@pytest.mark.asyncio
+async def test_inchat_buttons_rejected_after_chat_end(adapters):
+    tg, _ = adapters
+    cid = await _matched_pair(adapters)
+    await _press("telegram", 9701, f"c:{cid}:chat_end")
+    for action in ("chat_icebreaker", "chat_wyr", "chat_partner", "chat_safety", "chat_tools"):
+        tg.sent.clear()
+        await _press("telegram", 9701, action)
+        assert any(t_[2] and "search" in _datas(t_[2]) for t_ in tg.sent), action
+
+
+# ------------------------------------------- v2.6 admin user management ----
+@pytest.mark.asyncio
+async def test_admin_users_v26_segments_dossier_actions(adapters):
+    import httpx
+    from app.main import app
+    tg, bale = adapters
+    cid = await _matched_pair(adapters, ("telegram", 9801, "AdmA"), ("bale", 9802, "AdmB"))
+    await _mk_admin("probe.users26")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as cli:
+        r = await cli.post("/api/admin/v1/auth/login",
+                           json={"username": "probe.users26", "password": "InitialPass123!"})
+        cli.cookies.update(r.cookies)
+        h = {"X-CSRF-Token": r.headers.get("x-csrf-token")}
+        async with db.session_scope() as s:
+            a = (await s.execute(select(User).where(User.platform_user_id == "9801"))).scalar_one()
+            b = (await s.execute(select(User).where(User.platform_user_id == "9802"))).scalar_one()
+        # list keeps the array contract + live fields + in_chat segment
+        r = await cli.get("/api/admin/v1/users?status=in_chat&sortBy=coins&sortDir=asc")
+        assert r.status_code == 200 and isinstance(r.json(), list)
+        assert r.headers["X-Total-Count"] == "2"
+        row = next(x for x in r.json() if x["id"] == str(a.id))
+        assert row["inChat"] and row["activeChatId"] == str(cid) and "bio" in row
+        r = await cli.get("/api/admin/v1/users/summary")
+        assert r.status_code == 200 and r.json()["activeChats"] == 1 and r.json()["inChat"] == 2
+        # dossier
+        r = await cli.get(f"/api/admin/v1/users/{a.id}/dossier")
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["activeChat"]["partner"]["id"] == str(b.id)
+        assert d["chats"] and d["permissions"]["coins"] in (True, False)
+        assert any(t["type"] for t in d["transactions"]) or d["transactions"] == []
+        # direct message lands in PV
+        tg.sent.clear()
+        r = await cli.post(f"/api/admin/v1/users/{a.id}/message", json={"text": "سلام از مدیریت"},
+                           headers=h)
+        assert r.status_code == 200 and r.json()["delivered"] is True
+        assert any("سلام از مدیریت" in str(t_[1]) for t_ in tg.sent)
+        # entitlements
+        r = await cli.post(f"/api/admin/v1/users/{a.id}/entitlements",
+                           json={"sku": "vip30", "action": "grant"}, headers=h)
+        assert r.status_code == 200 and r.json()["user"]["vipActive"] is True
+        r = await cli.get("/api/admin/v1/users?status=vip")
+        assert [x["id"] for x in r.json()] == [str(a.id)]
+        r = await cli.post(f"/api/admin/v1/users/{a.id}/entitlements",
+                           json={"sku": "vip30", "action": "revoke"}, headers=h)
+        assert r.json()["user"]["vipActive"] is False
+        # session reset ends the active chat
+        r = await cli.post(f"/api/admin/v1/users/{a.id}/session-reset",
+                           json={"actions": ["reset_state", "end_chat", "clear_bio"]}, headers=h)
+        assert r.status_code == 200, r.text
+        assert "end_chat" in r.json()["done"] and r.json()["user"]["inChat"] is False
+        # bulk coins (partial failure is reported per user, never aborts)
+        r = await cli.post("/api/admin/v1/users/bulk",
+                           json={"ids": [str(a.id), str(b.id), "999999"], "action": "coins",
+                                 "amount": 7, "reason": "جبران"}, headers=h)
+        assert r.status_code == 200
+        assert set(r.json()["ok"]) == {str(a.id), str(b.id)}
+        assert r.json()["failed"][0]["code"] == "USER_NOT_FOUND"
+        r = await cli.post("/api/admin/v1/users/bulk",
+                           json={"ids": [str(b.id)], "action": "ban", "reason": "تست", "hours": 1},
+                           headers=h)
+        assert r.json()["ok"] == [str(b.id)]
+        r = await cli.get("/api/admin/v1/users?status=banned_any")
+        assert [x["id"] for x in r.json()] == [str(b.id)]
+        r = await cli.post("/api/admin/v1/users/bulk", json={"ids": [str(b.id)], "action": "nuke"},
+                           headers=h)
+        assert r.status_code == 400
+        # bio patch
+        r = await cli.patch(f"/api/admin/v1/users/{a.id}", json={"bio": "  بیو تازه  "}, headers=h)
+        assert r.status_code == 200
+        async with db.session_scope() as s:
+            assert (await s.get(User, a.id)).bio == "بیو تازه"
+
+
+# ------------------------------------------- v2.7 coins ran out mid-chat ----
+async def _say(platform, pid, text):
+    from app import bot as bot_mod
+    _UPD_SEQ[0] += 1
+    await bot_mod.process_update(platform, {"update_id": _UPD_SEQ[0], "message": {
+        "message_id": _UPD_SEQ[0], "chat": {"id": pid}, "from": {"id": pid}, "text": text}})
+
+
+async def _set_coins(platform, pid, coins):
+    from sqlalchemy import update as _upd
+    async with db.session_scope() as s:
+        await s.execute(_upd(User).where(User.platform == platform,
+                                         User.platform_user_id == str(pid)).values(coin_balance=coins))
+
+
+async def _user(platform, pid):
+    async with db.session_scope() as s:
+        return (await s.execute(select(User).where(
+            User.platform == platform, User.platform_user_id == str(pid)))).scalar_one()
+
+
+def _texts(adp):
+    return [str(t_[1]) for t_ in adp.sent]
+
+
+@pytest.mark.asyncio
+async def test_coins_run_out_mid_chat_notifies_both(adapters):
+    """v2.7: the message that empties the wallet is delivered, THEN both sides
+    are told — depleted user: buy/end, partner: buy/gift/end. Partner is told once."""
+    from app import service as svc
+    from app.i18n import tr
+    tg, bale = adapters
+    cid = await _matched_pair(adapters)
+    await _set_coins("telegram", 9701, 2)
+    tg.sent.clear(); bale.sent.clear()
+    await _say("telegram", 9701, "سلام اول")
+    assert "سلام اول" in _texts(bale)
+    assert not any("سکه" in t for t in _texts(tg) + _texts(bale))
+
+    await _say("telegram", 9701, "پیام آخر")
+    await svc.drain_coin_events()
+    self_msgs = [t_ for t_ in tg.sent if t_[1] == tr("fa", "coins_out_self")]
+    assert len(self_msgs) == 1 and _datas(self_msgs[0][2]) == {"m:coins", "chat_end"}
+    assert any(b["callback_data"] == f"c:{cid}:chat_end" for r in self_msgs[0][2] for b in r)
+    btexts = _texts(bale)
+    partner_note = tr("fa", "coins_out_partner")
+    assert btexts.index("پیام آخر") < btexts.index(partner_note)  # message first
+    pkb = [t_[2] for t_ in bale.sent if t_[1] == partner_note][0]
+    assert _datas(pkb) == {"m:coins", "chat_gift", "chat_end"}
+    assert (await _user("telegram", 9701)).coin_balance == 0
+
+    # a further attempt is NOT delivered; only the depleted user is reminded
+    tg.sent.clear(); bale.sent.clear()
+    await _say("telegram", 9701, "بدون سکه")
+    assert "بدون سکه" not in _texts(bale)
+    assert tr("fa", "coins_out_self") in _texts(tg)
+    assert partner_note not in _texts(bale)
+
+    # partner can open the gift menu straight from the notice
+    bale.sent.clear()
+    await _press("bale", 9702, f"c:{cid}:chat_gift")
+    assert any(any(d.startswith("gift_") for d in _datas(t_[2])) for t_ in bale.sent if t_[2])
+
+    # any credit path (purchase / gift / admin) resolves it for BOTH sides
+    tg.sent.clear(); bale.sent.clear()
+    async with db.session_scope() as s:
+        u = await s.get(User, (await _user("telegram", 9701)).id)
+        await svc.credit(s, u, 50, "store_purchase", "خرید سکه")
+    await svc.drain_coin_events()
+    back_self = [t_ for t_ in tg.sent if t_[1] == tr("fa", "coins_back_self")]
+    back_partner = [t_ for t_ in bale.sent if t_[1] == tr("fa", "coins_back_partner")]
+    assert back_self and back_partner
+    assert "chat_next" in _datas(back_self[0][2]) and "chat_next" in _datas(back_partner[0][2])
+    bale.sent.clear()
+    await _say("telegram", 9701, "دوباره سلام")
+    assert "دوباره سلام" in _texts(bale)
+
+
+@pytest.mark.asyncio
+async def test_coins_out_starting_at_zero_tells_partner_once_and_end_button(adapters):
+    """Entering a chat with 0 coins: first blocked message warns both, later ones
+    only the sender; the «end conversation» button really ends the chat."""
+    from app.i18n import tr
+    tg, bale = adapters
+    cid = await _matched_pair(adapters)
+    await _set_coins("bale", 9702, 0)
+    tg.sent.clear(); bale.sent.clear()
+    await _say("bale", 9702, "یک")
+    await _say("bale", 9702, "دو")
+    assert _texts(bale).count(tr("fa", "coins_out_self")) == 2
+    assert _texts(tg).count(tr("fa", "coins_out_partner")) == 1
+    assert "یک" not in _texts(tg) and "دو" not in _texts(tg)
+    # buy-coins opens the store and keeps a way back to the chat panel
+    bale.sent.clear()
+    await _press("bale", 9702, "m:coins")
+    assert bale.sent and "back_home" not in _datas(bale.sent[-1][2])
+    await _press("bale", 9702, f"c:{cid}:chat_end")
+    async with db.session_scope() as s:
+        assert (await s.get(Chat, cid)).status != "active"
+
+
+@pytest.mark.asyncio
+async def test_coin_watch_ignores_rollbacks_free_pass_and_idle_users(adapters):
+    from app import service as svc
+    from app.i18n import tr
+    tg, bale = adapters
+    await register_via_bot(adapters, "telegram", "9711", "Idle", 25, "male")
+    idle = await _user("telegram", 9711)
+    tg.sent.clear()
+    async with db.session_scope() as s:  # not in a chat -> silent
+        u = await s.get(User, idle.id)
+        await svc.debit(s, u, u.coin_balance, "test", "drain")
+    await svc.drain_coin_events()
+    assert not any("سکه" in t for t in _texts(tg))
+
+    cid = await _matched_pair(adapters)
+    a = await _user("telegram", 9701)
+    tg.sent.clear(); bale.sent.clear()
+    with pytest.raises(RuntimeError):  # rolled-back change never notifies
+        async with db.session_scope() as s:
+            u = await s.get(User, a.id)
+            await svc.debit(s, u, u.coin_balance, "test", "drain")
+            raise RuntimeError("abort")
+    await svc.drain_coin_events()
+    assert tr("fa", "coins_out_partner") not in _texts(bale)
+    assert (await _user("telegram", 9701)).coin_balance == a.coin_balance
+
+    # a non-message debit that empties the wallet mid-chat also notifies both
+    async with db.session_scope() as s:
+        u = await s.get(User, a.id)
+        await svc.debit(s, u, u.coin_balance, "visual_gift", "هدیه نمایشی")
+    await svc.drain_coin_events()
+    assert tr("fa", "coins_out_self") in _texts(tg)
+    assert tr("fa", "coins_out_partner") in _texts(bale)
