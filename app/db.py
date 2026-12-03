@@ -53,6 +53,10 @@ class User(Base):
     referral_code: Mapped[str] = mapped_column(String(16), default=new_referral_code, unique=True)
     referred_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), default=None)
     referral_count: Mapped[int] = mapped_column(Integer, default=0)
+    # v2.10: referral commission wallet, in TOMAN (may dip below zero only when
+    # an already-withdrawn commission is reversed by a refund)
+    ref_balance: Mapped[int] = mapped_column(Integer, default=0)
+    ref_earned_total: Mapped[int] = mapped_column(Integer, default=0)
     total_chats: Mapped[int] = mapped_column(Integer, default=0)
     total_messages: Mapped[int] = mapped_column(Integer, default=0)
     reports_received: Mapped[int] = mapped_column(Integer, default=0)
@@ -647,6 +651,10 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "reminder_stage": {"postgresql": "INTEGER NOT NULL DEFAULT 0",
                            "sqlite": "INTEGER NOT NULL DEFAULT 0"},
         "last_reminder_at": {"postgresql": "TIMESTAMP", "sqlite": "DATETIME"},
+        "ref_balance": {"postgresql": "INTEGER NOT NULL DEFAULT 0",
+                        "sqlite": "INTEGER NOT NULL DEFAULT 0"},
+        "ref_earned_total": {"postgresql": "INTEGER NOT NULL DEFAULT 0",
+                             "sqlite": "INTEGER NOT NULL DEFAULT 0"},
     },
     "chat_messages": {"source_key": {"postgresql":"VARCHAR(128)", "sqlite":"VARCHAR(128)"}},
     "broadcasts": {"last_user_id": {"postgresql":"INTEGER NOT NULL DEFAULT 0", "sqlite":"INTEGER NOT NULL DEFAULT 0"}},
@@ -848,6 +856,45 @@ class GameInvite(Base):
     chat_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class RefWalletTxn(Base):
+    """v2.10: append-only ledger of the Toman referral wallet.
+
+    kind: commission | reversal | withdraw_hold | withdraw_release | convert
+    """
+    __tablename__ = "ref_wallet_txns"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(24))
+    amount: Mapped[int] = mapped_column(Integer)
+    balance_after: Mapped[int] = mapped_column(Integer)
+    referred_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
+    payment_id: Mapped[Optional[int]] = mapped_column(Integer, default=None, index=True)
+    withdrawal_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
+    base_toman: Mapped[int] = mapped_column(Integer, default=0)
+    percent: Mapped[int] = mapped_column(Integer, default=0)
+    note: Mapped[str] = mapped_column(String(200), default="")
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(64), unique=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class WithdrawalRequest(Base):
+    """v2.10: cash-out of the referral wallet; paid manually by an admin."""
+    __tablename__ = "withdrawal_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    amount: Mapped[int] = mapped_column(Integer)
+    method: Mapped[str] = mapped_column(String(8))            # card | sheba
+    destination_enc: Mapped[str] = mapped_column(Text())       # encrypted card/IBAN
+    destination_mask: Mapped[str] = mapped_column(String(40))
+    holder_name: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending|paid|rejected|cancelled
+    admin_note: Mapped[str] = mapped_column(String(300), default="")
+    tracking_code: Mapped[str] = mapped_column(String(64), default="")
+    decided_by: Mapped[str] = mapped_column(String(64), default="")
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
 
 
 # v2.8: FSM step timestamps (see _stamp_state).

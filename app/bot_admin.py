@@ -335,6 +335,8 @@ async def _user_actions(user: User, role: str, perms: list, target: User) -> Non
                 f"🔗 یوزرنیم: {'@' + target.username if target.username else '—'}\n"
                 f"پلتفرم: {target.platform} | سن: {target.age} | {target.gender}\n"
                 f"سکه: {target.coin_balance} | وضعیت: {target.status}\n"
+                f"💰 درآمد دعوت: {int(target.ref_balance or 0):,} تومان "
+                f"(مجموع {int(target.ref_earned_total or 0):,}) | دعوت‌ها: {target.referral_count}\n"
                 f"گفتگوها: {target.total_chats} | پیام‌ها: {target.total_messages}\n"
                 f"گزارش‌های دریافتی: {target.reports_received}\n"
                 f"مسدودی فعال: {'بله — ' + (ban.reason or '') if ban else 'نه'}")
@@ -350,9 +352,48 @@ async def _user_actions(user: User, role: str, perms: list, target: User) -> Non
                      btn("🪙 +۱۰۰ سکه", f"admuc_{target.id}_100")])
         rows.append([btn("🪙 −۱۰ سکه", f"admuc_{target.id}_-10"),
                      btn("🪙 −۱۰۰ سکه", f"admuc_{target.id}_-100")])
+    if "chats.view_all" in perms:
+        # v2.10: full message export (both sides) as a txt document; audited.
+        rows.append([btn("📥 دریافت پیام‌ها", f"admux_{target.id}")])
     rows.append([btn("🔎 جستجوی کاربر دیگر", "adm_finduser")])
     rows.append([btn("🏠 بازگشت به منوی اصلی", "back_home")])
     await _say(user, info, keyboard=kb(*rows) if rows else None)
+
+
+async def export_messages(user: User, uid: int) -> None:
+    """v2.10: send every stored message of a user (both sides) as a .txt file."""
+    role = await get_role(user)
+    if not role or "chats.view_all" not in await _perms(role):
+        await _say(user, "⛔ دسترسی «مشاهده همه چت‌ها» برای دریافت پیام‌ها لازم است.")
+        return
+    from . import message_export
+    async with session_scope() as s:
+        target = await s.get(User, uid)
+        if not target:
+            await _say(user, "کاربر یافت نشد.")
+            return
+        filename, data, stats = await message_export.build(
+            s, target, f"{user.display_name} (bot:{user.platform}:{user.platform_user_id})")
+        await service.audit(s, actor_type="bot", admin_id=user.platform_user_id,
+                            admin_name=user.display_name, admin_role=role,
+                            action="users.messages_exported", module="users",
+                            target_type="user", target_id=target.public_id,
+                            details=f"{stats['messages']} پیام در {stats['chats']} گفتگو — ربات")
+        public_id = target.public_id
+    adp = adapter(user.platform)
+    if not adp:
+        return
+    caption = (f"📥 پیام‌های {public_id}\n"
+               f"گفتگوها: {stats['chats']} | پیام‌ها: {stats['messages']} "
+               f"(کاربر {stats['own']} / هم‌چت‌ها {stats['partner']})\n"
+               "🔒 محرمانه — این دریافت در گزارش فعالیت ثبت شد.")
+    try:
+        await adp.send_media(user.platform_user_id, "document", bytes_data=data,
+                             filename=filename, caption=caption)
+    except PlatformError as exc:
+        log.warning("message export send failed: %s", exc)
+        await _say(user, "⚠️ ارسال فایل ناموفق بود (ممکن است حجم فایل زیاد باشد). "
+                         "از پنل وب، پرونده کاربر ← «دریافت پیام‌ها» استفاده کنید.")
 
 
 async def _users_list(user: User, page: int = 0) -> None:
@@ -683,23 +724,62 @@ async def _media_panel(user: User) -> None:
 
 
 # =================================================================== economy ===
+# short → (settings key, label, unit, min, max). v2.10: bounds are enforced
+# (negative costs/rewards used to be accepted) + referral commission keys.
+ECO_KEYS = {
+    "initial": ("initialReward", "🎁 ثبت‌نام", "سکه", 0, 100000),
+    "message": ("messageCost", "💬 هر پیام", "سکه", 0, 100000),
+    "daily": ("dailyBonus", "📅 پاداش روزانه", "سکه", 0, 100000),
+    "gender": ("genderFilterMatchCost", "🎯 فیلتر جنسیت", "سکه", 0, 100000),
+    "referral": ("referralRewardPerParty", "👥 دعوت (هر طرف)", "سکه", 0, 100000),
+    "namechg": ("nameChangeCost", "📛 تغییر نام", "سکه", 0, 100000),
+    "agechg": ("ageChangeCost", "🎂 تغییر سن", "سکه", 0, 100000),
+    "bday": ("birthdayReward", "🎉 ثبت تولد", "سکه", 0, 100000),
+    "link": ("accountLinkReward", "🔗 اتصال حساب", "سکه", 0, 100000),
+    "refpct": ("referralCommissionPercent", "💸 سهم دعوت‌کننده از خرید", "درصد", 0, 90),
+    "refmin": ("referralMinWithdrawToman", "🏦 حداقل برداشت درآمد دعوت", "تومان", 1000, 100_000_000),
+}
+
+
+async def _save_eco(user: User, role: str, short: str, raw: str) -> None:
+    from .bot import _ANY_DIGITS
+    spec = ECO_KEYS.get(short)
+    if not spec:
+        await _say(user, "❌ کلید نامعتبر.")
+        return
+    key, label, unit, lo, hi = spec
+    try:
+        val = int(raw.strip().replace(",", "").replace("٬", "").translate(_ANY_DIGITS))
+    except ValueError:
+        await _say(user, "❌ عدد نامعتبر.")
+        return
+    if not lo <= val <= hi:
+        await _say(user, f"❌ مقدار «{label}» باید بین {lo:,} و {hi:,} {unit} باشد.")
+        return
+    async with session_scope() as s:
+        eco = await service.get_setting(s, "economy")
+        eco[key] = val
+        eco["updatedBy"] = f"bot:{user.platform_user_id}"
+        await service.set_setting(s, "economy", eco)
+        await service.audit(s, actor_type="bot", admin_id=user.platform_user_id,
+                            admin_name=user.display_name, admin_role=role,
+                            action="economy.config_updated", module="economy",
+                            details=f"{short}={val}")
+    user.state = None
+    await _say(user, f"✅ {short} = {val} ثبت شد — {label}: {val:,} {unit}")
+
+
 async def _eco_panel(user: User, perms: list) -> None:
     async with session_scope() as s:
         eco = await service.get_setting(s, "economy")
-    keys = [("initial", "initialReward", "🎁 ثبت‌نام"), ("message", "messageCost", "💬 هر پیام"),
-            ("daily", "dailyBonus", "📅 پاداش روزانه"),
-            ("gender", "genderFilterMatchCost", "🎯 فیلتر جنسیت"),
-            ("referral", "referralRewardPerParty", "👥 دعوت (هر طرف)"),
-            ("namechg", "nameChangeCost", "📛 تغییر نام"),
-            ("agechg", "ageChangeCost", "🎂 تغییر سن"),
-            ("bday", "birthdayReward", "🎉 ثبت تولد"),
-            ("link", "accountLinkReward", "🔗 اتصال حساب")]
     txt = "💰 تنظیمات اقتصادی:\n\n"
     rows = []
-    for short, key, label in keys:
-        txt += f"• {label}: {eco.get(key, 0)} سکه\n"
+    for short, (key, label, unit, _lo, _hi) in ECO_KEYS.items():
+        default = service.DEFAULT_SETTINGS["economy"].get(key, 0)
+        val = eco.get(key, default)
+        txt += f"• {label}: {val:,} {unit}\n"
         if "economy.configure" in perms:
-            rows.append([btn(f"✏️ {label}: {eco.get(key, 0)}", f"admeco_{short}")])
+            rows.append([btn(f"✏️ {label}: {val:,}", f"admeco_{short}")])
     if "economy.configure" in perms:
         txt += "\n✏️ یا بفرستید: set eco KEY VALUE"
         user.state = {"step": "adm_eco_set"}
@@ -1263,8 +1343,11 @@ async def _dispatch(user: User, role: str, perms: list, data: str, chat_id) -> b
         return True
     if data.startswith("admeco_") and "economy.configure" in perms:
         short = data[len("admeco_"):]
+        if short not in ECO_KEYS:
+            return True
+        _key, label, unit, lo, hi = ECO_KEYS[short]
         user.state = {"step": "adm_eco_key", "key": short}
-        await _say(user, f"مقدار جدید «{short}» را به عدد بفرستید (برای لغو: «لغو»):")
+        await _say(user, f"مقدار جدید «{label}» را به عدد بفرستید ({lo:,} تا {hi:,} {unit}؛ برای لغو: «لغو»):")
         return True
 
     if data == "adm_store" and "store.manage" in perms:
@@ -1693,53 +1776,13 @@ async def admin_text_flow(user: User, text: str) -> bool:
     if step == "adm_eco_set" and "economy.configure" in perms:
         parts = text.split()
         if len(parts) == 4 and parts[0] == "set" and parts[1] == "eco":
-            keymap = {"initial": "initialReward", "message": "messageCost", "daily": "dailyBonus",
-                      "gender": "genderFilterMatchCost", "referral": "referralRewardPerParty",
-                      "namechg": "nameChangeCost", "agechg": "ageChangeCost",
-                      "bday": "birthdayReward", "link": "accountLinkReward"}
-            if parts[2] not in keymap:
-                await _say(user, "❌ کلید نامعتبر.")
-                return True
-            try:
-                val = int(parts[3])
-                async with session_scope() as s:
-                    eco = await service.get_setting(s, "economy")
-                    eco[keymap[parts[2]]] = val
-                    eco["updatedBy"] = f"bot:{user.platform_user_id}"
-                    await service.set_setting(s, "economy", eco)
-                    await service.audit(s, actor_type="bot", admin_id=user.platform_user_id,
-                                        admin_name=user.display_name, admin_role=role,
-                                        action="economy.config_updated", module="economy",
-                                        details=f"{parts[2]}={val}")
-                user.state = None
-                await _say(user, f"✅ {parts[2]} = {val} ثبت شد.")
-            except ValueError:
-                await _say(user, "❌ مقدار نامعتبر.")
+            await _save_eco(user, role, parts[2], parts[3])
         else:
             await _say(user, "دستور نامعتبر. مثال: set eco daily 10")
         return True
 
     if step == "adm_eco_key" and "economy.configure" in perms:
-        keymap = {"initial": "initialReward", "message": "messageCost", "daily": "dailyBonus",
-                  "gender": "genderFilterMatchCost", "referral": "referralRewardPerParty",
-                  "namechg": "nameChangeCost", "agechg": "ageChangeCost",
-                  "bday": "birthdayReward", "link": "accountLinkReward"}
-        short = state.get("key", "")
-        try:
-            val = int(text.strip())
-            async with session_scope() as s:
-                eco = await service.get_setting(s, "economy")
-                eco[keymap[short]] = val
-                eco["updatedBy"] = f"bot:{user.platform_user_id}"
-                await service.set_setting(s, "economy", eco)
-                await service.audit(s, actor_type="bot", admin_id=user.platform_user_id,
-                                    admin_name=user.display_name, admin_role=role,
-                                    action="economy.config_updated", module="economy",
-                                    details=f"{short}={val}")
-            user.state = None
-            await _say(user, f"✅ {short} = {val} ثبت شد.")
-        except (KeyError, ValueError):
-            await _say(user, "❌ عدد نامعتبر.")
+        await _save_eco(user, role, state.get("key", ""), text)
         return True
 
     if step == "adm_store_rate" and "store.manage" in perms:
@@ -2061,7 +2104,12 @@ async def admin_document(user: User, file_bytes: bytes,
 
 # ============================================================ inline actions ===
 async def admin_inline_action(user: User, data: str) -> bool:
-    """admub_ (ban) / admuc_ (coins) inline buttons."""
+    """admub_ (ban) / admuc_ (coins) / admux_ (message export) inline buttons."""
+    if data.startswith("admux_"):
+        if not data[6:].isdigit():
+            return False
+        await export_messages(user, int(data[6:]))
+        return True
     if not (data.startswith("admub_") or data.startswith("admuc_")):
         return False
     role = await get_role(user)

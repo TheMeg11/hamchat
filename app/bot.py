@@ -28,6 +28,7 @@ TEXT_ENTRY_STEPS = frozenset({
     "name", "bio", "photo", "custom_coins", "edit_name", "edit_age",
     "anon_msg", "anon_reply", "direct_msg_target", "direct_msg_text",
     "friend_msg", "appeal", "birth_year", "birth_month", "birth_day",
+    "ref_wd_dest", "ref_wd_name",
 })
 CANCEL_WORDS = frozenset({"لغو", "cancel", "/cancel"})
 
@@ -90,6 +91,10 @@ def chat_input_decision(state: Optional[dict], chat: Chat, text: str, msg: dict)
         return "process" if is_text and _PROMO_TOKEN.match(raw) else "close"
     if step == "photo":
         return "process" if msg.get("photo") else "close"
+    if step in ("ref_wd_dest", "ref_wd_name"):
+        # v2.10: cash-out details are never collected inside a chat (the flow
+        # refuses to start there); a leftover step must not eat chat lines.
+        return "close"
     if step in CHAT_TEXT_STEPS or step.startswith("adm"):
         return "process" if is_text else "close"
     return "stale"  # registration / appeal / unknown steps never belong to a chat
@@ -858,7 +863,9 @@ async def cmd_start(user: User, payload: str = "") -> None:
         if payload.startswith("ref_") and (u.age == 0 or not u.accepted_rules_at):
             r = await s.execute(select(User).where(User.referral_code == payload[4:]))
             ref = r.scalar_one_or_none()
-            if ref and ref.id != u.id and ref.platform == u.platform:
+            # v2.10: the FIRST referrer owns the invite (lifetime commission) —
+            # opening a second invite link before signup must not re-attribute.
+            if ref and ref.id != u.id and ref.platform == u.platform and not u.referred_by_id:
                 from .db import Referral
                 existing = await s.execute(select(Referral).where(
                     Referral.referrer_id == ref.id, Referral.referred_id == u.id))
@@ -2075,10 +2082,19 @@ async def show_referral(user: User) -> None:
     share_url = (f"https://t.me/share/url?url={tg_l}&text=" if user.platform == "telegram"
                  else f"https://ble.ir/{RUNTIME.get('bale_username', 'kchatbot')}?start=ref_{code}")
     kb_rows = [[{"text": tr(lang, "btn_share_ref"), "url": share_url}]]
-    kb_rows.append([btn(tr(lang, "btn_back"), "back_home")])
     await send(user, "referral_info", tg_link=tg_l, bale_link=bale_l,
                coins=eco["referralRewardPerParty"], top=top_txt, keyboard=kb(*kb_rows))
-    await send(user, "referral_count", count=user.referral_count)
+    # v2.10: link counter (everyone who came / completed signup / rewarded)
+    # plus the lifetime purchase-commission summary.
+    from . import ref_wallet
+    stats, stats_rows = await ref_wallet.stats_text(user)
+    adp = adapter(user.platform)
+    if adp:
+        try:
+            await adp.send_message(user.platform_user_id, stats,
+                                   keyboard=stats_rows + back_kb(lang))
+        except PlatformError as exc:
+            log.warning("referral stats send failed: %s", exc)
 
 
 async def show_wallet(user: User) -> None:
@@ -2258,6 +2274,13 @@ async def handle_successful_payment(platform: str, msg: dict) -> None:
     if result:
         target, coins = result
         await send(target, "pay_ok", coins=coins)
+        try:
+            from . import ref_wallet
+            sp = msg.get("successful_payment") or {}
+            await ref_wallet.notify_commission(
+                sp.get("telegram_payment_charge_id") or sp.get("provider_payment_charge_id"))
+        except Exception:  # noqa: BLE001 — a notice must never fail settlement
+            log.exception("referral commission notice failed")
 
 
 # ------------------------------------------------------------ text/media ----
@@ -2551,6 +2574,16 @@ async def handle_message(platform: str, msg: dict) -> None:
             if not await _is_admin(user):
                 await send(user, "maintenance")
                 return
+
+        # --- v2.10: referral-earnings withdrawal (card/IBAN, holder name) ---
+        if step in ("ref_wd_dest", "ref_wd_name"):
+            if not msg.get("text"):
+                await send(user, "invalid_input")
+                return
+            await s.commit()
+            from . import ref_wallet
+            await ref_wallet.text_step(user, text)
+            return
 
         # --- in-chat relay ---
         chat = await service.active_chat_for(s, user.id)
@@ -2875,6 +2908,14 @@ async def handle_callback(platform: str, query: dict) -> None:
             await s.commit()
             from . import game_hub
             await game_hub.handle(user, data)
+            return
+        if data.startswith("rw:"):
+            # v2.10: referral-earnings wallet (commission, cash-out, convert)
+            if user.status != "active" or await service.active_ban(s, user):
+                return
+            await s.commit()
+            from . import ref_wallet
+            await ref_wallet.handle(user, data)
             return
         if data.startswith(("m:","g:")) or data in ("chat_fun", "chat_compat"):
             if user.status != "active":
@@ -3266,7 +3307,7 @@ async def handle_callback(platform: str, query: dict) -> None:
         # v2.4 BUGFIX: the ban/coin action buttons (admub_/admuc_) were never
         # wired — clicking them silently re-rendered the admin menu. They are
         # handled first; each action now also notifies the target user's PV.
-        if data.startswith(("admub_", "admuc_")):
+        if data.startswith(("admub_", "admuc_", "admux_")):
             await s.commit()
             await admin_inline_action(user, data)
             return

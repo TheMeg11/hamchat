@@ -823,6 +823,9 @@ async def user_dossier(user_id: str, request: Request):
                           "partnerPublicId": p.public_id if p else "",
                           "canViewMessages": bool(can_all or (c.has_report and can_rep))})
         friends = (await s.execute(select(func.count(Friend.id)).where(Friend.user_id == u.id))).scalar_one()
+        from . import ref_wallet
+        ref_info = dict(await ref_wallet.link_stats(s, u.id), balance=int(u.ref_balance or 0),
+                        earned=int(u.ref_earned_total or 0))
         blocks_made = (await s.execute(select(func.count(Block.id)).where(Block.blocker_id == u.id))).scalar_one()
         blocked_by = (await s.execute(select(func.count(Block.id)).where(Block.blocked_id == u.id))).scalar_one()
         await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
@@ -841,7 +844,10 @@ async def user_dossier(user_id: str, request: Request):
                                 "message": can("users.edit") or can("support.reply"),
                                 "viewTransactions": can("economy.view") or can("users.coins"),
                                 "viewReports": can("reports.view"),
-                                "chatsScope": "all" if can_all else ("reported_only" if can_rep else "none")}}
+                                "chatsScope": "all" if can_all else ("reported_only" if can_rep else "none"),
+                                # v2.10: full txt export of all messages (audited)
+                                "exportMessages": bool(can_all)},
+                "refWallet": ref_info}
 
 
 class DirectMessageBody(BaseModel):
@@ -1639,6 +1645,9 @@ async def economy_all(request: Request):
                            "dailyBonus": eco["dailyBonus"],
                            "genderFilterMatchCost": eco["genderFilterMatchCost"],
                            "referralRewardPerParty": eco["referralRewardPerParty"],
+                           # v2.10: lifetime purchase commission for inviters
+                           "referralCommissionPercent": eco.get("referralCommissionPercent", 20),
+                           "referralMinWithdrawToman": eco.get("referralMinWithdrawToman", 100000),
                            # v2.2: coin-store conversion rates (changeable)
                            "tomanPerCoin": store.get("tomanPerCoin", 500),
                            "coinsPerStar": store.get("coinsPerStar", 20),
@@ -1656,6 +1665,8 @@ class EconomyBody(BaseModel):
     dailyBonus: int
     genderFilterMatchCost: int
     referralRewardPerParty: int
+    referralCommissionPercent: int | None = Field(default=None, ge=0, le=90)
+    referralMinWithdrawToman: int | None = Field(default=None, ge=1000, le=100_000_000)
     tomanPerCoin: int | None = None
     coinsPerStar: int | None = None
     customMinCoins: int | None = None
@@ -1670,7 +1681,8 @@ async def economy_update(body: EconomyBody, request: Request):
         store = await service.get_setting(s, "store")
         eco.update(body.model_dump(exclude_none=True, include={
             "initialReward", "messageCost", "dailyBonus",
-            "genderFilterMatchCost", "referralRewardPerParty"}))
+            "genderFilterMatchCost", "referralRewardPerParty",
+            "referralCommissionPercent", "referralMinWithdrawToman"}))
         for k in ("tomanPerCoin", "coinsPerStar", "customMinCoins", "customMaxCoins"):
             v = getattr(body, k)
             if v is not None and int(v) > 0:
@@ -1686,11 +1698,15 @@ async def economy_update(body: EconomyBody, request: Request):
                             details=f"ثبت‌نام:{body.initialReward} | پیام:{body.messageCost} | "
                                     f"روزانه:{body.dailyBonus} | فیلتر:{body.genderFilterMatchCost} | "
                                     f"دعوت:{body.referralRewardPerParty} | "
+                                    f"سهم دعوت:{eco.get('referralCommissionPercent')}٪ | "
+                                    f"حداقل برداشت:{eco.get('referralMinWithdrawToman')} | "
                                     f"تومان/سکه:{store.get('tomanPerCoin')} | "
                                     f"سکه/استارز:{store.get('coinsPerStar')}")
         return {"initialReward": eco["initialReward"], "messageCost": eco["messageCost"],
                 "dailyBonus": eco["dailyBonus"], "genderFilterMatchCost": eco["genderFilterMatchCost"],
                 "referralRewardPerParty": eco["referralRewardPerParty"],
+                "referralCommissionPercent": eco.get("referralCommissionPercent", 20),
+                "referralMinWithdrawToman": eco.get("referralMinWithdrawToman", 100000),
                 "tomanPerCoin": store.get("tomanPerCoin", 500),
                 "coinsPerStar": store.get("coinsPerStar", 20),
                 "customMinCoins": store.get("customMinCoins", 10),

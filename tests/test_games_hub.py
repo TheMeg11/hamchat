@@ -129,7 +129,9 @@ async def test_link_has_copy_button_and_opens_private_room_with_compat(adapters)
     for p in (n, l):
         final = [t for t in all_texts(p) if "تفاهم دارید" in t]
         assert final and "۶۰٪" in final[-1], final
-        assert final[-1].count("✅") == 3 and final[-1].count("❌") == 2
+        # count the per-question markers only (some option labels contain ✅)
+        marks = [ln[0] for ln in final[-1].splitlines() if re.match(r"^[✅❌] [۰-۹]+\.", ln)]
+        assert marks.count("✅") == 3 and marks.count("❌") == 2, final[-1]
     assert await n.coins() == n_coins and await l.coins() == l_coins
     n.assert_clean(); l.assert_clean()
 

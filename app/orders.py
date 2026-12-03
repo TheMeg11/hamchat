@@ -1,4 +1,5 @@
 """Server-side immutable invoice orders and idempotent settlement."""
+import logging
 import secrets
 from datetime import timedelta
 from sqlalchemy import select
@@ -66,11 +67,21 @@ async def settle(platform, msg):
             raise ValueError("ORDER_ALREADY_PAID")
         target = await s.get(db.User, order.recipient_id)
         order.paid_at = db.utcnow()
-        s.add(db.Payment(platform=platform, user_id=order.payer_id,
+        payment = db.Payment(platform=platform, user_id=order.payer_id,
             package_id=order.package_id, coins=order.coins, amount=order.amount,
             currency=order.currency, status="succeeded", telegram_payment_charge_id=charge,
             provider_payment_charge_id=event.get("provider_payment_charge_id"),
-            invoice_payload=event["invoice_payload"]))
+            invoice_payload=event["invoice_payload"])
+        s.add(payment)
+        await s.flush()
+        # v2.10: lifetime referral commission. Isolated in a SAVEPOINT — a
+        # commission problem must never block crediting the buyer's coins.
+        try:
+            async with s.begin_nested():
+                from . import ref_wallet
+                await ref_wallet.on_payment(s, order, payment)
+        except Exception:  # noqa: BLE001
+            logging.getLogger("hamchat.orders").exception("referral commission failed for %s", charge)
         await service.credit(s, target, order.coins,
             "gift_received" if order.recipient_id != order.payer_id else "store_purchase",
             "خرید سکه" if order.recipient_id == order.payer_id else "هدیه ناشناس",
@@ -118,6 +129,9 @@ async def refund(payment_id, actor):
                 if txn is None:
                     raise RefundError("MANUAL_REVIEW","سکه‌ها مصرف شده‌اند؛ استرداد نیازمند بررسی دستی است.")
             payment.status="refund_pending"
+            # v2.10: the referrer's commission on this purchase is reversed.
+            from . import ref_wallet
+            await ref_wallet.on_refund(s,payment)
         payer_id,charge=payer.platform_user_id,payment.telegram_payment_charge_id
     try:
         await adp.refund_payment(int(payer_id),charge)
