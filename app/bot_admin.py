@@ -1413,8 +1413,21 @@ async def _dispatch(user: User, role: str, perms: list, data: str, chat_id) -> b
     # ----------------------------------------------------------- broadcast ---
     if data == "adm_bcast" and "broadcast.send" in perms:
         user.state = {"step": "adm_bcast_text"}
-        await _say(user, "متن پیام همگانی را بفرستید. سپس مخاطب (سگمنت) را از دکمه‌های بعدی انتخاب می‌کنید.\n"
+        await _say(user, "📢 پیام همگانی را بفرستید:\n"
+                          "📝 متن، 🖼 عکس، 🎬 ویدیو، 🎞 گیف، 🎙 ویس، 🎵 موزیک یا 📎 فایل (با کپشن دلخواه)\n"
+                          "↪️ می‌توانید یک پیام را هم مستقیم فوروارد کنید.\n"
+                          "سپس مخاطب (سگمنت) را از دکمه‌های بعدی انتخاب می‌کنید.\n"
                           "(برای لغو: «لغو»)")
+        return True
+    if data in ("adm_bcf_fwd", "adm_bcf_copy") and "broadcast.send" in perms:
+        st = user.state or {}
+        if st.get("step") != "adm_bcast_fwd" or not st.get("content"):
+            await _say(user, "ابتدا پیام را بفرستید (از منوی پیام همگانی).")
+            return True
+        mode = "forward" if data == "adm_bcf_fwd" else "copy"
+        user.state = {"step": "adm_bcast_aud", "content": st["content"], "mode": mode}
+        await _bcast_audience(user, "✅ " + ("با نام منبع فوروارد می‌شود." if mode == "forward"
+                                             else "بدون نام منبع ارسال می‌شود."))
         return True
     if data == "adm_bcast_cancel" and "broadcast.send" in perms:
         user.state = None
@@ -1434,9 +1447,12 @@ async def _dispatch(user: User, role: str, perms: list, data: str, chat_id) -> b
     if data.startswith("adm_baud_") and "broadcast.send" in perms:
         audience = data[len("adm_baud_"):]
         st = user.state or {}
-        if st.get("step") != "adm_bcast_aud" or not st.get("text"):
-            await _say(user, "ابتدا متن پیام را بفرستید (از منوی پیام همگانی).")
+        if st.get("step") != "adm_bcast_aud" or not (st.get("text") or st.get("content")):
+            await _say(user, "ابتدا پیام را بفرستید (از منوی پیام همگانی).")
             return True
+        from . import broadcast_media
+        content = st.get("content") or {"type": "text", "text": st.get("text", "")}
+        mode = st.get("mode") if st.get("mode") in ("forward", "copy") else "copy"
         valid = {"all", "telegram", "bale", "incomplete", "active_7d", "inactive_7d", "low_balance"}
         if audience not in valid:
             await _say(user, "مخاطب نامعتبر است.")
@@ -1444,7 +1460,10 @@ async def _dispatch(user: User, role: str, perms: list, data: str, chat_id) -> b
         async with session_scope() as s:
             target_count = await service.broadcast_target_count(s, audience)
             camp = db.BroadcastCampaign(title=f"bot-{secrets.token_hex(2)}",
-                                        message=st["text"][:4000], audience=audience,
+                                        message=broadcast_media.preview(content) if content.get("type") != "text"
+                                        or mode == "forward" else content.get("text", "")[:4000],
+                                        content=content if (content.get("type") != "text" or mode == "forward") else {},
+                                        forward_mode=mode, audience=audience,
                                         audience_label=service.AUDIENCE_LABELS.get(audience, audience),
                                         rate_limit_per_sec=20, status="sending",
                                         target_count=target_count,
@@ -1721,7 +1740,20 @@ async def _refund_payment(user: User, role: str, pid: int) -> None:
 
 
 # ================================================================ text flow ===
-async def admin_text_flow(user: User, text: str) -> bool:
+async def _bcast_audience(user: User, note: str) -> None:
+    rows = [[btn("👥 همه کاربران", "adm_baud_all")],
+            [btn("🔵 فقط تلگرام", "adm_baud_telegram"),
+             btn("🟢 فقط بله", "adm_baud_bale")],
+            [btn("🧩 ثبت‌نام‌های ناتمام", "adm_baud_incomplete")],
+            [btn("🟢 فعال ۷ روز اخیر", "adm_baud_active_7d"),
+             btn("😴 غایب ۷+ روز", "adm_baud_inactive_7d")],
+            [btn("🪙 موجودی کم", "adm_baud_low_balance")],
+            [btn("❌ لغو", "adm_bcast_cancel")],
+            [btn("🏠 بازگشت به منوی اصلی", "back_home")]]
+    await _say(user, f"{note} حالا مخاطب (سگمنت) پیام را انتخاب کن:", keyboard=kb(*rows))
+
+
+async def admin_text_flow(user: User, text: str, msg: Optional[dict] = None) -> bool:
     """Handle admin FSM steps inside chat; returns True if consumed."""
     state = user.state or {}
     step = state.get("step")
@@ -1829,19 +1861,34 @@ async def admin_text_flow(user: User, text: str) -> bool:
             await _say(user, "❌ عدد نامعتبر. فقط عدد بفرستید (مثل 20).")
         return True
 
+    if step == "adm_bcast_fwd" and "broadcast.send" in perms:
+        await _say(user, "↪️ یکی از دو گزینهٔ بالا را انتخاب کنید (فوروارد با نام منبع / بدون نام منبع)، "
+                         "یا «لغو» بفرستید.")
+        return True
+
     if step == "adm_bcast_text" and "broadcast.send" in perms:
-        user.state = {"step": "adm_bcast_aud", "text": text[:4000]}
-        rows = [[btn("👥 همه کاربران", "adm_baud_all")],
-                [btn("🔵 فقط تلگرام", "adm_baud_telegram"),
-                 btn("🟢 فقط بله", "adm_baud_bale")],
-                [btn("🧩 ثبت‌نام‌های ناتمام", "adm_baud_incomplete")],
-                [btn("🟢 فعال ۷ روز اخیر", "adm_baud_active_7d"),
-                 btn("😴 غایب ۷+ روز", "adm_baud_inactive_7d")],
-                [btn("🪙 موجودی کم", "adm_baud_low_balance")],
-                [btn("❌ لغو", "adm_bcast_cancel")],
-                [btn("🏠 بازگشت به منوی اصلی", "back_home")]]
-        await _say(user, "✅ متن ذخیره شد. حالا مخاطب (سگمنت) پیام را انتخاب کن:",
-                   keyboard=kb(*rows))
+        from . import broadcast_media
+        content = broadcast_media.extract_content(user.platform, msg or {"text": text})
+        if content is None or (content.get("type") == "text" and not content.get("text", "").strip()):
+            await _say(user, "❌ این نوع پیام قابل ارسال همگانی نیست.\n"
+                             "متن، عکس، ویدیو، گیف، ویس، موزیک یا فایل بفرستید "
+                             "(استیکر، ویدیو مسیج، نظرسنجی و لوکیشن در بله پشتیبانی نمی‌شوند).")
+            return True
+        if content.get("forward_label"):
+            user.state = {"step": "adm_bcast_fwd", "content": content}
+            await _say(user, f"↪️ این پیام از «{content['forward_label']}» فوروارد شده.\n"
+                             "چطور برای کاربران ارسال شود؟\n\n"
+                             "• با نام منبع: کاربران همان پلتفرم، فوروارد واقعی می‌گیرند؛ "
+                             "کاربران پلتفرم دیگر یک کپی با خط «↪️ فوروارد از: …»\n"
+                             "• بدون نام منبع: مثل یک پیام عادی از طرف ربات",
+                       keyboard=kb([[btn("↪️ فوروارد با نام منبع", "adm_bcf_fwd")],
+                                    [btn("📄 ارسال بدون نام منبع", "adm_bcf_copy")],
+                                    [btn("❌ لغو", "adm_bcast_cancel")]]))
+            return True
+        user.state = {"step": "adm_bcast_aud", "content": content, "mode": "copy"}
+        await _bcast_audience(user, "✅ " + ("متن" if content["type"] == "text" else
+                                             broadcast_media.TYPE_LABELS.get(content["type"], "پیام"))
+                              + " ذخیره شد.")
         return True
 
     if step == "adm_ticket_reply" and "support.reply" in perms:

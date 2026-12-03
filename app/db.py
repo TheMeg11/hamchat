@@ -185,6 +185,21 @@ class Friend(Base):
     __table_args__ = (UniqueConstraint("user_id", "friend_id", name="uq_friend_pair"),)
 
 
+class ProfileLike(Base):
+    """v2.11: a chat partner liked someone's profile card. One row per
+    (liker, liked) pair; un-liking only flips ``active`` so the «someone liked
+    you» notice is sent once per pair, never on every toggle."""
+    __tablename__ = "profile_likes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    liker_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    liked_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    __table_args__ = (UniqueConstraint("liker_id", "liked_id", name="uq_profile_like_pair"),
+                      Index("ix_profile_like_liked_active", "liked_id", "active"))
+
+
 class Report(Base):
     __tablename__ = "reports"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -436,6 +451,11 @@ class BroadcastCampaign(Base):
     failure_summary: Mapped[list] = mapped_column(JSON, default=list)
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    # v2.11: media broadcasts. ``content`` describes the admin's message
+    # (type, file_id, caption, source platform/chat/message, forward origin);
+    # ``forward_mode`` = "copy" (no attribution) | "forward" (keep the source).
+    content: Mapped[dict] = mapped_column(JSON, default=dict)
+    forward_mode: Mapped[str] = mapped_column(String(12), default="copy")
 
 
 class SupportTicket(Base):
@@ -590,9 +610,17 @@ def init_engine(url: str):
         # FOREVER — getUpdates stopped mid-loop, 1500+ updates piled up and the
         # bot went completely deaf. No query may hang longer than these caps;
         # the timeouts turn a silent infinite hang into a logged, retried error.
+        from .config import settings as _cfg
+        # v2.11 (speed): every parallel update worker can hold up to two
+        # connections (outer + nested scope), plus web panel and schedulers.
+        # A 3+2 pool silently serialised the whole bot again, so the pool is
+        # never smaller than the worker count needs (Railway PG allows 100).
+        need = max(1, int(getattr(_cfg, "update_concurrency", 1) or 1)) * 2 + 4
+        pool_size = max(_cfg.db_pool_size, min(10, need))
+        overflow = max(_cfg.db_max_overflow, need - pool_size)
         _engine = create_async_engine(
-            url, pool_size=__import__("app.config", fromlist=["settings"]).settings.db_pool_size,
-            max_overflow=__import__("app.config", fromlist=["settings"]).settings.db_max_overflow, pool_pre_ping=True,
+            url, pool_size=pool_size,
+            max_overflow=overflow, pool_pre_ping=True,
             connect_args={"server_settings": {
                 "statement_timeout": "30000",                 # ms
                 "lock_timeout": "10000",                      # ms
@@ -657,7 +685,10 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
                              "sqlite": "INTEGER NOT NULL DEFAULT 0"},
     },
     "chat_messages": {"source_key": {"postgresql":"VARCHAR(128)", "sqlite":"VARCHAR(128)"}},
-    "broadcasts": {"last_user_id": {"postgresql":"INTEGER NOT NULL DEFAULT 0", "sqlite":"INTEGER NOT NULL DEFAULT 0"}},
+    "broadcasts": {"last_user_id": {"postgresql":"INTEGER NOT NULL DEFAULT 0", "sqlite":"INTEGER NOT NULL DEFAULT 0"},
+                   "content": {"postgresql": "JSON", "sqlite": "JSON"},
+                   "forward_mode": {"postgresql": "VARCHAR(12) NOT NULL DEFAULT 'copy'",
+                                    "sqlite": "VARCHAR(12) NOT NULL DEFAULT 'copy'"}},
     "queue_entries": {
         "notified_at": {"postgresql": "TIMESTAMP", "sqlite": "DATETIME"},
     },

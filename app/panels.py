@@ -58,14 +58,75 @@ async def strip(adp, platform: str, platform_user_id, message_id,
         return False
 
 
+_PENDING: set = set()
+from contextvars import ContextVar
+# per-update scope, so one update only waits for its own clean-ups
+_SCOPE: ContextVar = ContextVar("panel_cleanup_scope", default=None)
+
+
+def _background(coro) -> None:
+    """v2.11 (speed): keyboard clean-up of the previous panel no longer blocks
+    the reply. It runs next to the rest of the update; process_update awaits
+    :func:`drain` at the very end so ordering stays deterministic."""
+    import asyncio
+    try:
+        task = asyncio.get_running_loop().create_task(coro)
+    except RuntimeError:
+        return
+    _PENDING.add(task)
+    task.add_done_callback(_PENDING.discard)
+    scope = _SCOPE.get()
+    if scope is not None:
+        scope.add(task)
+
+
+def begin_scope():
+    return _SCOPE.set(set())
+
+
+async def drain(timeout: float = 10.0, token=None) -> None:
+    """Wait for the clean-ups started by the current update (or all of them
+    when called outside an update scope)."""
+    import asyncio
+    scope = _SCOPE.get()
+    tasks = [t for t in (scope if scope is not None else _PENDING) if not t.done()]
+    if tasks:
+        await asyncio.wait(tasks, timeout=timeout)
+    if token is not None:
+        _SCOPE.reset(token)
+
+
+def _register(adp, platform: str, platform_user_id, res, kind: str, chat_id) -> None:
+    prev = _map().get(_key(platform, platform_user_id))
+    if prev and prev[0] and prev[0] != (res or {}).get("message_id"):
+        _background(strip(adp, platform, platform_user_id, prev[0]))
+    _map()[_key(platform, platform_user_id)] = ((res or {}).get("message_id"), kind, chat_id)
+
+
+def _retire_previous(adp, platform: str, platform_user_id) -> None:
+    """A home-menu message (normal keyboard) supersedes the last glass panel."""
+    prev = _map().pop(_key(platform, platform_user_id), None)
+    if prev and prev[0]:
+        _background(strip(adp, platform, platform_user_id, prev[0]))
+
+
 async def send(adp, platform: str, platform_user_id, text: str,
-               keyboard: Optional[list] = None, *, kind: str = "panel",
+               keyboard=None, *, kind: str = "panel",
                chat_id: Optional[int] = None, reply_to: Optional[int] = None) -> dict:
     """Send a message and register it as the active panel.
 
     The previous panel of the same user loses its keyboard right after the new
     message is on its way, so there is never more than one live keyboard.
+    v2.11: ``keyboard`` may also be a normal (reply) keyboard dict; those are
+    persistent, so they never become «the panel» — but a home-menu one
+    (``retire``) strips the previous glass panel.
     """
+    if isinstance(keyboard, dict):
+        res = await adp.send_message(platform_user_id, text, keyboard=keyboard,
+                                     reply_to=reply_to)
+        if keyboard.get("retire"):
+            _retire_previous(adp, platform, platform_user_id)
+        return res
     if kind == "chat" and chat_id and keyboard:
         keyboard = [[{**button, "callback_data": f"c:{chat_id}:" + button["callback_data"]}
             if button.get("callback_data", "").startswith("chat_") else dict(button)
@@ -73,11 +134,7 @@ async def send(adp, platform: str, platform_user_id, text: str,
     res = await adp.send_message(platform_user_id, text, keyboard=keyboard,
                                  reply_to=reply_to)
     if keyboard:
-        prev = _map().get(_key(platform, platform_user_id))
-        if prev and prev[0] and prev[0] != (res or {}).get("message_id"):
-            await strip(adp, platform, platform_user_id, prev[0])
-        _map()[_key(platform, platform_user_id)] = (
-            (res or {}).get("message_id"), kind, chat_id)
+        _register(adp, platform, platform_user_id, res, kind, chat_id)
     return res
 
 
@@ -87,14 +144,14 @@ async def send_media(adp, platform: str, platform_user_id, msg_type: str,
                      keyboard: Optional[list] = None, kind: str = "panel",
                      chat_id: Optional[int] = None) -> dict:
     """Same as send() but for media messages (photo cards at match time)."""
+    if kind == "chat" and chat_id and keyboard:
+        keyboard = [[{**button, "callback_data": f"c:{chat_id}:" + button["callback_data"]}
+            if button.get("callback_data", "").startswith("chat_") else dict(button)
+            for button in row] for row in keyboard]
     res = await adp.send_media(platform_user_id, msg_type, file_id, caption=caption,
-                               bytes_data=bytes_data, filename=filename)
+                               bytes_data=bytes_data, filename=filename, keyboard=keyboard)
     if keyboard:
-        prev = _map().get(_key(platform, platform_user_id))
-        if prev and prev[0] and prev[0] != (res or {}).get("message_id"):
-            await strip(adp, platform, platform_user_id, prev[0])
-        _map()[_key(platform, platform_user_id)] = (
-            (res or {}).get("message_id"), kind, chat_id)
+        _register(adp, platform, platform_user_id, res, kind, chat_id)
     return res
 
 

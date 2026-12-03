@@ -911,8 +911,8 @@ async def _end_user_chat(s, u: User) -> Optional[int]:
     for p in people:
         if p:
             try:
-                await bot_mod.send(p, "chat_ended")
                 await bot_mod.retire_controls(p, c.id)
+                await bot_mod.send(p, "chat_ended")   # v2.11: carries the home keyboard
             except Exception:  # noqa: BLE001 — delivery is best effort
                 pass
     return c.id
@@ -1333,9 +1333,10 @@ async def terminate_chat(chat_id: str, body: TerminateBody, request: Request):
         from . import bot as bot_mod
         for u in uas.values():
             if u:
-                await bot_mod.send(u, "chat_ended")
-                # v2.5: retire the stale chat-control panel too
+                # v2.5: retire the stale chat-control panel too (v2.11: first,
+                # so «chat_ended» brings back the home keyboard)
                 await bot_mod.retire_controls(u, c.id)
+                await bot_mod.send(u, "chat_ended")
         return chat_session(c, uas, [], c.has_report, None)
 
 

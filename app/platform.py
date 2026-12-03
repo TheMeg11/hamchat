@@ -60,7 +60,15 @@ class BaseAdapter:
     # rate limits (Telegram: ~30 msg/s global, Bale similar). Messages to the
     # same chat are spaced out, and after a 429 EVERY send waits for retry_after.
     rate_per_sec: float = 25.0        # conservative global sends/second cap
-    min_chat_interval: float = 0.5    # seconds between sends to the same chat
+    # v2.11 (speed): per-chat budget is a short BURST window instead of a hard
+    # 0.5 s gap between every two sends. The old gap delayed every multi-part
+    # reply (photo + card, panel + keyboard cleanup …) and — because the sleep
+    # ran inside the update worker — stalled every other user on that worker.
+    chat_burst: int = 3               # sends allowed to one chat per window …
+    chat_window: float = 1.0          # … of this many seconds
+    # bulk traffic (broadcasts, reminders) may only use this share of the
+    # global budget, so live chats keep flowing during a big broadcast
+    bulk_share: float = 0.6
 
     def __init__(self, token: str):
         self.token = token
@@ -68,7 +76,7 @@ class BaseAdapter:
         self._locks: dict[str, asyncio.Lock] = {}
         self._throttle_lock = asyncio.Lock()
         self._send_history: deque = deque()          # monotonic timestamps
-        self._last_per_chat: dict[str, float] = {}
+        self._per_chat: dict[str, deque] = {}        # chat -> recent send times
         self._cooldown_until = 0.0                   # global 429 cooldown
 
     async def client(self) -> httpx.AsyncClient:
@@ -78,31 +86,63 @@ class BaseAdapter:
             self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=8.0))
         return self._client
 
-    async def _throttle(self, chat_id) -> None:
-        """Reserve a send slot: global sliding window + per-chat spacing +
-        global 429 cooldown (item 5)."""
+    async def _throttle(self, chat_id, *, bulk: bool = False, edit: bool = False) -> None:
+        """Reserve a send slot: global sliding window + per-chat burst budget +
+        global 429 cooldown (item 5, reworked in v2.11).
+
+        * ``edit`` (keyboard clean-ups, edits, deletes) never waits for the
+          per-chat budget and does not consume it — cosmetic calls must not
+          delay the next real message to the same person.
+        * ``bulk`` (broadcasts) only uses ``bulk_share`` of the global budget,
+          leaving the rest for interactive chat traffic.
+        """
+        key = str(chat_id)
         while True:
             wait = 0.0
             async with self._throttle_lock:
                 now = time.monotonic()
-                if len(self._last_per_chat) > 10000:
-                    self._last_per_chat = {k:v for k,v in self._last_per_chat.items() if now-v < 60}
+                if len(self._per_chat) > 10000:
+                    self._per_chat = {k: v for k, v in self._per_chat.items()
+                                      if v and now - v[-1] < self.chat_window}
                 if len(self._locks) > 10000:
                     self._locks = {k:v for k,v in self._locks.items() if v.locked() or getattr(v, "_waiters", None)}
                 wait = self._cooldown_until - now
                 while self._send_history and now - self._send_history[0] > 1.0:
                     self._send_history.popleft()
-                if len(self._send_history) >= self.rate_per_sec:
+                cap = self.rate_per_sec * (self.bulk_share if bulk else 1.0)
+                if len(self._send_history) >= max(1.0, cap):
                     wait = max(wait, 1.0 - (now - self._send_history[0]))
-                last = self._last_per_chat.get(str(chat_id))
-                if last is not None:
-                    wait = max(wait, self.min_chat_interval - (now - last))
+                hist = None
+                if not edit:
+                    hist = self._per_chat.get(key)
+                    if hist is not None:
+                        while hist and now - hist[0] >= self.chat_window:
+                            hist.popleft()
+                        if len(hist) >= max(1, self.chat_burst):
+                            wait = max(wait, self.chat_window - (now - hist[0]))
                 if wait <= 0:
                     # reserve the slot now so concurrent callers queue up fairly
                     self._send_history.append(now)
-                    self._last_per_chat[str(chat_id)] = now
+                    if not edit:
+                        if hist is None:
+                            hist = self._per_chat[key] = deque()
+                        hist.append(now)
                     return
-            await asyncio.sleep(min(max(wait, 0.01), 1.0))
+            await asyncio.sleep(min(max(wait, 0.005), 1.0))
+
+    def _markup(self, keyboard) -> Optional[dict]:
+        """v2.11: build reply_markup for this platform.
+
+        ``keyboard`` is either a list of inline rows (glass buttons) or a dict
+        ``{"keyboard": rows}`` describing a normal reply keyboard (or
+        ``{"remove_keyboard": True}``). Inline buttons get Telegram's
+        Bot API 9.4 colours (``style``: primary/success/danger); platforms
+        without colour support receive plain buttons.
+        """
+        from .keyboards import build_markup
+        return build_markup(keyboard, colors=self.supports_button_colors)
+
+    supports_button_colors = False
 
     async def close(self):
         if self._client and not self._client.is_closed:
@@ -159,22 +199,24 @@ class BaseAdapter:
 
     # ---------------------------------------------------- messaging API ----
     async def send_message(self, chat_id: int | str, text: str,
-                           keyboard: Optional[list[list[dict]]] = None,
-                           reply_to: Optional[int] = None) -> dict:
-        await self._throttle(chat_id)
+                           keyboard=None, reply_to: Optional[int] = None,
+                           bulk: bool = False) -> dict:
+        await self._throttle(chat_id, bulk=bulk)
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text[:4096]}
-        if keyboard:
-            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        markup = self._markup(keyboard)
+        if markup:
+            payload["reply_markup"] = markup
         if reply_to:
             payload["reply_to_message_id"] = reply_to
         return await self.call("sendMessage", payload)
 
     async def edit_message(self, chat_id: int | str, message_id: int, text: str,
                            keyboard: Optional[list[list[dict]]] = None) -> Any:
-        await self._throttle(chat_id)
+        await self._throttle(chat_id, edit=True)
         payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text[:4096]}
-        if keyboard:
-            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        markup = self._markup(keyboard) if isinstance(keyboard, list) else None
+        if markup:
+            payload["reply_markup"] = markup
         return await self.call("editMessageText", payload)
 
     async def edit_reply_markup(self, chat_id: int | str, message_id: int,
@@ -182,16 +224,17 @@ class BaseAdapter:
         """Replace (or, with keyboard=None, remove) the inline keyboard of a
         message. Both platforms document this method (Bale: editMessageReplyMarkup
         with chat_id/message_id/reply_markup)."""
-        await self._throttle(chat_id)
+        await self._throttle(chat_id, edit=True)
         payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id}
-        if keyboard:
-            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        markup = self._markup(keyboard) if isinstance(keyboard, list) else None
+        if markup:
+            payload["reply_markup"] = markup
         return await self.call("editMessageReplyMarkup", payload)
 
     async def delete_message(self, chat_id: int | str, message_id: int) -> Any:
         """Delete a message. Telegram/Bale both allow bots to delete their own
         outgoing messages in private chats (Bale: message must be < 48h old)."""
-        await self._throttle(chat_id)
+        await self._throttle(chat_id, edit=True)
         return await self.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
     async def answer_callback(self, callback_query_id: str, text: str = "",
@@ -206,10 +249,11 @@ class BaseAdapter:
     async def send_media(self, chat_id: int | str, msg_type: str,
                          file_id: Optional[str] = None, *, caption: str = "",
                          bytes_data: Optional[bytes] = None, filename: str = "file",
-                         reply_to: Optional[int] = None, extra: Optional[dict] = None) -> dict:
+                         reply_to: Optional[int] = None, extra: Optional[dict] = None,
+                         keyboard=None, bulk: bool = False) -> dict:
         if msg_type not in MEDIA_SEND:
             raise UnsupportedMethod(msg_type, "media type not supported by adapter")
-        await self._throttle(chat_id)
+        await self._throttle(chat_id, bulk=bulk)
         method = MEDIA_SEND[msg_type]
         payload: dict[str, Any] = {"chat_id": chat_id}
         if caption:
@@ -217,13 +261,27 @@ class BaseAdapter:
         if reply_to:
             payload["reply_to_message_id"] = reply_to
         payload.update(extra or {})
+        markup = self._markup(keyboard)
+        if markup:
+            payload["reply_markup"] = markup
         if bytes_data is not None:
+            if "reply_markup" in payload:
+                import json as _json
+                payload["reply_markup"] = _json.dumps(payload["reply_markup"], ensure_ascii=False)
             files = {msg_type: (filename, bytes_data)}
             return await self.call(method, payload, files=files)
         if not file_id:
             raise ValueError("file_id or bytes_data required")
         payload[msg_type] = file_id
         return await self.call(method, payload)
+
+    async def forward_message(self, chat_id: int | str, from_chat_id: int | str,
+                              message_id: int, bulk: bool = False) -> dict:
+        """v2.11: real forward (keeps the «Forwarded from …» header). Both
+        platforms document forwardMessage(chat_id, from_chat_id, message_id)."""
+        await self._throttle(chat_id, bulk=bulk)
+        return await self.call("forwardMessage", {"chat_id": chat_id, "from_chat_id": from_chat_id,
+                                                  "message_id": message_id})
 
     async def send_chat_action(self, chat_id: int | str, action: str) -> Any:
         return await self.call("sendChatAction", {"chat_id": chat_id, "action": action})
@@ -354,27 +412,32 @@ class TelegramAdapter(BaseAdapter):
         self.file_base = f"https://api.telegram.org/file/bot{token}/"
         self.webhook_secret = webhook_secret
 
-    async def send_message(self, chat_id, text, keyboard=None, reply_to=None):
+    supports_button_colors = True   # Bot API 9.4: InlineKeyboardButton.style
+
+    async def send_message(self, chat_id, text, keyboard=None, reply_to=None, bulk=False):
         # Telegram supports HTML parse_mode.
-        await self._throttle(chat_id)
+        await self._throttle(chat_id, bulk=bulk)
         import html as _h
         payload = {"chat_id": chat_id, "text": _h.escape(text)[:4096], "parse_mode": "HTML"}
-        if keyboard:
-            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        markup = self._markup(keyboard)
+        if markup:
+            payload["reply_markup"] = markup
         if reply_to:
             payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         return await self.call("sendMessage", payload)
 
     async def send_media(self, chat_id, msg_type, file_id=None, *, caption="", bytes_data=None,
-                         filename="file", reply_to=None, extra=None):
+                         filename="file", reply_to=None, extra=None, keyboard=None, bulk=False):
         if msg_type == "sticker":
+            await self._throttle(chat_id, bulk=bulk)
             payload = {"chat_id": chat_id, "sticker": file_id}
             if bytes_data is not None:
                 return await self.call("sendSticker", payload, files={"sticker": (filename, bytes_data)})
             return await self.call("sendSticker", payload)
         return await super().send_media(chat_id, msg_type, file_id, caption=caption,
                                          bytes_data=bytes_data, filename=filename,
-                                         reply_to=reply_to, extra=extra)
+                                         reply_to=reply_to, extra=extra, keyboard=keyboard,
+                                         bulk=bulk)
 
     async def send_sticker(self, chat_id: int | str, file_id: str) -> dict:
         await self._throttle(chat_id)
@@ -415,20 +478,21 @@ class BaleAdapter(BaseAdapter):
         self.file_base = f"https://tapi.bale.ai/file/bot{token}/"
         self.provider_token = provider_token
 
-    async def send_message(self, chat_id, text, keyboard=None, reply_to=None):
+    async def send_message(self, chat_id, text, keyboard=None, reply_to=None, bulk=False):
         # Verified: Bale has NO parse_mode; text is always Bale-Markdown formatted,
         # so we neutralise markdown metacharacters to guarantee plain-text rendering.
         safe = text.replace("*", "\\*").replace("_", "\\_").replace("`", "\\`").replace("[", "\\[")
-        return await super().send_message(chat_id, safe, keyboard, reply_to)
+        return await super().send_message(chat_id, safe, keyboard, reply_to, bulk=bulk)
 
     async def send_media(self, chat_id, msg_type, file_id=None, *, caption="", bytes_data=None,
-                         filename="file", reply_to=None, extra=None):
+                         filename="file", reply_to=None, extra=None, keyboard=None, bulk=False):
         if msg_type in ("sticker", "video_note", "poll"):
             # NOT documented on Bale (no sendSticker/sendVideoNote in docs.bale.ai).
             raise UnsupportedMethod(msg_type, f"{msg_type} is not supported by Bale Bot API")
         return await super().send_media(chat_id, msg_type, file_id, caption=caption,
                                          bytes_data=bytes_data, filename=filename,
-                                         reply_to=reply_to, extra=extra)
+                                         reply_to=reply_to, extra=extra, keyboard=keyboard,
+                                         bulk=bulk)
 
     async def set_webhook(self, url: str) -> Any:
         # Verified: Bale setWebhook accepts only `url` (no secret_token documented).

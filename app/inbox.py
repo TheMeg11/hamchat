@@ -9,7 +9,7 @@ active_update = ContextVar("active_update", default=False)
 import hashlib
 import logging
 from datetime import timedelta
-from sqlalchemy import select, exists, or_
+from sqlalchemy import select, exists
 from sqlalchemy.orm import aliased
 from sqlalchemy.exc import IntegrityError
 from . import db
@@ -50,7 +50,7 @@ async def enqueue(platform, payload):
             return
     partition = int.from_bytes(hashlib.sha256(f"{platform}:{actor}".encode()).digest()[:4], "big") % max(1, settings.update_workers)
     if payload.get("pre_checkout_query"):
-        partition = max(1, settings.update_workers)  # dedicated fast checkout lane
+        partition = checkout_lane()  # dedicated fast checkout lane
     async with db.session_scope() as session:
         try:
             async with session.begin_nested():
@@ -62,29 +62,69 @@ async def enqueue(platform, payload):
                 db.UpdateInbox.platform == platform, db.UpdateInbox.update_id == payload["update_id"]))).scalar_one_or_none()
             if existing is None:
                 raise
-    wakeup(partition).set()
+    wakeup("shared" if partition != checkout_lane() else partition).set()
 
 
-async def process_one(partition):
+def checkout_lane() -> int:
+    return max(1, settings.update_workers)
+
+
+# v2.11 (speed): claims are serialised in-process (single-process deployment)
+# so many workers can share the queue safely on SQLite too; Postgres also gets
+# SKIP LOCKED. Per-actor ordering is kept by the «no older open row of the
+# same actor» rule, so one person's updates still run strictly in order while
+# different people are served in parallel.
+_claim_locks: dict = {}
+
+
+def _lock():
+    loop = asyncio.get_running_loop()
+    lock = _claim_locks.get(id(loop))
+    if lock is None or getattr(lock, "_hamchat_loop", None) is not loop:
+        _claim_locks.clear()   # one event loop per process; tests create many
+        lock = _claim_locks[id(loop)] = asyncio.Lock()
+        lock._hamchat_loop = loop
+    return lock
+
+
+async def _claim(partition):
+    older = aliased(db.UpdateInbox)
+    lane = checkout_lane()
+    if partition is None:          # shared lane: every non-checkout partition
+        where_part = db.UpdateInbox.partition != lane
+        older_part = older.partition != lane
+    else:
+        where_part = db.UpdateInbox.partition == partition
+        older_part = older.partition == partition if partition == lane else older.partition != lane
+    async with _lock():
+        async with db.session_scope() as s:
+            row = (await s.execute(select(db.UpdateInbox).where(
+                where_part,
+                db.UpdateInbox.status.in_(["queued", "processing"]),
+                db.UpdateInbox.available_at <= db.utcnow(),
+                ~exists(select(older.id).where(older.platform == db.UpdateInbox.platform,
+                    older.actor == db.UpdateInbox.actor, older_part, older.id < db.UpdateInbox.id,
+                    older.status.in_(["queued", "processing"]))))
+                .order_by(db.UpdateInbox.id).with_for_update(skip_locked=True).limit(1))).scalar_one_or_none()
+            if row is None:
+                return None
+            row.status = "processing"
+            row.attempts += 1
+            row.available_at = db.utcnow() + timedelta(seconds=120)
+            return row.id, row.payload, row.platform, row.attempts
+
+
+async def process_one(partition=None):
+    """Process one ready update. ``partition`` None = shared lane (all regular
+    partitions); the checkout lane number = pre-checkout queries only; any
+    other number = only that partition (kept for tooling/tests)."""
     from .bot import process_update
     if RUNTIME.get("restore_in_progress"):
         return False
-    older = aliased(db.UpdateInbox)
-    async with db.session_scope() as s:
-        row = (await s.execute(select(db.UpdateInbox).where(
-            db.UpdateInbox.partition == partition,
-            db.UpdateInbox.status.in_(["queued", "processing"]),
-            db.UpdateInbox.available_at <= db.utcnow(),
-            ~exists(select(older.id).where(older.platform == db.UpdateInbox.platform,
-                older.actor == db.UpdateInbox.actor, older.partition == db.UpdateInbox.partition, older.id < db.UpdateInbox.id,
-                older.status.in_(["queued", "processing"]))))
-            .order_by(db.UpdateInbox.id).with_for_update(skip_locked=True).limit(1))).scalar_one_or_none()
-        if row is None:
-            return False
-        row.status = "processing"
-        row.attempts += 1
-        row.available_at = db.utcnow() + timedelta(seconds=120)
-        rid, payload, platform, attempts = row.id, row.payload, row.platform, row.attempts
+    claimed = await _claim(partition)
+    if claimed is None:
+        return False
+    rid, payload, platform, attempts = claimed
     RUNTIME["inbox_active"] = RUNTIME.get("inbox_active", 0) + 1
     context_token = active_update.set(True)
     try:
@@ -111,9 +151,11 @@ async def process_one(partition):
     return True
 
 
-async def worker(partition):
+async def worker(partition=None):
+    """One update worker. ``partition`` None = shared lane."""
+    key = "shared" if partition is None else partition
     while True:
-        event = wakeup(partition)
+        event = wakeup(key)
         event.clear()
         try:
             if await process_one(partition):
@@ -122,7 +164,31 @@ async def worker(partition):
             raise
         except Exception:
             log.exception("inbox worker unavailable")
+            await asyncio.sleep(1)
         try:
-            await asyncio.wait_for(event.wait(), 15)
+            await asyncio.wait_for(event.wait(), 5)
         except asyncio.TimeoutError:
             pass
+
+
+def concurrency() -> int:
+    n = max(1, int(getattr(settings, "update_concurrency", 0) or 0) or 1)
+    try:
+        if db.get_engine().dialect.name == "sqlite":
+            n = min(n, 4)   # SQLite has one writer; more workers only add lock waits
+    except Exception:
+        pass
+    return n
+
+
+async def rebalance() -> int:
+    """Startup fix-up: rows queued under a larger old UPDATE_WORKERS value
+    would never be claimed by the shared lane's partition filter otherwise
+    (only the checkout lane is special)."""
+    from sqlalchemy import update
+    lane = checkout_lane()
+    async with db.session_scope() as s:
+        res = await s.execute(update(db.UpdateInbox).where(
+            db.UpdateInbox.status.in_(["queued", "processing"]),
+            db.UpdateInbox.partition > lane).values(partition=0))
+        return res.rowcount or 0
