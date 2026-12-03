@@ -98,6 +98,24 @@ class QueueEntry(Base):
     notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
 
 
+# v2.8: every bot FSM step remembers WHEN it started ("ts", epoch seconds).
+# The chat relay compares it with Chat.started_at so a half-finished flow left
+# behind before a match (edit age, promo code, custom amount…) can never swallow
+# chat messages, while a flow deliberately opened inside the chat still works.
+def _stamp_state(target, value, oldvalue, initiator):
+    if isinstance(value, dict) and value.get("step") and "ts" not in value:
+        import time as _time
+        value = {**value, "ts": _time.time()}
+    return value
+
+
+def state_started_at(state) -> float:
+    try:
+        return float((state or {}).get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class Chat(Base):
     __tablename__ = "chats"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -808,3 +826,7 @@ class SocialGame(Base):
     message_b: Mapped[Optional[int]] = mapped_column(BigInteger, default=None)
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# v2.8: FSM step timestamps (see _stamp_state).
+_event.listen(User.state, "set", _stamp_state, retval=True)
