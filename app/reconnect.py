@@ -19,6 +19,7 @@ async def eligible(s, old_id, requester_id):
         not old
         or requester_id not in (old.user_a_id, old.user_b_id)
         or old.status != "ended"
+        or (old.kind or "anon") == "friend"  # v2.9: friend rooms use fresh invites
         or old.end_reason not in {"left", "next"}
         or not old.ended_at
         or old.ended_at < db.utcnow() - timedelta(minutes=10)

@@ -703,7 +703,16 @@ async def deliver_purchase(user, q, fresh):
 
 
 async def fun(user):
+    async with db.session_scope() as s:
+        chatting = await service.active_chat_for(s, user.id)
+    friend_room = bool(chatting and (chatting.kind or "anon") == "friend")
     rows = [
+        [
+            button(
+                L(user, "💞 تست تفاهم", "💞 Compatibility test", "💞 Тест совместимости"),
+                "m:game:compat",
+            )
+        ],
         [
             button(
                 L(
@@ -744,16 +753,21 @@ async def fun(user):
         ],
         back(user),
     ]
-    await say(
-        user,
-        L(
+    if friend_room:
+        text = L(
             user,
-            "🎮 سرگرمی داخل گفتگو\nبازی فقط با پذیرش طرف مقابل شروع می‌شود. مهمان هزینه‌ای ندارد. یک بازی میزبانی رایگان است.",
-            "🎮 Chat activities. Games start with consent; guests free. One free hosted trial.",
-            "🎮 Развлечения. Игра только после согласия; гостю бесплатно. Одна пробная игра.",
-        ),
-        rows,
-    )
+            "🎮 بازی‌های اتاق دوستان\nهمه بازی‌ها اینجا رایگان‌اند؛ بازی با پذیرش دوستت شروع می‌شود.",
+            "🎮 Friend-room games. Everything is free here; a game starts when your friend accepts.",
+            "🎮 Игры комнаты друзей. Здесь всё бесплатно; игра начнётся после согласия друга.",
+        )
+    else:
+        text = L(
+            user,
+            "🎮 سرگرمی داخل گفتگو\nبازی فقط با پذیرش طرف مقابل شروع می‌شود. تست تفاهم رایگان است؛ مهمان هزینه‌ای ندارد و یک بازی میزبانی رایگان است.",
+            "🎮 Chat activities. Games start with consent. The compatibility test is free; guests free; one free hosted trial.",
+            "🎮 Развлечения. Игра только после согласия. Тест совместимости бесплатный; гостю бесплатно; одна пробная игра.",
+        )
+    await say(user, text, rows)
 
 
 TOPICS = {
@@ -913,7 +927,8 @@ async def handle(user, data):
                 chat = await service.active_chat_for(s, user.id)
                 if not chat:
                     raise C.ShopError("STALE")
-                if idx and not await C.owns(s, user.id, "starters"):
+                if (idx and (chat.kind or "anon") != "friend"
+                        and not await C.owns(s, user.id, "starters")):
                     raise C.ShopError("LOCKED")
                 people = [
                     await s.get(db.User, uid)
@@ -1120,6 +1135,8 @@ async def handle(user, data):
         else:
             raise C.ShopError("NOT_FOUND")
     except (C.ShopError, ValueError, IndexError) as exc:
+        if str(exc) == "QUIET":  # v2.9: double tap on an already-answered card
+            return
         await error(user, str(exc))
     except PlatformError:
         await error(user, "UNAVAILABLE")

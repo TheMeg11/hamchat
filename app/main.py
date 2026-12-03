@@ -404,9 +404,13 @@ async def enforce_idle_timeout() -> None:
             for uid in (chat.user_a_id, chat.user_b_id):
                 user = await s.get(User, uid)
                 if user:
-                    notices.append((user,chat.id))
-    for user,cid in notices:
-        await bot_mod.send(user, "chat_idle_timeout", keyboard=bot_mod.search_cta(user.language))
+                    notices.append((user,chat.id,(chat.kind or "anon") == "friend"))
+    for user,cid,friend in notices:
+        if friend:
+            await bot_mod.send(user, "friend_room_idle", keyboard=bot_mod.kb(
+                [bot_mod.btn(bot_mod.tr(user.language, "btn_games_hub"), "gh:home")]))
+        else:
+            await bot_mod.send(user, "chat_idle_timeout", keyboard=bot_mod.search_cta(user.language))
         await bot_mod.retire_controls(user,cid)
 
 

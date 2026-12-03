@@ -141,7 +141,13 @@ async def send_controls(user: User, chat_id: int, key: str = "chat_controls_hint
     adp = adapter(user.platform)
     if not adp:
         return False
-    kb_ = keyboard if keyboard is not None else chat_controls(user.language)
+    if keyboard is not None:
+        kb_ = keyboard
+    else:
+        async with session_scope() as s:
+            c = await s.get(Chat, chat_id)
+            friend = bool(c and (c.kind or "anon") == "friend")
+        kb_ = chat_controls(user.language, friend=friend)
     txt = text if text is not None else tr(user.language, key)
     try:
         from . import panels
@@ -201,13 +207,15 @@ async def main_menu(user: User) -> None:
                 QueueEntry.user_id == u.id))).scalar_one_or_none()
     is_adm = await _is_admin(user)
     if chatting:
-        ctrl_rows = chat_controls(lang)
+        friend = (chatting.kind or "anon") == "friend"
+        ctrl_rows = chat_controls(lang, friend=friend)
         if is_adm:
             ctrl_rows = list(ctrl_rows) + [[btn(tr(lang, "btn_admin"), "admin_open")]]
         await send_controls(
             user,
             chatting.id,
-            text=tr(lang, "in_chat_panel_title", name=partner_name),
+            text=tr(lang, "friend_room_panel_title" if friend else "in_chat_panel_title",
+                    name=partner_name),
             keyboard=ctrl_rows,
         )
         return
@@ -216,6 +224,8 @@ async def main_menu(user: User) -> None:
         rows.append([btn(tr(lang, "btn_stop_search"), "stop_search")])
     else:
         rows.append([btn(tr(lang, "btn_search"), "search")])
+    # v2.9: games hub — invite friends to any in-chat game via a one-time link
+    rows.append([btn(tr(lang, "btn_games_hub"), "gh:home")])
     rows.append([btn(tr(lang, "btn_profile"), "profile"), btn(tr(lang, "btn_friends"), "friends_list")])
     rows.append([btn(tr(lang, "btn_anon_link"), "anon_link"),
                  btn(tr(lang, "btn_direct_msg"), "direct_msg")])
@@ -337,19 +347,36 @@ async def deliver_friend_message(user: User, target_id: Optional[int], text: str
     await deliver_direct_message(user, target_id, text)
 
 
-def chat_controls(lang: str):
+def chat_controls(lang: str, friend: bool = False):
     """Talk-focused active-chat inline panel (v2.6):
     Row 1: Icebreaker topic | Would-you-rather 2-way dilemma
     Row 2: 2-player games   | Gift to partner
-    Row 3: Partner card     | Add to friends
-    Row 4: Next partner     | End chat
-    Row 5: Report / Block   | Coins & quick perks
+    Row 3: 💞 Compatibility test (v2.9)
+    Row 4: Partner card     | Add to friends
+    Row 5: Next partner     | End chat
+    Row 6: Report / Block   | Coins & quick perks
+
+    v2.9 friend rooms (private game rooms) have no «next partner» and no coin
+    tools — everything there is free; «پایان اتاق بازی» closes the room.
     """
+    if friend:
+        return kb(
+            [btn(tr(lang, "btn_chat_compat"), "chat_compat"),
+             btn(tr(lang, "btn_chat_games"), "chat_fun")],
+            [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
+             btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
+            [btn(tr(lang, "btn_chat_partner"), "chat_partner"),
+             btn(tr(lang, "btn_add_friend"), "chat_addfriend")],
+            [btn(tr(lang, "btn_chat_safety"), "chat_safety"),
+             btn(tr(lang, "btn_gift"), "chat_gift")],
+            [btn(tr(lang, "btn_room_end"), "chat_end")],
+        )
     return kb(
         [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
          btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
         [btn(tr(lang, "btn_chat_games"), "chat_fun"),
          btn(tr(lang, "btn_gift"), "chat_gift")],
+        [btn(tr(lang, "btn_chat_compat"), "chat_compat")],
         [btn(tr(lang, "btn_chat_partner"), "chat_partner"),
          btn(tr(lang, "btn_add_friend"), "chat_addfriend")],
         [btn(tr(lang, "btn_next"), "chat_next"),
@@ -731,6 +758,25 @@ async def cmd_start(user: User, payload: str = "") -> None:
             u.deleted_at = None
         if not payload and needs_registration(u) and (u.state or {}).get("step"):
             await resume_registration(u)
+            return
+        # --- v2.9: one-time game invite links (g<16 hex>) ---
+        from . import game_hub
+        gm = game_hub.PAYLOAD_RE.fullmatch(payload or "")
+        if gm:
+            token = gm.group(1)
+            if needs_registration(u):
+                u.state = _st_with_after(u.state, {"step": "language", "after_reg": {"game": token}})
+                await send(u, "game_gate_teaser")
+                await send(u, "welcome", keyboard=kb(
+                    [btn(LANG_NAMES["fa"], "lang_fa"), btn(LANG_NAMES["en"], "lang_en"),
+                     btn(LANG_NAMES["ru"], "lang_ru")]))
+                return
+            b = await service.active_ban(s, u)
+            if b:
+                await _notify_ban(u, b)
+                return
+            await s.commit()
+            await game_hub.join(u, token)
             return
         # --- deep-link payloads work for BOTH new and already-registered users ---
         anon_code = None
@@ -1517,6 +1563,17 @@ async def do_next(user: User) -> None:
     async with session_scope() as s:
         u = await s.get(User,user.id)
         chat = await service.active_chat_for(s,u.id)
+        if chat and (chat.kind or "anon") == "friend":
+            friend_room = True
+        else:
+            friend_room = False
+    if friend_room:
+        # v2.9: a private friend room has no «next partner» — close it instead
+        await do_stop(user)
+        return
+    async with session_scope() as s:
+        u = await s.get(User,user.id)
+        chat = await service.active_chat_for(s,u.id)
         if not chat:
             partner,ended_id = None,None
         else:
@@ -1543,16 +1600,26 @@ async def do_stop(user: User) -> None:
         removed = (await s.execute(delete(QueueEntry).where(QueueEntry.user_id==u.id))).rowcount
         chat = await service.active_chat_for(s,u.id)
         partner = None
+        friend_room = False
         if chat:
             partner = await partner_of(s,chat,u)
             ended_id = chat.id
+            friend_room = (chat.kind or "anon") == "friend"
             await service.end_chat(s,chat,"left",u.id)
     if chat:
         await retire_controls(u,ended_id)
         if partner:
             await retire_controls(partner,ended_id)
-            await send(partner,"partner_left",keyboard=ended_cta(partner.language,ended_id))
-    await send(user,"search_cancel" if removed else "chat_ended")
+            if friend_room:
+                await send(partner,"friend_room_partner_left",keyboard=kb(
+                    [btn(tr(partner.language,"btn_games_hub"),"gh:home")],
+                    [btn(tr(partner.language,"btn_back"),"back_home")]))
+            else:
+                await send(partner,"partner_left",keyboard=ended_cta(partner.language,ended_id))
+    if friend_room:
+        await send(user,"friend_room_closed")
+    else:
+        await send(user,"search_cancel" if removed else "chat_ended")
     await main_menu(user)
 
 
@@ -2566,9 +2633,12 @@ async def handle_message(platform: str, msg: dict) -> None:
             await send(user, "msg_rejected_cross")
             return
 
+        friend_room = (chat.kind or "anon") == "friend"
         # moderation (text + captions)
         if text:
             ok, reason = await service.check_message(s, text)
+            if not ok and friend_room and reason != "profanity":
+                ok = True  # v2.9: friends already know each other — contact info is fine
             if not ok:
                 await send(user, "msg_rejected_profanity" if reason == "profanity"
                            else "msg_rejected_contact")
@@ -2584,7 +2654,7 @@ async def handle_message(platform: str, msg: dict) -> None:
         # charge sender BEFORE delivery; refund if delivery fails
         eco = await service.get_setting(s, "economy")
         from .commerce import pass_active
-        cost = 0 if await pass_active(s,user.id) else eco.get("messageCost", 1)
+        cost = 0 if (friend_room or await pass_active(s,user.id)) else eco.get("messageCost", 1)
         depleted = False
         if cost > 0:
             # the message path reports its own transition AFTER delivery, so the
@@ -2655,7 +2725,9 @@ async def handle_message(platform: str, msg: dict) -> None:
             message_count=Chat.message_count + 1, last_activity_at=utcnow()))
         await s.execute(update(User).where(User.id == user.id).values(total_messages=User.total_messages + 1))
         # first valid chat activity unlocks referral rewards (spec: first valid chat)
-        await service.on_first_chat_completed(s, user)
+        # — anonymous chats only: a self-made friend room must not farm them
+        if not friend_room:
+            await service.on_first_chat_completed(s, user)
         if depleted:
             cid = chat.id
             await s.commit()
@@ -2795,14 +2867,23 @@ async def handle_callback(platform: str, query: dict) -> None:
         if app_cfg.get("maintenanceMode") and not await _is_admin(user):
             await send(user, "maintenance")
             return
-        if data.startswith(("m:","g:")) or data == "chat_fun":
+        if data.startswith(("gh:", "gi:")):
+            if user.status != "active":
+                return
+            if data.startswith("gh:"):
+                user.state = None
+            await s.commit()
+            from . import game_hub
+            await game_hub.handle(user, data)
+            return
+        if data.startswith(("m:","g:")) or data in ("chat_fun", "chat_compat"):
             if user.status != "active":
                 return
             # Opening commerce/game controls ends any invisible compose flow.
             user.state=None
             await s.commit()
             from .shop_bot import handle
-            await handle(user, "m:fun" if data == "chat_fun" else data)
+            await handle(user, {"chat_fun": "m:fun", "chat_compat": "m:game:compat"}.get(data, data))
             return
         if data == "back_home":
             user.state = None
@@ -2838,6 +2919,12 @@ async def handle_callback(platform: str, query: dict) -> None:
                                      "جایزه ثبت‌نام",
                                      idempotency_key=f"reg:{user.platform}:{user.platform_user_id}")
             await send(user, "reg_done", coins=eco["initialReward"])
+            if after and isinstance(after, dict) and after.get("game"):
+                # v2.9: came through a friend's game invite — open the room now
+                await s.commit()
+                from . import game_hub
+                await game_hub.join(user, str(after["game"]))
+                return
             if after and isinstance(after, dict) and after.get("anon"):
                 # v2.4: user came through an anonymous link — finish their
                 # original mission immediately (message the link owner).
@@ -3105,7 +3192,7 @@ async def handle_callback(platform: str, query: dict) -> None:
         # itself instead of silently doing something else (e.g. «next» used to
         # re-queue the user into the search).
         if data in ("chat_next", "chat_block", "chat_report", "chat_gift",
-                    "chat_addfriend", "chat_icebreaker", "chat_wyr",
+                    "chat_addfriend", "chat_icebreaker", "chat_wyr", "chat_compat",
                     "chat_partner", "chat_safety", "chat_tools"):
             chat_now = await service.active_chat_for(s, user.id)
             if not chat_now:
