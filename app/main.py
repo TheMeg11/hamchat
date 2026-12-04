@@ -209,6 +209,18 @@ async def setup_webhooks() -> None:
         except (PlatformError, _a.TimeoutError) as exc:
             log.warning("deleteWebhook failed on bale (continuing with polling): %s", exc)
         RUNTIME["bale_polling"] = True
+    # v2.13: deep links (referral, anon links, Rial payment through Bale)
+    # need the REAL bot usernames — they used to fall back to hard-coded names.
+    for plat, key in (("telegram", "tg_username"), ("bale", "bale_username")):
+        adp = RUNTIME.get(f"adapter_{plat}")
+        if adp is None:
+            continue
+        try:
+            me = await _a.wait_for(adp.call("getMe"), timeout=10)
+            if isinstance(me, dict) and me.get("username"):
+                RUNTIME[key] = str(me["username"]).lstrip("@")
+        except Exception as exc:  # noqa: BLE001 — fallback names still work
+            log.warning("getMe failed on %s: %s", plat, exc)
 
 
 async def ensure_webadmin() -> None:

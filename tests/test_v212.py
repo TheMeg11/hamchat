@@ -163,16 +163,16 @@ def test_last_seen_is_written_at_most_once_a_minute():
 
 # ----------------------------------------------------- persona findings --
 @pytest.mark.asyncio
-async def test_bale_sticker_is_explained_honestly_and_costs_nothing(adapters):
+async def test_bale_sticker_is_relayed_not_rejected(adapters):
+    """v2.13: Bale→Bale stickers go through (sendSticker, copyMessage fallback)."""
+    _, bale = adapters
     a = Persona("bale", 9501, "Arash", 25, "male")
     b = Persona("bale", 9502, "Bahar", 24, "female")
     await pair(adapters, a, b)
-    before = await a.coins()
     await a.send(sticker={"file_id": "st1", "file_unique_id": "u1", "width": 512, "height": 512})
-    assert a.got("msg_rejected_bale_kind")
+    assert not a.got("msg_rejected_bale_kind")
     assert not a.got("msg_rejected_cross")      # both are on Bale — not «another platform»
-    assert await a.coins() == before
-    assert not [m for m in b.inbox() if "[sticker]" in str(m)]
+    assert [m for m in b.inbox() if "[sticker]" in str(m)]
 
 
 @pytest.mark.asyncio

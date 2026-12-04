@@ -154,6 +154,10 @@ class ChatMessage(Base):
     flagged: Mapped[bool] = mapped_column(Boolean, default=False)
     flag_reason: Mapped[Optional[str]] = mapped_column(String(64), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow, index=True)
+    # v2.13: message ids on both sides, so a reply in one chat becomes a reply
+    # to the matching message in the partner's chat
+    src_msg_id: Mapped[Optional[int]] = mapped_column(BigInteger(), default=None)
+    dst_msg_id: Mapped[Optional[int]] = mapped_column(BigInteger(), default=None)
 
 
 class Block(Base):
@@ -569,7 +573,29 @@ class InvoiceOrder(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime())
     paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
+    # v2.13: who the purchase is FOR when another account pays (Rial payment
+    # of a Telegram user through Bale). None = the payer is the buyer.
+    buyer_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
     __table_args__ = (CheckConstraint("coins > 0 AND amount > 0", name="ck_order_positive"),)
+
+
+class CrossPayLink(Base):
+    """v2.13: one-time, 10-minute link that lets a Telegram user pay in Rial
+    through the Bale bot. Only a SHA-256 of the token is stored."""
+    __tablename__ = "cross_pay_links"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)   # beneficiary (Telegram)
+    package_id: Mapped[Optional[str]] = mapped_column(String(32), default=None)
+    coins: Mapped[int] = mapped_column(Integer)
+    amount: Mapped[int] = mapped_column(Integer)            # Rial, fixed at creation
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime())
+    claimed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
+    claimed_by: Mapped[Optional[int]] = mapped_column(Integer, default=None)   # Bale user id
+    order_id: Mapped[Optional[str]] = mapped_column(String(64), default=None)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    __table_args__ = (CheckConstraint("coins > 0 AND amount > 0", name="ck_xpay_positive"),)
 
 
 class UpdateInbox(Base):
@@ -684,7 +710,10 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "ref_earned_total": {"postgresql": "INTEGER NOT NULL DEFAULT 0",
                              "sqlite": "INTEGER NOT NULL DEFAULT 0"},
     },
-    "chat_messages": {"source_key": {"postgresql":"VARCHAR(128)", "sqlite":"VARCHAR(128)"}},
+    "chat_messages": {"source_key": {"postgresql":"VARCHAR(128)", "sqlite":"VARCHAR(128)"},
+                      "src_msg_id": {"postgresql": "BIGINT", "sqlite": "BIGINT"},
+                      "dst_msg_id": {"postgresql": "BIGINT", "sqlite": "BIGINT"}},
+    "invoice_orders": {"buyer_id": {"postgresql": "INTEGER", "sqlite": "INTEGER"}},
     "broadcasts": {"last_user_id": {"postgresql":"INTEGER NOT NULL DEFAULT 0", "sqlite":"INTEGER NOT NULL DEFAULT 0"},
                    "content": {"postgresql": "JSON", "sqlite": "JSON"},
                    "forward_mode": {"postgresql": "VARCHAR(12) NOT NULL DEFAULT 'copy'",

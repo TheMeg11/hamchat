@@ -37,8 +37,8 @@ MEDIA_SEND = {
 }
 # Cross-platform-safe types (documented on BOTH platforms):
 CROSS_OK = {"text", "photo", "voice", "video", "document", "audio", "animation", "location", "contact"}
-# Sticker: Telegram sendSticker exists; Bale sendSticker is NOT documented -> cross & bale disabled.
-# video_note: Bale sendVideoNote is NOT documented -> cross disabled.
+# Sticker / video note: same-platform only (v2.13: sendSticker on both, with a
+# copyMessage fallback); a Telegram sticker file is not a Bale sticker.
 
 
 class PlatformError(Exception):
@@ -315,22 +315,35 @@ class BaseAdapter:
         payload: dict[str, Any] = {"chat_id": chat_id}
         if caption:
             payload["caption"] = caption[:1024]
-        if reply_to:
-            payload["reply_to_message_id"] = reply_to
+        payload.update(self._reply_fields(reply_to))
         payload.update(extra or {})
         markup = self._markup(keyboard)
         if markup:
             payload["reply_markup"] = markup
         if bytes_data is not None:
-            if "reply_markup" in payload:
-                import json as _json
-                payload["reply_markup"] = _json.dumps(payload["reply_markup"], ensure_ascii=False)
+            import json as _json
+            for key in ("reply_markup", "reply_parameters"):   # multipart → JSON strings
+                if key in payload:
+                    payload[key] = _json.dumps(payload[key], ensure_ascii=False)
             files = {msg_type: (filename, bytes_data)}
             return await self.call(method, payload, files=files)
         if not file_id:
             raise ValueError("file_id or bytes_data required")
         payload[msg_type] = file_id
         return await self.call(method, payload)
+
+    def _reply_fields(self, reply_to: Optional[int]) -> dict:
+        """Reply-to fields of a send call (Bale: classic reply_to_message_id)."""
+        return {"reply_to_message_id": reply_to} if reply_to else {}
+
+    async def copy_message(self, chat_id: int | str, from_chat_id: int | str,
+                           message_id: int, reply_to: Optional[int] = None) -> dict:
+        """v2.13: copy any message (sticker, video note, album item…) without
+        the «forwarded» header. Used as the fallback of the media relay."""
+        await self._throttle(chat_id)
+        payload = {"chat_id": chat_id, "from_chat_id": from_chat_id, "message_id": message_id}
+        payload.update(self._reply_fields(reply_to))
+        return await self.call("copyMessage", payload)
 
     async def forward_message(self, chat_id: int | str, from_chat_id: int | str,
                               message_id: int, bulk: bool = False) -> dict:
@@ -479,16 +492,24 @@ class TelegramAdapter(BaseAdapter):
         markup = self._markup(keyboard)
         if markup:
             payload["reply_markup"] = markup
-        if reply_to:
-            payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        payload.update(self._reply_fields(reply_to))
         return await self.call("sendMessage", payload)
+
+    def _reply_fields(self, reply_to):
+        # Bot API 7.0+: reply_parameters; never fail when the original is gone
+        return ({"reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True}}
+                if reply_to else {})
 
     async def send_media(self, chat_id, msg_type, file_id=None, *, caption="", bytes_data=None,
                          filename="file", reply_to=None, extra=None, keyboard=None, bulk=False):
         if msg_type == "sticker":
             await self._throttle(chat_id, bulk=bulk)
-            payload = {"chat_id": chat_id, "sticker": file_id}
+            payload = {"chat_id": chat_id, "sticker": file_id, **self._reply_fields(reply_to)}
             if bytes_data is not None:
+                payload.pop("sticker", None)
+                if "reply_parameters" in payload:
+                    import json as _json
+                    payload["reply_parameters"] = _json.dumps(payload["reply_parameters"])
                 return await self.call("sendSticker", payload, files={"sticker": (filename, bytes_data)})
             return await self.call("sendSticker", payload)
         return await super().send_media(chat_id, msg_type, file_id, caption=caption,
@@ -544,8 +565,15 @@ class BaleAdapter(BaseAdapter):
 
     async def send_media(self, chat_id, msg_type, file_id=None, *, caption="", bytes_data=None,
                          filename="file", reply_to=None, extra=None, keyboard=None, bulk=False):
-        if msg_type in ("sticker", "video_note", "poll"):
-            # NOT documented on Bale (no sendSticker/sendVideoNote in docs.bale.ai).
+        if msg_type == "sticker":
+            # v2.13: Bale clients have stickers and the bot API accepts
+            # sendSticker with the file_id of a sticker the bot received.
+            # If a deployment rejects it, the relay falls back to copyMessage.
+            await self._throttle(chat_id, bulk=bulk)
+            payload = {"chat_id": chat_id, "sticker": file_id, **self._reply_fields(reply_to)}
+            return await self.call("sendSticker", payload)
+        if msg_type in ("video_note", "poll"):
+            # NOT documented on Bale — the relay falls back to copyMessage.
             raise UnsupportedMethod(msg_type, f"{msg_type} is not supported by Bale Bot API")
         return await super().send_media(chat_id, msg_type, file_id, caption=caption,
                                          bytes_data=bytes_data, filename=filename,

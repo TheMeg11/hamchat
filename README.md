@@ -57,6 +57,37 @@ See [features, pricing defaults, consent, recovery and test evidence](docs/MONET
 - **Persona simulation findings:** newcomers (full signup), media senders, explorers (every visible button and keyboard label), racers (both sides ending at once, stale buttons, double taps) and blockers. Fixed: a Bale→Bale sticker / video note was charged, refunded and answered with «your partner is on the other platform». Bale bots simply cannot send them, so the user is told so, free of charge. The rules screen is one message instead of three, so a newcomer's accept button no longer waits 1–3 s behind the per-chat budget.
 - **More colours:** reply-keyboard buttons are coloured on Telegram too (Bot API 9.4 `KeyboardButton.style`), but only those that should stand out: search (blue), stop search / end (red), next (blue), coin shop and free coins (green). New glass-button colours: reply to an anonymous message (blue), block/report its sender (red), reconnect accept/decline, referral wallet convert/withdraw, invite friends (green), «anyone» search choice and resume signup (blue), admin ban/unban, coin ±, restore, delete. Pickers and lists (genders, dates, friends, game answers) stay plain on purpose. Bale stays plain.
 
+## Clickable dashboard, report transcripts, cross-platform Rial payment and a working restore (2026-12-04, v2.13)
+
+- **Dashboard cards open their page.** Every stat card is a link (mouse or keyboard) to the list behind it, keeping the dashboard's platform filter: total users → `/users`, incomplete signups and the funnel → `/users?status=incomplete`, online/queue → `?status=online`, active chats → `/chats`, pending reports → `/reports`, DAU/WAU/MAU → `?status=active24h`, new registrations → `?status=new24h|new7d|new30d` (follows the selected range), revenue → `/payments`, coins → `/economy`. New user filters `new7d`, `new30d`, `active24h`, `active7d`, `active30d` use the same definitions as the metrics (active = sent a chat message in the window).
+- **Reports: the handle dialog shows the conversation.** `GET /api/admin/v1/reports/{id}/conversation` returns the messages up to five minutes after the report, with both participants, filtered messages marked and media as placeholders. It needs `chats.view_reported` (or owner + `chats.view_all`), and every view is written to the audit log as `reports.conversation_viewed`. Anonymous-message reports have no chat and say so.
+- **Safer decisions.** The default decision is now **«رد گزارش» (dismiss)**. The four decisions are large radio cards (arrow keys switch, the confirm button names the action, ban options are red). «اخطار رسمی» (warn) now actually sends the user a warning (`report_warning`). Before, it only changed the report status. Unknown actions return `400 INVALID_ACTION`, and moderator notes are capped at 1000 characters.
+- **Replies stay replies.** In anonymous and friend chats, replying to a message makes the partner see a reply to the matching message (Telegram `reply_parameters`, Bale `reply_to_message_id`). Both message ids are stored (`chat_messages.src_msg_id/dst_msg_id`). If the platform rejects the reference, the message is delivered without it.
+- **Media and stickers on the same platform.** Telegram↔Telegram and Bale↔Bale media are sent by `file_id`. If that fails, the relay falls back to `copyMessage` (the server copies the original message). Cross-platform media is downloaded and re-uploaded. Bale stickers use `sendSticker`. If Bale refuses a kind outright (for example round video notes), the sender is told so (not "other platform") and is refunded.
+- **Rial purchase for Telegram users (`app/xpay.py`).** Coin store → «💳 خرید ریالی (پرداخت در بله)» → choose a package or amount → a **one-time link valid for 10 minutes** (`https://ble.ir/<bot>?start=xp<token>`). Opening it in the same bot on Bale shows **only** the invoice. Paying credits the coins to the **Telegram** account. Safeguards:
+  - Only a SHA-256 of the token is stored, and the token is claimed atomically.
+  - One open link per user, and at most 6 links per 10 minutes.
+  - The price is computed on the server.
+  - Pre-checkout and settlement re-check payer, amount and currency.
+  - Charge ids are idempotent.
+  - The recipient always comes from the link row.
+  - Expired links are purged.
+
+  Requires `paymentsBaleEnabled`, `BALE_PROVIDER_TOKEN` and the setting `crossRialPayEnabled` (default on). Bale refunds stay manual.
+- **Restore works from the panel.** Several faults are fixed:
+  - Choosing a backup from server history now downloads it from Telegram, verifies the SHA-256, and returns an upload id the execute step can use. New backups store the Telegram `file_id` of every part. Backups made before v2.13 must be uploaded manually.
+  - Uploads accept every part of a split archive (`.partNNofMM`, in any order).
+  - The upload survives a refused attempt, so you can fix the phrase or password and retry.
+  - Columns from another schema version are ignored instead of aborting the insert.
+  - Validation errors are shown instead of failing silently.
+- **UI/UX:**
+  - Dashboard cards in a 3-column grid with focus rings.
+  - The restore drop zone is keyboard reachable and shows small files in KB.
+  - The invalid-archive state is red, not green.
+  - The restore screen opens on «upload» when the server has no backup yet.
+  - The report-table chat link opens the case.
+  - Utilities missing from the static stylesheet were added (`sr-only`, `focus-within:*`, …).
+
 ## Local start
 
 ```sh

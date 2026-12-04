@@ -8,6 +8,7 @@ import secrets
 import time
 import uuid
 from datetime import timedelta
+import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile, File
@@ -18,6 +19,8 @@ from sqlalchemy import delete, func, select, or_, update
 from . import backup as backup_mod
 from . import db, security, service
 from .config import RUNTIME, settings
+
+log = logging.getLogger("hamchat.webadmin")
 from .db import (AdminNotification, AllowlistPhrase, Appeal, AuditLog, Ban, BroadcastCampaign, Chat, ChatMessage, CoinTransaction, DailyClaim,
                  DictionaryWord, LoginChallenge, MediaType, Payment, QueueEntry, Referral,
                  Report, RolePermission, SecurityEvent, StorePackage, SupportMessage,
@@ -621,6 +624,13 @@ def _apply_status_filter(query, status: str):
         return query.where((User.profanity_count + User.contact_violation_count) > 0)
     if status == "new24h":
         return query.where(User.registered_at >= now - timedelta(hours=24))
+    # v2.13: dashboard cards link here (range-aware «new» + DAU/WAU/MAU)
+    if status in ("new7d", "new30d"):
+        return query.where(User.registered_at >= now - timedelta(days=7 if status == "new7d" else 30))
+    if status in ("active24h", "active7d", "active30d"):
+        days = {"active24h": 1, "active7d": 7, "active30d": 30}[status]
+        return query.where(User.id.in_(select(ChatMessage.sender_id).where(
+            ChatMessage.created_at >= now - timedelta(days=days)).distinct()))
     if status and status != "all":
         return query.where(User.status == status)
     return query
@@ -1383,14 +1393,62 @@ async def list_reports(request: Request):
         return out
 
 
+@router.get("/reports/{report_id}/conversation")
+async def report_conversation(report_id: int, request: Request,
+                              limit: int = Query(200, ge=1, le=300)):
+    """v2.13: the conversation behind a report, right inside «رسیدگی».
+    Same rule as the chat monitor: a reported chat needs chats.view_reported
+    (or the owner's view_all). Every view is audited."""
+    admin, _ = await require(request, "reports.view")
+    async with db.session_scope() as s:
+        perms = await service.role_permissions(s, admin.role)
+        r = await s.get(Report, report_id)
+        if not r:
+            raise ApiErr(404, "گزارش یافت نشد.", "REPORT_NOT_FOUND")
+        if not (service.has_perm(admin.role, perms, "chats.view_reported")
+                or (admin.role == "owner" and service.has_perm(admin.role, perms, "chats.view_all"))):
+            raise ApiErr(403, "دسترسی به متن گفتگو ندارید.", "FORBIDDEN")
+        base = {"reportId": str(r.id), "chatId": str(r.chat_id) if r.chat_id else None,
+                "reportedAt": iso(r.created_at), "reporterId": str(r.reporter_id),
+                "reportedId": str(r.reported_id)}
+        chat = await s.get(Chat, r.chat_id) if r.chat_id else None
+        if chat is None:
+            return {**base, "available": False, "messages": [], "hasMore": False,
+                    "note": "این گزارش مربوط به پیام ناشناس است و گفتگوی ثبت‌شده‌ای ندارد."}
+        # the messages up to (and shortly after) the report — what the reporter saw
+        cutoff = r.created_at + timedelta(minutes=5)
+        rows = list((await s.execute(select(ChatMessage).where(
+            ChatMessage.chat_id == chat.id, ChatMessage.created_at <= cutoff)
+            .order_by(ChatMessage.id.desc()).limit(limit + 1))).scalars())
+        has_more = len(rows) > limit
+        rows = list(reversed(rows[:limit]))
+        people = {u.id: u for u in (await s.execute(select(User).where(
+            User.id.in_([chat.user_a_id, chat.user_b_id])))).scalars()}
+        if len(people) < 2:
+            return {**base, "available": False, "messages": [], "hasMore": False,
+                    "note": "حساب یکی از طرفین حذف شده و متن گفتگو در دسترس نیست."}
+        await service.audit(s, admin_id=admin.id, admin_name=admin.username, admin_role=admin.role,
+                            action="reports.conversation_viewed", module="reports",
+                            target_type="report", target_id=str(r.id), ip=_ip(request))
+        sess = chat_session(chat, people, rows, True, r.id)
+        return {**base, "available": True, "participants": sess["participants"],
+                "messages": sess["messages"], "hasMore": has_more,
+                "chatStatus": sess["status"], "startedAt": sess["startedAt"]}
+
+
+REPORT_ACTIONS = {"dismiss", "warn", "temp_ban_24h", "perm_ban"}
+
+
 class ResolveBody(BaseModel):
     action: str
-    note: str
+    note: str = Field("", max_length=1000)
 
 
 @router.post("/reports/{report_id}/resolve")
 async def resolve_report(report_id: str, body: ResolveBody, request: Request):
     admin, _ = await require(request, "reports.resolve")
+    if body.action not in REPORT_ACTIONS:
+        raise ApiErr(400, "اقدام نظارتی نامعتبر است.", "INVALID_ACTION")
     async with db.session_scope() as s:
         r = await s.get(Report, int(report_id))
         if not r:
@@ -1409,7 +1467,23 @@ async def resolve_report(report_id: str, body: ResolveBody, request: Request):
                             admin_role=admin.role, action="report.resolved", module="reports",
                             target_type="report", target_id=r.id, ip=_ip(request),
                             details=f"{body.action} — {body.note}")
-        return {"ok": True, "status": r.status}
+        out = {"ok": True, "id": str(r.id), "status": r.status,
+               "resolvedBy": r.resolved_by, "resolvedAt": iso(r.resolved_at)}
+        warn_target = await s.get(User, r.reported_id) if body.action == "warn" else None
+    if warn_target is not None and warn_target.status != "deleted":
+        # v2.13: «ارسال اخطار رسمی» really reaches the user now
+        from . import bot as bot_mod, i18n as i18n_mod
+        adp = bot_mod.adapter(warn_target.platform)
+        try:
+            if adp is None:
+                raise RuntimeError("no adapter")
+            await adp.send_message(warn_target.platform_user_id,
+                                   i18n_mod.tr(warn_target.language or "fa", "report_warning"))
+            out["warningDelivered"] = True
+        except Exception:  # noqa: BLE001 — the decision is recorded either way
+            log.warning("report warning could not be delivered to user %s", warn_target.id)
+            out["warningDelivered"] = False
+    return out
 
 
 @router.get("/moderation")
@@ -2395,35 +2469,70 @@ class ValidateBody(BaseModel):
 
 @router.post("/backups/restore/validate")
 async def restore_validate(request: Request, body: ValidateBody | None = None):
+    """v2.13: «restore from server history» really works now — the server
+    downloads the delivered archive back from Telegram by its stored
+    file_ids, verifies the recorded SHA-256 and hands back an uploadId,
+    exactly like an uploaded file. (It used to answer valid=False always.)"""
     await require_owner(request)
-    if body and body.backupId:
-        async with db.session_scope() as s:
-            rec = await s.get(db.BackupRecord, body.backupId)
-            if not rec:
-                raise ApiErr(404, "رکورد پشتیبان یافت نشد.", "NOT_FOUND")
-            # v2.5 FIX: this branch answered valid=True without ever looking at
-            # the archive. Be explicit that the record alone cannot prove the
-            # file is intact (the FE shows this as an unverified backup).
-            return {"valid": False, "checksumMatch": None, "sha256": rec.sha256,
-                    "verified": False,
-                    "compatible": rec.schema_version == "1.0.0",
-                    "schemaVersion": rec.schema_version, "currentSchemaVersion": "1.0.0",
-                    "sizeMb": round(rec.size_bytes / 1e6, 2), "encrypted": rec.encrypted,
-                    "warnings": ["فایل پشتیبان در تلگرام ذخیره شده است؛ برای بازیابی کامل، "
-                                 "خود فایل .enc را آپلود کنید یا از پنل بازو ارسال کنید."]}
-    raise ApiErr(400, "شناسه پشتیبان یا فایل آپلودشده مشخص نیست.", "NO_SOURCE")
+    if not (body and body.backupId):
+        raise ApiErr(400, "شناسه پشتیبان یا فایل آپلودشده مشخص نیست.", "NO_SOURCE")
+    async with db.session_scope() as s:
+        rec = await s.get(db.BackupRecord, body.backupId)
+        if not rec:
+            raise ApiErr(404, "رکورد پشتیبان یافت نشد.", "NOT_FOUND")
+        s.expunge(rec)
+    base = {"valid": False, "checksumMatch": None, "sha256": rec.sha256, "verified": False,
+            "compatible": rec.schema_version == "1.0.0", "schemaVersion": rec.schema_version,
+            "currentSchemaVersion": "1.0.0", "sizeMb": round(rec.size_bytes / 1e6, 2),
+            "encrypted": rec.encrypted, "warnings": []}
+    import asyncio
+    try:
+        blob = await backup_mod.fetch_record_blob(RUNTIME.get("adapter_telegram"), rec)
+    except ValueError as exc:
+        code = str(exc)
+        base["warnings"].append({
+            "NO_REMOTE_FILE": "نسخهٔ تلگرامی این پشتیبان ثبت نشده (یا هنوز به تلگرام تحویل نشده، یا پیش از نسخهٔ 2.13 ساخته شده)؛ "
+                              "فایل .enc را از چت تلگرام دانلود و در بخش «آپلود فایل» بارگذاری کنید.",
+            "BOT_UNAVAILABLE": "بازوی تلگرام در دسترس نیست؛ فایل را دستی آپلود کنید.",
+            "CHECKSUM_MISMATCH": "فایل دریافت‌شده از تلگرام با هش ثبت‌شده یکی نیست؛ از این نسخه بازیابی نکنید.",
+            "ARCHIVE_SIZE_LIMIT": "حجم آرشیو از سقف بازیابی بیشتر است.",
+        }.get(code, "دریافت فایل از تلگرام ممکن نشد."))
+        if code == "CHECKSUM_MISMATCH":
+            base["checksumMatch"] = False
+        return base
+    except Exception:  # noqa: BLE001 — network/Telegram errors
+        log.exception("restore: fetching %s from Telegram failed", rec.id)
+        base["warnings"].append("دریافت فایل از تلگرام ناموفق بود؛ چند لحظه بعد دوباره امتحان کنید "
+                                "یا فایل را دستی آپلود کنید.")
+        return base
+    from .uploads import store_bytes
+    try:
+        token = store_bytes(blob, request.cookies.get(SESSION_COOKIE))
+    except ValueError as exc:
+        raise ApiErr(429, "چند بازیابی دیگر در صف است؛ کمی بعد دوباره امتحان کنید.", str(exc))
+    result = await asyncio.to_thread(backup_mod.validate_blob, blob, rec.sha256, settings.backup_password)
+    result["uploadId"] = token
+    result["verified"] = result["valid"]
+    return result
 
 
 @router.post("/backups/restore/validate-file")
-async def restore_validate_file(request: Request, file: UploadFile = File(...)):
+async def restore_validate_file(request: Request, file: list[UploadFile] = File(...)):
+    """One archive file — or every part of a split archive (.part01of03 …),
+    in any order; parts are joined by their part number."""
     await require_owner(request)
     from .uploads import store
     import asyncio
+    if not 1 <= len(file) <= 8:
+        raise ApiErr(400, "حداکثر ۸ بخش آرشیو را با هم انتخاب کنید.", "TOO_MANY_PARTS")
+    parts = sorted(file, key=lambda f: backup_mod.part_order(f.filename or ""))
     try:
-        token, blob = await store(file, request.cookies.get(SESSION_COOKIE))
+        token, blob = await store(parts, request.cookies.get(SESSION_COOKIE))
     except ValueError as exc:
         raise ApiErr(413, "حجم یا تعداد فایل‌های بازیابی بیش از حد مجاز است.", str(exc))
     result = await asyncio.to_thread(backup_mod.validate_blob, blob, "", settings.backup_password)
+    if len(parts) > 1:
+        result["warnings"].insert(0, f"{len(parts)} بخش به ترتیب شمارهٔ بخش به هم وصل شدند.")
     result["uploadId"] = token
     result["verified"] = result["valid"]
     return result
@@ -2449,17 +2558,31 @@ async def restore_execute(body: ExecuteBody, request: Request):
         await _security_event(type="restore_attempt", severity="critical", admin_username=admin.username,
             ip_address=_ip(request), user_agent="", message="رمز مالک برای بازیابی نامعتبر است")
         raise ApiErr(403, "رمز فعلی مالک صحیح نیست.", "INVALID_CREDENTIALS")
-    from .uploads import consume
+    from .uploads import discard, peek
     try:
-        blob = consume(body.uploadId, request.cookies.get(SESSION_COOKIE))
+        blob = peek(body.uploadId, request.cookies.get(SESSION_COOKIE))
     except ValueError:
         raise ApiErr(400, "فایل منقضی شده است؛ دوباره آپلود کنید.", "UPLOAD_EXPIRED")
     await _security_event(type="restore_attempt", severity="critical", admin_username=admin.username,
         ip_address=_ip(request), user_agent="", message="بازیابی توسط مالک تأیید شد")
     try:
-        return await backup_mod.execute_restore(blob, settings.backup_password)
+        result = await backup_mod.execute_restore(blob, settings.backup_password)
     except ValueError as exc:
-        raise ApiErr(409, "بازیابی شروع نشد؛ فایل و نبود عملیات هم‌زمان را بررسی کنید.", str(exc))
+        # v2.13: the upload is KEPT, so «busy»/«snapshot failed» can be retried
+        # without uploading again; the reason is spelled out.
+        code = str(exc).split(":")[0]
+        raise ApiErr(409, {
+            "RESTORE_BUSY": "یک پشتیبان‌گیری یا بازیابی دیگر در حال اجراست؛ چند دقیقه بعد دوباره «شروع بازیابی» را بزنید.",
+            "RESTORE_DRAIN_TIMEOUT": "ربات هنوز در حال پردازش پیام‌هاست؛ چند ثانیه بعد دوباره امتحان کنید.",
+            "ROLLBACK_SNAPSHOT_DELIVERY_FAILED": "نسخهٔ اضطراری پیش از بازیابی به تلگرام مالک ارسال نشد، "
+                "بنابراین برای امنیت بازیابی شروع نشد. ربات تلگرام و BACKUP_OWNER_TELEGRAM_ID را بررسی کنید.",
+            "ROLLBACK_SNAPSHOT_DELIVERY_UNAVAILABLE": "بازوی تلگرام برای ارسال نسخهٔ اضطراری در دسترس نیست.",
+            "INCOMPATIBLE_SCHEMA": "نسخهٔ اسکیمای این آرشیو با سرور سازگار نیست.",
+            "AUTH_FAILED": "رمزگشایی ناموفق بود؛ این فایل با BACKUP_PASSWORD دیگری ساخته شده است.",
+            "ENCRYPTED_NO_PASSWORD": "BACKUP_PASSWORD روی سرور تنظیم نشده است.",
+        }.get(code, "بازیابی شروع نشد؛ فایل و نبود عملیات هم‌زمان را بررسی کنید."), code)
+    discard(body.uploadId)
+    return result
 
 
 # ------------------------------------------------- platforms/settings ----
@@ -2497,7 +2620,8 @@ async def platforms_list(request: Request):
                 info["botUsername"] = "@" + str(me.get("username", "—"))
                 info["botDisplayName"] = str(me.get("first_name", "—"))
                 info["botId"] = str(me.get("id", "—"))
-                RUNTIME[f"{plat}_username"] = me.get("username")
+                if me.get("username"):
+                    RUNTIME["tg_username" if plat == "telegram" else "bale_username"] = me["username"]
             except Exception:
                 pass
             try:

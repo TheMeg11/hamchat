@@ -43,6 +43,8 @@ async def clean_db():
     from app.limits import login_limiter, message_limiter
     login_limiter.entries.clear()
     message_limiter.entries.clear()
+    from app import uploads as _uploads
+    _uploads.clear_uploads()
     RUNTIME.pop("restore_in_progress", None)
     RUNTIME.pop("backup_in_progress", None)
     RUNTIME.pop("coins_out", None)
@@ -75,6 +77,17 @@ class FakeAdapter:
 
     async def send_message(self, chat_id, text, keyboard=None, reply_to=None, bulk=False):
         self.sent.append((chat_id, text, keyboard))
+        self.replies = getattr(self, "replies", {})
+        self.replies[len(self.sent)] = reply_to
+        return {"message_id": len(self.sent)}
+
+    def _reply_fields(self, reply_to):
+        return {"reply_to_message_id": reply_to} if reply_to else {}
+
+    async def copy_message(self, chat_id, from_chat_id, message_id, reply_to=None):
+        self.sent.append((chat_id, "[copy]", None))
+        self.copies = getattr(self, "copies", [])
+        self.copies.append((chat_id, from_chat_id, message_id, reply_to))
         return {"message_id": len(self.sent)}
 
     async def send_media(self, chat_id, msg_type, file_id=None, *, caption="",
@@ -83,7 +96,8 @@ class FakeAdapter:
         self.sent.append((chat_id, f"[{msg_type}]", keyboard))
         self.media = getattr(self, "media", [])
         self.media.append({"chat_id": chat_id, "type": msg_type, "file_id": file_id,
-                           "caption": caption, "bytes": bytes_data is not None})
+                           "caption": caption, "bytes": bytes_data is not None,
+                           "reply_to": reply_to})
         res = {"message_id": len(self.sent)}
         if bytes_data is not None:
             fid = f"up-{self.platform}-{len(self.sent)}"
@@ -97,6 +111,9 @@ class FakeAdapter:
         return {"message_id": len(self.sent)}
 
     async def download_file(self, file_id, max_bytes):
+        files = getattr(self, "files", {})
+        if file_id in files:
+            return files[file_id]
         return b"fakedata" * 10
 
     async def send_invoice(self, chat_id, title, description, payload, prices,
@@ -114,7 +131,16 @@ class FakeAdapter:
 
     async def call(self, method, payload=None, files=None):
         self.sent.append((payload.get("chat_id") if payload else None, method, None))
-        return {"message_id": 1, "ok": True}
+        self.calls = getattr(self, "calls", [])
+        self.calls.append((method, payload, files))
+        res = {"message_id": len(self.sent), "ok": True}
+        if method == "sendDocument" and files and "document" in files:
+            # keep uploaded documents retrievable by file_id (backup restore)
+            self.files = getattr(self, "files", {})
+            fid = f"doc-{self.platform}-{len(self.sent)}"
+            self.files[fid] = files["document"][1]
+            res["document"] = {"file_id": fid}
+        return res
 
     async def get_webhook_info(self):
         return {"url": ""}
@@ -1114,6 +1140,13 @@ async def test_adapters_mocked_http(monkeypatch):
     body = calls[-1][1].decode()
     assert "&lt;b&gt;" in body or "\\u003c" in body  # HTML-escaped
     assert tg.verify_webhook_secret("sekrit") and not tg.verify_webhook_secret("nope")
+    # v2.13: Telegram replies use reply_parameters everywhere (media + copies)
+    await tg.send_media(123, "photo", "ph1", reply_to=5)
+    assert '"reply_parameters":{"message_id":5' in calls[-1][1].decode().replace(" ", "")
+    await tg.send_media(123, "sticker", "st1", reply_to=6)
+    assert "sendSticker" in calls[-1][0] and '"message_id":6' in calls[-1][1].decode().replace(" ", "")
+    await tg.copy_message(123, 9, 10, reply_to=8)
+    assert "copyMessage" in calls[-1][0] and '"message_id":8' in calls[-1][1].decode().replace(" ", "")
     await tg.close()
 
     # Bale: no secret, markdown escaping
@@ -1127,8 +1160,13 @@ async def test_adapters_mocked_http(monkeypatch):
     await bale.send_message(5, "hi *bold* [x](y)")
     body = calls[-1][1].decode()
     assert "\\*" in body  # markdown neutralised
+    # v2.13: Bale stickers are sent with sendSticker (relay falls back to copyMessage)
+    await bale.send_media(5, "sticker", file_id="s1", reply_to=4)
+    assert "sendSticker" in calls[-1][0] and '"reply_to_message_id":4' in calls[-1][1].decode().replace(" ", "")
+    await bale.copy_message(5, 6, 77, reply_to=3)
+    assert "copyMessage" in calls[-1][0]
     with pytest.raises(UnsupportedMethod):
-        await bale.send_media(5, "sticker", file_id="s1")
+        await bale.send_media(5, "video_note", file_id="v1")
     with pytest.raises(UnsupportedMethod):
         await bale.refund_payment(5, "chg")
     assert bale.verify_webhook_secret(None) is True  # no secret documented

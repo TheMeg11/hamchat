@@ -147,7 +147,7 @@ async def apply(s, user_id: int, amount: int, kind: str, key: Optional[str] = No
 # ----------------------------------------------------- payment hooks ----
 async def on_payment(s, order, payment) -> Optional[db.RefWalletTxn]:
     """Called inside the settlement transaction, right after the Payment row."""
-    payer = await s.get(db.User, order.payer_id)
+    payer = await s.get(db.User, getattr(order, "buyer_id", None) or order.payer_id)
     if not payer or not payer.referred_by_id or payer.referred_by_id == payer.id:
         return None
     if not (await service.get_setting(s, "app")).get("enableReferralSystem", True):
