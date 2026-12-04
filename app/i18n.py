@@ -114,6 +114,9 @@ S = {
     "msg_rejected_cross": {"fa": "🚫🔄 این نوع رسانه بین تلگرام و بله پشتیبانی نمی‌شود.\n💡🌍 هم‌چتت توی پلتفرم دیگه‌ست؛ متن، عکس، ویس، ویدیو و فایل قابل ارسالن ✅",
                            "en": "🚫🔄 This media type is not supported between Telegram and Bale.\n💡🌍 Your partner is on another platform; text, photos, voice, video and files work ✅",
                            "ru": "🚫🔄 Этот тип медиа не поддерживается между платформами.\n💡🌍 Текст, фото, голос, видео и файлы работают ✅"},
+    "msg_rejected_bale_kind": {"fa": "🚫 بله اجازه نمی‌ده ربات‌ها استیکر یا ویدیو‌مسیج (پیام ویدیویی دایره‌ای) بفرستن، برای همین این پیام به هم‌چتت نمی‌رسه 🙏\n💡 متن، ایموجی 😄، عکس، ویس، ویدیو، گیف و فایل قابل ارسالن ✅\n🪙 سکه‌ای هم کم نشد.",
+                               "en": "🚫 Bale doesn't let bots send stickers or video notes, so this can't reach your partner 🙏\n💡 Text, emoji 😄, photos, voice, video, GIFs and files work ✅\n🪙 No coins were spent.",
+                               "ru": "🚫 Bale не позволяет ботам отправлять стикеры и видеосообщения 🙏\n💡 Текст, эмодзи 😄, фото, голос, видео, GIF и файлы работают ✅\n🪙 Монеты не списаны."},
     "msg_rejected_media_big": {"fa": "🚫📦 حجم فایل برای انتقال بین‌پلتفرمی بیش از حد مجازه (حداکثر ۲۰ مگابایت)",
                                "en": "🚫📦 File too large for cross-platform transfer (max 20 MB)",
                                "ru": "🚫📦 Файл слишком велик (макс. 20 МБ)"},
@@ -531,6 +534,13 @@ S = {
     "like_unavailable": {"fa": "این کارت دیگه فعال نیست.", "en": "This card is no longer active.", "ru": "Эта карточка больше не активна."},
     "profile_likes_line": {"fa": "❤️ لایک‌های پروفایل: {count}", "en": "❤️ Profile likes: {count}", "ru": "❤️ Лайки профиля: {count}"},
 }
+
+
+# v2.12: the registration rules screen as ONE message (body — it has its own
+# heading — + the accept hint) instead of three
+S["rules_full"] = {lang: "\n\n".join(S[k].get(lang) or S[k]["fa"]
+                                     for k in ("rules_body", "accept_rules"))
+                   for lang in ("fa", "en", "ru")}
 
 
 def tr(lang: str, key: str, **kw) -> str:

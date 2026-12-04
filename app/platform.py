@@ -28,6 +28,7 @@ log = logging.getLogger("kanar.platform")
 
 RETRYABLE = {429, 500, 502, 503, 504}
 MAX_RETRIES = 4
+MAX_429_RETRIES = 6   # real messages wait out flood control instead of being lost
 
 MEDIA_SEND = {
     "photo": "sendPhoto", "voice": "sendVoice", "video": "sendVideo",
@@ -60,15 +61,18 @@ class BaseAdapter:
     # rate limits (Telegram: ~30 msg/s global, Bale similar). Messages to the
     # same chat are spaced out, and after a 429 EVERY send waits for retry_after.
     rate_per_sec: float = 25.0        # conservative global sends/second cap
-    # v2.11 (speed): per-chat budget is a short BURST window instead of a hard
-    # 0.5 s gap between every two sends. The old gap delayed every multi-part
-    # reply (photo + card, panel + keyboard cleanup …) and — because the sleep
-    # ran inside the update worker — stalled every other user on that worker.
-    chat_burst: int = 3               # sends allowed to one chat per window …
-    chat_window: float = 1.0          # … of this many seconds
-    # bulk traffic (broadcasts, reminders) may only use this share of the
-    # global budget, so live chats keep flowing during a big broadcast
+    # v2.12: per-chat token bucket that stays UNDER the platforms' flood
+    # control (Telegram FAQ: ~1 message/second per chat, short bursts ok).
+    # v2.11 allowed 3 sends/s per chat plus unlimited edits; Telegram/Bale
+    # answered with 429s and — because a 429 used to freeze the WHOLE adapter
+    # for retry_after seconds — every chat of the bot slowed to a crawl.
+    chat_burst: int = 3               # tokens a chat can bank (short burst)
+    chat_rate: float = 1.0            # tokens refilled per second per chat
+    # bulk traffic (broadcasts, reminders, invites) may only use this share
+    # of the global budget, so live chats keep flowing during a broadcast
     bulk_share: float = 0.6
+    # optional (cosmetic) calls give up instead of waiting longer than this
+    optional_max_wait: float = 0.25
 
     def __init__(self, token: str):
         self.token = token
@@ -76,59 +80,93 @@ class BaseAdapter:
         self._locks: dict[str, asyncio.Lock] = {}
         self._throttle_lock = asyncio.Lock()
         self._send_history: deque = deque()          # monotonic timestamps
-        self._per_chat: dict[str, deque] = {}        # chat -> recent send times
+        self._per_chat: dict[str, list] = {}         # chat -> [tokens, last refill]
+        self._chat_cooldown: dict[str, float] = {}   # chat -> 429 cooldown until
         self._cooldown_until = 0.0                   # global 429 cooldown
+        self._recent_429: deque = deque()            # (ts, chat) of recent 429s
+        self.stats = {"429": 0, "global_cooldowns": 0, "optional_skipped": 0}
 
     async def client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            # Short timeouts: Bale is often unreachable from non-Iranian IPs;
-            # calls must fail fast so startup and schedulers never block.
+            # Explicit connect/read timeouts: a dead peer must surface as an
+            # error (handled + logged), never as an infinite await.
             self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=8.0))
         return self._client
 
-    async def _throttle(self, chat_id, *, bulk: bool = False, edit: bool = False) -> None:
-        """Reserve a send slot: global sliding window + per-chat burst budget +
-        global 429 cooldown (item 5, reworked in v2.11).
+    def _bucket(self, key: str, now: float) -> list:
+        b = self._per_chat.get(key)
+        if b is None:
+            b = self._per_chat[key] = [float(self.chat_burst), now]
+        else:
+            b[0] = min(float(self.chat_burst), b[0] + (now - b[1]) * self.chat_rate)
+            b[1] = now
+        return b
 
-        * ``edit`` (keyboard clean-ups, edits, deletes) never waits for the
-          per-chat budget and does not consume it — cosmetic calls must not
-          delay the next real message to the same person.
-        * ``bulk`` (broadcasts) only uses ``bulk_share`` of the global budget,
-          leaving the rest for interactive chat traffic.
+    async def _throttle(self, chat_id, *, bulk: bool = False, optional: bool = False,
+                        edit: bool = False) -> bool:
+        """Reserve a send slot: global sliding window + per-chat token bucket +
+        per-chat / global 429 cooldowns.
+
+        * ``optional`` (cosmetic keyboard clean-ups) never queues behind real
+          messages: it returns False — skip the call — when the chat has no
+          spare budget, so it can neither delay nor 429 the next real message.
+        * ``bulk`` (broadcasts) only uses ``bulk_share`` of the global budget.
+        * ``edit`` is accepted for compatibility; edits count like sends
+          because both platforms count them for flood control.
         """
         key = str(chat_id)
+        waited = 0.0
         while True:
-            wait = 0.0
             async with self._throttle_lock:
                 now = time.monotonic()
                 if len(self._per_chat) > 10000:
                     self._per_chat = {k: v for k, v in self._per_chat.items()
-                                      if v and now - v[-1] < self.chat_window}
+                                      if now - v[1] < 60}
+                    self._chat_cooldown = {k: v for k, v in self._chat_cooldown.items() if v > now}
                 if len(self._locks) > 10000:
                     self._locks = {k:v for k,v in self._locks.items() if v.locked() or getattr(v, "_waiters", None)}
-                wait = self._cooldown_until - now
+                wait = max(self._cooldown_until - now, self._chat_cooldown.get(key, 0.0) - now)
                 while self._send_history and now - self._send_history[0] > 1.0:
                     self._send_history.popleft()
                 cap = self.rate_per_sec * (self.bulk_share if bulk else 1.0)
                 if len(self._send_history) >= max(1.0, cap):
                     wait = max(wait, 1.0 - (now - self._send_history[0]))
-                hist = None
-                if not edit:
-                    hist = self._per_chat.get(key)
-                    if hist is not None:
-                        while hist and now - hist[0] >= self.chat_window:
-                            hist.popleft()
-                        if len(hist) >= max(1, self.chat_burst):
-                            wait = max(wait, self.chat_window - (now - hist[0]))
+                b = self._bucket(key, now)
+                need = 2.0 if optional else 1.0     # optional calls leave a token for real ones
+                if b[0] < need:
+                    wait = max(wait, (need - b[0]) / self.chat_rate)
+                if optional and wait > 0:
+                    self.stats["optional_skipped"] += 1
+                    return False
                 if wait <= 0:
                     # reserve the slot now so concurrent callers queue up fairly
                     self._send_history.append(now)
-                    if not edit:
-                        if hist is None:
-                            hist = self._per_chat[key] = deque()
-                        hist.append(now)
-                    return
-            await asyncio.sleep(min(max(wait, 0.005), 1.0))
+                    b[0] -= 1.0
+                    return True
+            step = min(max(wait, 0.005), 1.0)
+            await asyncio.sleep(step)
+            waited += step
+
+    def _note_429(self, chat: str, retry: float) -> None:
+        """A 429 normally means ONE chat is flooded: cool down that chat only.
+        Only when several different chats hit flood control within a few
+        seconds (or the call has no chat) is the whole adapter paused."""
+        now = time.monotonic()
+        self.stats["429"] += 1
+        if chat:
+            self._chat_cooldown[chat] = max(self._chat_cooldown.get(chat, 0.0), now + retry)
+            b = self._per_chat.get(chat)
+            if b is not None:
+                b[0], b[1] = min(b[0], 0.0), now
+        self._recent_429.append((now, chat))
+        while self._recent_429 and now - self._recent_429[0][0] > 3.0:
+            self._recent_429.popleft()
+        distinct = {c for _, c in self._recent_429}
+        if not chat or len(distinct) >= 3:
+            self._cooldown_until = max(self._cooldown_until, now + min(retry, 10.0))
+            self.stats["global_cooldowns"] += 1
+            log.warning("429 on %s from %s chats — global send cooldown %.0fs",
+                        self.platform, len(distinct), min(retry, 10.0))
 
     def _markup(self, keyboard) -> Optional[dict]:
         """v2.11: build reply_markup for this platform.
@@ -155,11 +193,17 @@ class BaseAdapter:
         return self._locks[key]
 
     async def call(self, method: str, payload: Optional[dict] = None,
-                   files: Optional[dict] = None) -> Any:
-        """POST with 429/backoff handling and bounded retries."""
+                   files: Optional[dict] = None, *, optional: bool = False) -> Any:
+        """POST with 429/backoff handling and bounded retries.
+
+        429: the flooded chat waits ``retry_after`` (other chats keep going);
+        real messages are retried up to MAX_429_RETRIES times so they are not
+        lost, optional (cosmetic) calls are dropped at once."""
         url = f"{self.api_base}{method}"
         attempt = 0
+        flood_retries = 0
         backoff = 1.0
+        chat = str((payload or {}).get("chat_id") or "")
         while True:
             attempt += 1
             try:
@@ -172,7 +216,7 @@ class BaseAdapter:
                     resp = await cli.post(url, json=payload or {})
                 body = resp.json()
             except (httpx.HTTPError, ValueError) as exc:
-                if attempt >= MAX_RETRIES:
+                if attempt >= MAX_RETRIES or optional:
                     raise PlatformError(method, 0, f"network: {exc}") from exc
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 15.0)
@@ -181,17 +225,24 @@ class BaseAdapter:
                 return body.get("result")
             err_code = body.get("error_code", resp.status_code)
             desc = body.get("description", "unknown error")
-            if err_code == 429 and attempt < MAX_RETRIES:
+            if err_code == 429:
                 params = body.get("parameters") or {}
-                retry = min(float(params.get("retry_after", 5)), 60.0)
-                # v2.2: pause EVERY send on this adapter until retry_after passes
-                self._cooldown_until = max(self._cooldown_until,
-                                           time.monotonic() + retry)
-                log.warning("429 on %s.%s — global send cooldown %ss",
-                            self.platform, method, retry)
-                await asyncio.sleep(retry + 0.2)
+                retry = min(max(float(params.get("retry_after", 5) or 5), 0.5), 60.0)
+                self._note_429(chat, retry)
+                log.info("429 on %s.%s chat=%s retry_after=%.0fs", self.platform, method,
+                         chat or "-", retry)
+                if optional or flood_retries >= MAX_429_RETRIES:
+                    raise PlatformError(method, err_code, desc)
+                flood_retries += 1
+                attempt -= 1          # flood waits do not use up the error retries
+                if chat:
+                    # waits out this chat's cooldown AND takes a fresh token, so
+                    # the retry itself respects the per-chat budget
+                    await self._throttle(chat)
+                else:
+                    await asyncio.sleep(retry + 0.2)
                 continue
-            if err_code in RETRYABLE and attempt < MAX_RETRIES:
+            if err_code in RETRYABLE and attempt < MAX_RETRIES and not optional:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 15.0)
                 continue
@@ -212,7 +263,7 @@ class BaseAdapter:
 
     async def edit_message(self, chat_id: int | str, message_id: int, text: str,
                            keyboard: Optional[list[list[dict]]] = None) -> Any:
-        await self._throttle(chat_id, edit=True)
+        await self._throttle(chat_id)
         payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text[:4096]}
         markup = self._markup(keyboard) if isinstance(keyboard, list) else None
         if markup:
@@ -220,21 +271,27 @@ class BaseAdapter:
         return await self.call("editMessageText", payload)
 
     async def edit_reply_markup(self, chat_id: int | str, message_id: int,
-                                keyboard: Optional[list[list[dict]]] = None) -> Any:
+                                keyboard: Optional[list[list[dict]]] = None, *,
+                                optional: bool = False) -> Any:
         """Replace (or, with keyboard=None, remove) the inline keyboard of a
         message. Both platforms document this method (Bale: editMessageReplyMarkup
-        with chat_id/message_id/reply_markup)."""
-        await self._throttle(chat_id, edit=True)
+        with chat_id/message_id/reply_markup).
+
+        ``optional`` (v2.12): a cosmetic clean-up (stripping an old panel).
+        It is skipped — returns None — when the chat has no spare send budget,
+        and is never retried on 429, so it cannot slow real messages down."""
+        if not await self._throttle(chat_id, optional=optional):
+            return None
         payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id}
         markup = self._markup(keyboard) if isinstance(keyboard, list) else None
         if markup:
             payload["reply_markup"] = markup
-        return await self.call("editMessageReplyMarkup", payload)
+        return await self.call("editMessageReplyMarkup", payload, optional=optional)
 
     async def delete_message(self, chat_id: int | str, message_id: int) -> Any:
         """Delete a message. Telegram/Bale both allow bots to delete their own
         outgoing messages in private chats (Bale: message must be < 48h old)."""
-        await self._throttle(chat_id, edit=True)
+        await self._throttle(chat_id)
         return await self.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
     async def answer_callback(self, callback_query_id: str, text: str = "",
@@ -470,7 +527,8 @@ class BaleAdapter(BaseAdapter):
     platform = "bale"
     # docs.bale.ai documents a 20 messages/second ceiling (Telegram ~30).
     # Staying at the documented cap avoids 429 storms on large broadcasts.
-    rate_per_sec: float = 20.0
+    rate_per_sec: float = 18.0        # documented 20/s ceiling, kept under it
+    chat_burst: int = 2               # Bale floods sooner than Telegram per chat
 
     def __init__(self, token: str, provider_token: str = ""):
         super().__init__(token)

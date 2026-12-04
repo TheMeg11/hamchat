@@ -68,10 +68,13 @@ def test_reply_markup_minimal_on_bale_and_persistent_on_telegram():
     kb = keyboards.chat_keyboard("fa")
     tg = keyboards.build_markup(kb, colors=True)
     bale = keyboards.build_markup(kb, colors=False)
-    assert tg["keyboard"] == bale["keyboard"]
+    strip = lambda rows: [[b["text"] for b in r] for r in rows]   # noqa: E731
+    assert strip(tg["keyboard"]) == strip(bale["keyboard"])
     assert tg["resize_keyboard"] and tg["is_persistent"] and tg["input_field_placeholder"]
     assert set(bale) == {"keyboard", "resize_keyboard"}
-    assert all(set(b) == {"text"} for row in tg["keyboard"] for b in row)
+    # v2.12: Telegram reply buttons may carry a colour; Bale gets text only
+    assert all(set(b) <= {"text", "style"} for row in tg["keyboard"] for b in row)
+    assert all(set(b) == {"text"} for row in bale["keyboard"] for b in row)
     assert keyboards.build_markup({"remove_keyboard": True}, colors=False) == {"remove_keyboard": True}
 
 

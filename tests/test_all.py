@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import time
@@ -64,7 +65,7 @@ class FakeAdapter:
         self.sent: list[tuple] = []
         self.edits: list[tuple] = []      # (chat_id, message_id, keyboard)
 
-    async def edit_reply_markup(self, chat_id, message_id, keyboard=None):
+    async def edit_reply_markup(self, chat_id, message_id, keyboard=None, *, optional=False):
         self.edits.append((chat_id, message_id, keyboard))
         return {"message_id": message_id, "ok": True}
 
@@ -2019,49 +2020,67 @@ async def test_admin_text_flows_and_broadcast_runner(adapters):
 
 @pytest.mark.asyncio
 async def test_send_throttle_and_429_cooldown():
-    """v2.2 (item 5): per-chat spacing, global sliding window and a global
-    cooldown after a 429 (retry_after) so the bot never floods the API."""
+    """v2.2 (item 5) / v2.12: per-chat token bucket, global sliding window,
+    and 429 handling that cools down ONLY the flooded chat — one flooded chat
+    must never freeze every other chat of the bot."""
     import asyncio as aio
     import httpx
     from app.platform import TelegramAdapter
 
     tg = TelegramAdapter("1:throttle", "s")
-    # v2.11: per-chat budget = burst window (chat_burst sends per chat_window)
-    tg.chat_burst, tg.chat_window = 1, 0.15
     tg.rate_per_sec = 1000
-    state = {"n": 0}
+    state = {"n": 0, "chat1": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         state["n"] += 1
-        if state["n"] == 1:
-            return httpx.Response(200, json={"ok": False, "error_code": 429,
-                                             "description": "Too Many Requests",
-                                             "parameters": {"retry_after": 1}})
+        body = json.loads(request.content or b"{}")
+        if body.get("chat_id") == 1:
+            state["chat1"] += 1
+            if state["chat1"] == 1:
+                return httpx.Response(200, json={"ok": False, "error_code": 429,
+                                                 "description": "Too Many Requests",
+                                                 "parameters": {"retry_after": 1}})
         return httpx.Response(200, json={"ok": True, "result": {"message_id": state["n"]}})
 
     tg._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    t0 = time.monotonic()
-    results = await aio.gather(tg.send_message(1, "a"), tg.send_message(2, "b"),
-                               tg.send_message(3, "c"))
-    elapsed = time.monotonic() - t0
+    done = {}
+
+    async def timed(chat):
+        t0 = time.monotonic()
+        res = await tg.send_message(chat, "a")
+        done[chat] = time.monotonic() - t0
+        return res
+
+    results = await aio.gather(timed(1), timed(2), timed(3))
     assert all(r["message_id"] for r in results)
-    # the first call hit a 429 with retry_after=1 -> every send waited it out
-    assert elapsed >= 1.0, elapsed
-    # per-chat spacing: three sends to the SAME chat must be spaced apart
+    assert done[1] >= 1.0, done              # the flooded chat waited retry_after
+    assert done[2] < 0.5 and done[3] < 0.5   # …the other chats did not
+    assert tg.stats["429"] == 1 and tg.stats["global_cooldowns"] == 0
+    # after its cooldown chat 1 needs a fresh token before it may send again
+    t0 = time.monotonic()
+    await tg.send_message(1, "again")
+    assert time.monotonic() - t0 >= 0.5
+
+    # per-chat bucket: a burst of chat_burst goes out at once, then ~chat_rate/s
+    tg.chat_burst, tg.chat_rate = 3, 4.0
     t0 = time.monotonic()
     for _ in range(3):
         await tg.send_message(9, "x")
-    spaced = time.monotonic() - t0
-    assert spaced >= 2 * tg.chat_window - 0.05, spaced
-    # v2.11: the default burst lets a short multi-part reply go out at once,
-    # and keyboard clean-ups (edits) never wait for the per-chat budget
-    tg.chat_burst, tg.chat_window = 3, 1.0
-    t0 = time.monotonic()
-    for _ in range(3):
-        await tg.send_message(10, "y")
-    for _ in range(3):
-        await tg.edit_reply_markup(10, 1, None)
-    assert time.monotonic() - t0 < 0.5
+    assert time.monotonic() - t0 < 0.2
+    for _ in range(2):
+        await tg.send_message(9, "x")
+    assert time.monotonic() - t0 >= 2 / 4.0 - 0.05
+
+    # optional clean-ups never wait: skipped while the chat has no spare budget
+    assert await tg.edit_reply_markup(9, 1, None, optional=True) is None
+    assert tg.stats["optional_skipped"] >= 1
+    await aio.sleep(0.6)                     # bucket refills
+    assert await tg.edit_reply_markup(9, 1, None, optional=True) is not None
+
+    # floods in several different chats at once -> short global pause
+    for c in ("a", "b", "c"):
+        tg._note_429(c, 2)
+    assert tg.stats["global_cooldowns"] == 1 and tg._cooldown_until > time.monotonic()
     await tg.close()
 
 

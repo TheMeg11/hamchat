@@ -1,6 +1,7 @@
 """User-facing bot logic (shared by Telegram and Bale) — v3."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from datetime import timedelta
@@ -123,6 +124,15 @@ def back_kb(lang: str, extra_rows=None):
 
 def adapter(platform: str):
     return RUNTIME.get(f"adapter_{platform}")
+
+
+def _touch_seen(user: User) -> None:
+    """v2.12: write last_seen_at at most once a minute. Every write takes
+    the user's row lock until the update commits; nothing reads it at finer
+    than 5-minute resolution (online counters, invites, audiences)."""
+    now = utcnow()
+    if user.last_seen_at is None or (now - user.last_seen_at).total_seconds() >= 60:
+        user.last_seen_at = now
 
 
 # ------------------------------------------- v2.11 normal keyboards ------
@@ -1034,9 +1044,10 @@ async def _notify_ban(user: User, ban) -> None:
 async def begin_registration(user: User) -> None:
     """Rules only (v3): read and accept — no privacy message."""
     user.state = _st_with_after(user.state, {"step": "rules"})
-    await send(user, "rules_title")
-    await send(user, "rules_body")
-    await send(user, "accept_rules", keyboard=kb([btn(tr(user.language, "accept"), "accept_rules")]))
+    # v2.12: ONE message instead of three (title, body, «read and accept»).
+    # Four messages in a row (with «language changed») exceeded the per-chat
+    # burst, so the accept button arrived 1–3 s late on a newcomer's first screen.
+    await send(user, "rules_full", keyboard=kb([btn(tr(user.language, "accept"), "accept_rules")]))
 
 
 # v2.3.4: hard registration gate — nothing outside the signup FSM may be used
@@ -1637,6 +1648,7 @@ async def invite_recently_active(seeker: User) -> None:
                     User.id != seeker.id,
                     (User.last_invite_at.is_(None)) | (User.last_invite_at < cutoff))
                 .limit(10))).scalars()
+            invited = []
             for cand in candidates:
                 if cand.id in busy:
                     continue
@@ -1645,8 +1657,16 @@ async def invite_recently_active(seeker: User) -> None:
                 if in_q:
                     continue
                 cand.last_invite_at = utcnow()
-                await send(cand, "invite_msg", keyboard=kb(
-                    [btn(tr(cand.language, "invite_btn"), "quick_connect")]))
+                invited.append(cand)
+            # v2.12: commit BEFORE any network I/O. The invites used to be sent
+            # inside this transaction, so up to 10 user rows stayed locked for
+            # as long as the sends took; when a send waited on flood control,
+            # those users' own messages hit the 10 s lock_timeout and failed.
+            await s.commit()
+        if invited:
+            await asyncio.gather(*(send(cand, "invite_msg", keyboard=kb(
+                [btn(tr(cand.language, "invite_btn"), "quick_connect")])) for cand in invited),
+                return_exceptions=True)
     except Exception:
         log.exception("invite_recently_active failed")
 
@@ -2479,7 +2499,7 @@ async def handle_message(platform: str, msg: dict) -> None:
                         gender="male", username=from_u.get("username"))
             s.add(user)
             await s.flush()
-        user.last_seen_at = utcnow()
+        _touch_seen(user)
         if from_u.get("username") and from_u["username"] != user.username:
             user.username = from_u["username"]
         # v2.4: a blocked-bot user who messages again returns to the active population
@@ -2852,6 +2872,13 @@ async def handle_message(platform: str, msg: dict) -> None:
         if mt is not None and not mt.enabled:
             await send(user, "msg_rejected_media")
             return
+        if mtype in ("sticker", "video_note") and partner.platform == "bale":
+            # v2.12 (persona sim): Bale's Bot API has no sendSticker /
+            # sendVideoNote. A Bale→Bale sticker used to be charged, fail,
+            # refunded and answered with «your partner is on the OTHER
+            # platform» — false and confusing. Say what really happens, free.
+            await send(user, "msg_rejected_bale_kind" if platform == "bale" else "msg_rejected_cross")
+            return
         if mtype in ("sticker", "video_note", "poll") and partner.platform != platform:
             await send(user, "msg_rejected_cross")
             return
@@ -3078,7 +3105,7 @@ async def handle_callback(platform: str, query: dict) -> None:
         user = res.scalar_one_or_none()
         if user is None:
             return
-        user.last_seen_at = utcnow()
+        _touch_seen(user)
         if data.startswith("c:"):
             try:
                 _, expected_chat, action = data.split(":", 2)

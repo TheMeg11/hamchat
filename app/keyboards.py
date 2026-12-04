@@ -11,6 +11,9 @@ Two kinds of buttons exist in the bot:
   sub-menus, the match card and «more» panels. On Telegram they are coloured
   with Bot API 9.4's ``style`` field (blue = main action, green = buy/confirm,
   red = end/report). Bale has no colour support, so it gets plain buttons.
+* v2.12: normal-keyboard buttons are coloured on Telegram as well (Bot API
+  9.4 ``KeyboardButton.style``) — but only the few that should stand out,
+  see ``REPLY_STYLES``.
 
 Nothing here touches the database or the network — the module is pure so it
 can be unit-tested and imported from the platform layer.
@@ -35,6 +38,38 @@ _PRIMARY_EXACT = {"search", "chat_next", "chat_fun", "gh:home", "m:fun", "chat_m
                   "chat_compat", "chat_addfriend", "quick_connect", "adm_bcf_copy"}
 _PRIMARY_PARTS = ("m:recon", "frdm_", "gi:", "gh:pick:")
 
+# v2.12: more buttons coloured by purpose. These prefix rules run BEFORE the
+# generic word rules above (first match wins), so e.g. «unban» is green even
+# though it starts like a ban button. Lists/pickers (friends, years, months,
+# genders, game answers) deliberately stay plain: a keyboard where everything
+# is coloured highlights nothing.
+_PREFIX_RULES: tuple = (
+    # user side
+    ("anonr_", "primary"),            # reply to an anonymous message
+    ("anonblk_", "danger"), ("anonrep_", "danger"),   # block / report its sender
+    ("m:ra:", "success"), ("m:rd:", "danger"),        # reconnect request: accept / decline
+    ("rw:conv", "success"), ("rw:wd", "success"),     # referral wallet: convert / withdraw
+    ("gf_everyone", "primary"),       # the default «anyone» search choice
+    ("resume_signup", "primary"), ("referral", "success"), ("m:game:compat", "primary"),
+    # admin side
+    ("admban_", "success"),           # «✅ رفع» — lift a ban
+    ("adm_restore_go", "danger"), ("admadminx_", "danger"),
+    ("admdictdel_", "danger"), ("admallowdel_", "danger"),
+    ("adm_backup_now", "primary"),
+)
+
+
+def _admin_style(data: str) -> Optional[str]:
+    if data.startswith("admub_"):     # user ban menu: durations red, unban green
+        return "success" if data.endswith("_unban") else "danger"
+    if data.startswith("admuc_"):     # coin adjust: +N green, -N red
+        return "danger" if "_-" in data else "success"
+    if data.startswith("admrep_") and data.endswith(("_pban", "_tban")):
+        return "danger"
+    if data.startswith("admtkt_") and data.endswith("_reply"):
+        return "primary"
+    return None
+
 
 def auto_style(callback_data: str) -> Optional[str]:
     """Colour for a glass button, derived from what the button does."""
@@ -46,6 +81,12 @@ def auto_style(callback_data: str) -> Optional[str]:
         return None                     # navigation / like stay neutral
     if "support" in data:
         return None                     # support tickets are not purchases
+    for prefix, style in _PREFIX_RULES:
+        if data.startswith(prefix):
+            return style
+    style = _admin_style(data)
+    if style:
+        return style
     if data in _DANGER_EXACT or any(p in data for p in _DANGER_PARTS):
         return "danger"
     if data in _SUCCESS_EXACT or any(p in data for p in _SUCCESS_PARTS):
@@ -68,7 +109,13 @@ def build_markup(keyboard, *, colors: bool) -> Optional[dict]:
             for b in row:
                 label = b if isinstance(b, str) else str(b.get("text", ""))
                 if label:
-                    out_row.append({"text": label})
+                    out = {"text": label}
+                    if colors:   # Bot API 9.4: reply buttons take «style» too
+                        style = (b.get("style") if isinstance(b, dict) and "style" in b
+                                 else reply_style(label))
+                        if style in STYLES:
+                            out["style"] = style
+                    out_row.append(out)
             if out_row:
                 rows.append(out_row)
         if not rows:
@@ -107,6 +154,15 @@ _ACTIONS = {
     "btn_chat_safety": "chat_safety", "btn_chat_more": "chat_more",
     "btn_chat_compat": "chat_compat",
 }
+# v2.12: colours of the normal (bottom) keyboard. Only buttons that should
+# stand out: the main action (blue), leaving/stopping (red) and coins (green).
+# Games, friends, profile, «more», partner card… stay plain on purpose.
+REPLY_STYLES = {
+    "search": "primary", "stop_search": "danger",
+    "store": "success", "rewards": "success",
+    "chat_next": "primary", "chat_end": "danger",
+}
+
 HOME_ACTIONS = {"search", "stop_search", "gh:home", "friends_list", "profile", "store",
                 "rewards", "home_more"}
 CHAT_ACTIONS = {"chat_next", "chat_end", "chat_fun", "chat_partner", "chat_safety",
@@ -160,3 +216,8 @@ def action_for(text: str) -> Optional[str]:
 
 def all_labels() -> set:
     return set(_label_map())
+
+
+def reply_style(label: str) -> Optional[str]:
+    """Colour of a normal-keyboard button (by the action its label runs)."""
+    return REPLY_STYLES.get(action_for(label) or "")
