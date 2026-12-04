@@ -45,17 +45,47 @@ def get(platform: str, platform_user_id):
 
 
 async def strip(adp, platform: str, platform_user_id, message_id,
-                keyboard: Optional[list] = None) -> bool:
+                keyboard: Optional[list] = None, _retry: bool = False) -> bool:
     """Remove/replace the keyboard of a previously sent panel (best effort)."""
     if not adp or not message_id:
         return False
     try:
-        await adp.edit_reply_markup(platform_user_id, message_id, keyboard)
-        return True
+        res = await adp.edit_reply_markup(platform_user_id, message_id, keyboard, optional=True)
     except Exception as exc:  # too old, deleted, unsupported, network…
         log.debug("panel strip skipped (%s/%s #%s): %s", platform, platform_user_id,
                   message_id, exc)
         return False
+    if res is None and not _retry:
+        # v2.12: the chat had no spare send budget (a burst of real
+        # messages); clean up a moment later instead of competing with them.
+        _later(2.0, strip(adp, platform, platform_user_id, message_id, keyboard, _retry=True))
+        return False
+    return res is not None
+
+
+def _later(delay: float, coro) -> None:
+    """Run a cosmetic coroutine after ``delay`` seconds, outside any update scope."""
+    import asyncio
+
+    async def runner():
+        try:
+            await asyncio.sleep(delay)
+            await coro
+        except asyncio.CancelledError:
+            coro.close()
+            raise
+        except Exception:
+            log.debug("delayed panel clean-up failed", exc_info=True)
+    try:
+        task = asyncio.get_running_loop().create_task(runner())
+    except RuntimeError:
+        coro.close()
+        return
+    _DELAYED.add(task)
+    task.add_done_callback(_DELAYED.discard)
+
+
+_DELAYED: set = set()
 
 
 _PENDING: set = set()

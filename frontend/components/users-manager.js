@@ -30,6 +30,11 @@ const STATUS_OPTIONS = [
   ["temp_banned", "مسدود موقت"],
   ["perm_banned", "مسدود دائم"],
   ["new24h", "عضو جدید ۲۴ ساعت"],
+  ["new7d", "عضو جدید ۷ روز"],
+  ["new30d", "عضو جدید ۳۰ روز"],
+  ["active24h", "فعال امروز (DAU)"],
+  ["active7d", "فعال این هفته (WAU)"],
+  ["active30d", "فعال این ماه (MAU)"],
   ["incomplete", "ثبت‌نام ناقص"],
   ["blocked_bot", "ربات را بلاک کرده"],
   ["deleted", "حذف‌شده"],
@@ -887,7 +892,7 @@ export function createUsersManager(deps) {
     const navigate = Yl();
     const initial = b.useMemo(() => new URLSearchParams(location.search), []);
     const [q, setQ] = b.useState(initial.get("q") || "");
-    const [platform, setPlatform] = b.useState("all");
+    const [platform, setPlatform] = b.useState(["telegram", "bale"].includes(initial.get("platform")) ? initial.get("platform") : "all");
     const [status, setStatus] = b.useState(initial.get("status") || "all");
     const [ageGroup, setAgeGroup] = b.useState("all");
     const [gender, setGender] = b.useState("all");
@@ -913,7 +918,8 @@ export function createUsersManager(deps) {
     b.useEffect(() => {
       const p = new URLSearchParams(location.search);
       if (p.get("focus")) setOpenId(p.get("focus"));
-      if (p.get("status")) setStatus(p.get("status"));
+      if (p.get("status")) setStatus(STATUS_OPTIONS.some(([v]) => v === p.get("status")) ? p.get("status") : "all");
+      if (["telegram", "bale", "all"].includes(p.get("platform"))) setPlatform(p.get("platform"));
     }, [location.search]);
 
     const refresh = b.useCallback(() => setReloadKey((k) => k + 1), []);

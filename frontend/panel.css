@@ -2853,3 +2853,30 @@ html[data-font-scale="125"] header [class*="md:hidden"] { display: inline-flex !
 .rw-method { display: inline-block; padding: 0.05rem 0.45rem; border-radius: 999px; border: 1px solid var(--hc-border); font-size: 0.68rem; color: var(--hc-muted); }
 .rw-top { font-size: 0.78rem; line-height: 1.9; color: var(--hc-text); }
 .um-stat.tone-mint .um-stat-value { color: var(--hc-mint); }
+
+/* v2.13 — utilities used by clickable dashboard cards, the report case
+   modal and the restore drop zone (this stylesheet is static, no JIT). */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border-width: 0; }
+.bg-current { background-color: currentColor; }
+.border-current { border-color: currentColor; }
+.bg-\[\#2a1b23\] { background-color: #2a1b23; }
+.bg-\[\#5a2a3a\] { background-color: #5a2a3a; }
+.border-\[\#2f7a62\] { border-color: #2f7a62; }
+.border-\[\#4a5270\] { border-color: #4a5270; }
+.border-\[\#7a5c2a\] { border-color: #7a5c2a; }
+.border-\[\#8a3a52\] { border-color: #8a3a52; }
+.break-words { overflow-wrap: break-word; word-break: break-word; }
+.whitespace-pre-wrap { white-space: pre-wrap; }
+.font-black { font-weight: 900; }
+.h-px { height: 1px; }
+.mb-0\.5 { margin-bottom: 0.125rem; }
+.ml-1 { margin-left: 0.25rem; }
+.my-1 { margin-top: 0.25rem; margin-bottom: 0.25rem; }
+.opacity-70 { opacity: 0.7; }
+.group:hover .group-hover\:opacity-100, .group:focus-visible .group-focus-visible\:opacity-100 { opacity: 1; }
+.focus-visible\:ring-\[\#97a4fb\]\/60:focus-visible { box-shadow: 0 0 0 2px rgba(151, 164, 251, 0.6); }
+.focus-within\:ring-2:focus-within { box-shadow: 0 0 0 2px rgba(151, 164, 251, 0.6); }
+.focus-within\:ring-\[\#97a4fb\]\/45:focus-within { box-shadow: 0 0 0 2px rgba(151, 164, 251, 0.45); }
+.focus-within\:border-\[\#97a4fb\]:focus-within { border-color: #97a4fb; }
+[data-card-link] { color: inherit; text-decoration: none; }
+@media (prefers-reduced-motion: reduce) { [data-card-link] { transition: none; transform: none !important; } }

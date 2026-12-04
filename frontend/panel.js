@@ -17209,6 +17209,9 @@ const qa = {
     async resolve(e, t) {
       return Te(`/reports/${e}/resolve`, { method: "POST", body: t });
     },
+    async conversation(e) {
+      return Te(`/reports/${e}/conversation`);
+    },
   },
   Go = {
     async getAll() {
@@ -17371,8 +17374,10 @@ const qa = {
     async validateArchive(e) {
       return Te("/backups/restore/validate", { method: "POST", body: e });
     },
-    async upload(file) {
-      const body = new FormData(); body.append("file", file);
+    async upload(files) {
+      // v2.13: one archive or every part of a split archive (.partNNofMM)
+      const body = new FormData();
+      for (const f of Array.isArray(files) ? files : [files]) body.append("file", f);
       return Te("/backups/restore/validate-file", {method:"POST", body});
     },
     async executeRestore(e) {
@@ -20900,10 +20905,37 @@ function He({
   icon: r,
   tone: i = "accent",
   trend: l,
+  to: go,
+  toLabel: goLabel,
 }) {
+  // v2.13: a card with `to` is a real link to the page behind the number
+  // (keyboard + screen reader + open-in-new-tab work like any link).
+  const body = [
+    ...heBody(e, t, n, r, i, l),
+    go &&
+      u.jsxs("span", {
+        className:
+          "mt-3 flex items-center gap-1 text-[11px] font-semibold text-[#97a4fb] opacity-70 transition group-hover:opacity-100 group-focus-visible:opacity-100",
+        "aria-hidden": "true",
+        children: [goLabel || "مشاهده جزئیات", u.jsx(JL, { className: "size-3" })],
+      }),
+  ];
+  if (go)
+    return u.jsxs(gd, {
+      to: go,
+      title: goLabel || "مشاهده جزئیات",
+      "data-card-link": go,
+      className:
+        "kanar-card group block rounded-2xl p-4 text-right transition hover:-translate-y-0.5 hover:border-[#39426f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#97a4fb]/60",
+      children: body,
+    });
   return u.jsxs(Ze, {
     className: "p-4 transition-colors hover:border-[#363d52]",
-    children: [
+    children: body,
+  });
+}
+function heBody(e, t, n, r, i, l) {
+  return [
       u.jsxs("div", {
         className: "flex items-start justify-between gap-3",
         children: [
@@ -20955,8 +20987,7 @@ function He({
               }),
           ],
         }),
-    ],
-  });
+  ];
 }
 function Sr({ tabs: e, value: t, onChange: n, className: r, label: lbl, idPrefix: pfx }) {
   // v2.6: WAI-ARIA tablist with roving tabindex; arrows follow RTL reading order.
@@ -57300,6 +57331,14 @@ function gme() {
         f(!1);
       }
     };
+  // v2.13: cards open the page behind the number, keeping the platform filter
+  const cardTo = (path, status) => {
+    const q = new URLSearchParams();
+    if (status) q.set("status", status);
+    if (r !== "all") q.set("platform", r);
+    const qs = q.toString();
+    return qs ? `${path}?${qs}` : path;
+  };
   if (
     (b.useEffect(() => {
       v();
@@ -57312,7 +57351,7 @@ function gme() {
       { name: "تلگرام", value: l.telegramUsers, color: "#8fd0f5" },
       { name: "بله", value: l.baleUsers, color: "#86dcb8" },
     ],
-    w = Math.round((l.telegramUsers / (l.telegramUsers + l.baleUsers)) * 100),
+    w = l.telegramUsers + l.baleUsers > 0 ? Math.round((l.telegramUsers / (l.telegramUsers + l.baleUsers)) * 100) : 0,
     j = 100 - w;
   return u.jsxs("div", {
     className: "space-y-6",
@@ -57353,40 +57392,43 @@ function gme() {
         }),
       }),
       u.jsxs("div", {
-        className: "grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4",
+        className: "grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3",
         children: [
           u.jsx(He, {
             label: "کل کاربران ثبت‌نام‌شده",
             value: l.totalUsers,
             subtext: `ثبت‌نام جدید بازه انتخابی: +${ve(l.newRegistrations24h)}`,
-            trend: { text: "+۸.۴٪ ماهانه", positive: !0 },
             icon: u.jsx(Pp, { className: "size-5" }),
             tone: "accent",
+            to: cardTo("/users"),
+            toLabel: "فهرست کاربران",
           }),
           u.jsx(He, {
             label: "ثبت‌نام ناقص",
             value: l.incompleteSignups || 0,
             subtext: "کاربرانی که ثبت‌نام را کامل نکرده‌اند (بدون تاریخ تولد)",
-            trend: { text: "دسته‌بندی جدید", positive: !1 },
             icon: u.jsx(Pp, { className: "size-5" }),
             tone: "sky",
+            to: cardTo("/users", "incomplete"),
+            toLabel: "دیدن این کاربران",
           }),
           u.jsx(He, {
-            label: "قیف ثبت‌نام",
-            value: l.signupFunnel ? l.signupFunnel.completedPct || 0 : 0,
+            label: "قیف ثبت‌نام (درصد تکمیل)",
+            value: `${ve(l.signupFunnel ? l.signupFunnel.completedPct || 0 : 0)}٪`,
             subtext: l.signupFunnel
               ? "شروع " +
-                l.signupFunnel.started +
+                ve(l.signupFunnel.started) +
                 " ← قوانین " +
-                l.signupFunnel.acceptedRules +
+                ve(l.signupFunnel.acceptedRules) +
                 " ← تولد " +
-                l.signupFunnel.birthdateSet +
+                ve(l.signupFunnel.birthdateSet) +
                 " ← کامل " +
-                l.signupFunnel.completed
+                ve(l.signupFunnel.completed)
               : "—",
-            trend: { text: "درصد تکمیل ثبت‌نام", positive: !0 },
             icon: u.jsx(Pp, { className: "size-5" }),
-            tone: "violet",
+            tone: "lavender",
+            to: cardTo("/users", "incomplete"),
+            toLabel: "ریزش‌های قیف",
           }),
           u.jsx(He, {
             label: "کاربران آنلاین و صف جستجو",
@@ -57395,14 +57437,17 @@ function gme() {
             trend: { text: "زنده", positive: !0 },
             icon: u.jsx(ZL, { className: "size-5" }),
             tone: "mint",
+            to: cardTo("/users", "online"),
+            toLabel: "کاربران آنلاین",
           }),
           u.jsx(He, {
             label: "چت‌های فعال هم‌اکنون",
             value: l.activeChats,
             subtext: `${ve(l.chatsPerHour)} چت/ساعت · ${ve(l.messagesPerHour)} پیام/ساعت`,
-            trend: { text: "+۱۲٪ نسبت به دیروز", positive: !0 },
             icon: u.jsx(Vs, { className: "size-5" }),
             tone: "sky",
+            to: "/chats",
+            toLabel: "نظارت بر چت‌ها",
           }),
           u.jsx(He, {
             label: "گزارش‌های در انتظار بررسی",
@@ -57414,6 +57459,8 @@ function gme() {
             },
             icon: u.jsx(Ed, { className: "size-5" }),
             tone: "rose",
+            to: "/reports",
+            toLabel: "رسیدگی به گزارش‌ها",
           }),
         ],
       }),
@@ -57426,29 +57473,36 @@ function gme() {
             subtext: `هفتگی: ${ve(l.wau)} · ماهانه: ${ve(l.mau)}`,
             icon: u.jsx(Tp, { className: "size-5" }),
             tone: "lavender",
+            to: cardTo("/users", "active24h"),
+            toLabel: "فعال‌های امروز",
           }),
           u.jsx(He, {
             label: "ثبت‌نام‌های جدید",
             value: l.newRegistrations24h,
-            subtext: "نرخ تبدیل دعوت دوستان: ۲۴.۶٪",
-            trend: { text: "+۶.۱٪", positive: !0 },
+            subtext: `در ${t === "24h" ? "۲۴ ساعت" : t === "30d" ? "۳۰ روز" : "۷ روز"} گذشته`,
             icon: u.jsx(tB, { className: "size-5" }),
             tone: "mint",
+            to: cardTo("/users", t === "24h" ? "new24h" : t === "30d" ? "new30d" : "new7d"),
+            toLabel: "اعضای جدید",
           }),
           u.jsx(He, {
             label: "درآمد ۳۰ روزه (بله + تلگرام)",
             value: H0(l.revenueToman30d),
             subtext: `تلگرام استارز: ${F0(l.revenueStars30d)}`,
-            trend: { text: "+۱۴.۲٪", positive: !0 },
             icon: u.jsx(JT, { className: "size-5" }),
             tone: "amber",
+            to: "/payments",
+            toLabel: "پرداخت‌ها",
           }),
           u.jsx(He, {
             label: "گردش سکه (صادرشده / مصرف‌شده)",
             value: ve(l.coinsIssued30d),
-            subtext: `مصرف‌شده: ${ve(l.coinsSpent30d)} سکه (نرخ مصرف ۸۷٪)`,
+            subtext: `مصرف‌شده: ${ve(l.coinsSpent30d)} سکه` +
+              (l.coinsIssued30d > 0 ? ` (نرخ مصرف ${ve(Math.round((l.coinsSpent30d / l.coinsIssued30d) * 100))}٪)` : ""),
             icon: u.jsx(Cs, { className: "size-5" }),
             tone: "accent",
+            to: "/economy",
+            toLabel: "اقتصاد سکه",
           }),
         ],
       }),
@@ -58456,6 +58510,185 @@ function xme() {
           ],
         });
 }
+// v2.13: report case — summary, the conversation behind it, and the
+// decision as large radio cards (default «رد گزارش»; arrow keys move between
+// options, Enter submits from the note field via the footer button).
+const REPORT_ACTIONS = [
+  { value: "dismiss", title: "رد گزارش", desc: "تخلفی محرز نشد؛ برای کاربر اتفاقی نمی‌افتد.", tone: "mint", cta: "رد گزارش", variant: "primary" },
+  { value: "warn", title: "اخطار رسمی", desc: "پیام اخطار برای کاربر فرستاده و در سابقه ثبت می‌شود.", tone: "amber", cta: "ارسال اخطار", variant: "primary" },
+  { value: "temp_ban_24h", title: "مسدودیت ۲۴ ساعته", desc: "چت فعال پایان می‌یابد و ۲۴ ساعت بعد خودکار رفع می‌شود.", tone: "rose", cta: "مسدودسازی ۲۴ ساعته", variant: "danger" },
+  { value: "perm_ban", title: "مسدودیت دائم", desc: "تا رفع دستی؛ کاربر امکان اعتراض دارد.", tone: "rose", cta: "مسدودسازی دائم", variant: "danger" },
+];
+const REPORT_TONE = {
+  mint: "border-[#2f7a62] bg-[#16302a] text-[#86dcb8]",
+  amber: "border-[#7a5c2a] bg-[#33291a] text-[#f1c27a]",
+  rose: "border-[#8a3a52] bg-[#35202a] text-[#f5a3bb]",
+};
+const MEDIA_LABEL = {
+  photo: "🖼 عکس", voice: "🎤 ویس", video: "🎬 ویدیو", animation: "🎞 گیف", sticker: "🙂 استیکر",
+  document: "📄 فایل", audio: "🎵 صوت", video_note: "⭕ ویدیو مسیج", location: "📍 موقعیت", contact: "👤 مخاطب",
+};
+function ReportConversation({ report, conv, state, onRetry, openChats }) {
+  const boxRef = b.useRef(null);
+  b.useEffect(() => {
+    if (state === "ready" && boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;
+  }, [state, conv]);
+  const head = u.jsxs("div", {
+    className: "flex items-center justify-between gap-2",
+    children: [
+      u.jsx("p", { className: "text-xs font-bold text-[#c4cad9]", children: "گفتگوی مرتبط" }),
+      u.jsx(Ae, { size: "xs", variant: "ghost", onClick: openChats, children: "نظارت چت‌ها" }),
+    ],
+  });
+  let body;
+  if (state === "loading" || state === "idle")
+    body = u.jsx("p", { className: "py-6 text-center text-xs text-[#949db3]", role: "status", children: "در حال بارگذاری گفتگو…" });
+  else if (state === "error")
+    body = u.jsxs("div", {
+      className: "space-y-2 py-4 text-center text-xs text-[#f5a3bb]",
+      role: "alert",
+      children: [
+        u.jsx("p", { children: (conv && conv.error) || "دریافت گفتگو ناموفق بود." }),
+        u.jsx(Ae, { size: "xs", variant: "secondary", onClick: onRetry, children: "تلاش دوباره" }),
+      ],
+    });
+  else if (!conv.available)
+    body = u.jsx("p", { className: "py-6 text-center text-xs text-[#949db3]", children: conv.note || "گفتگویی برای این گزارش ثبت نشده است." });
+  else if (!conv.messages.length)
+    body = u.jsx("p", { className: "py-6 text-center text-xs text-[#949db3]", children: "پیامی پیش از ثبت گزارش رد و بدل نشده است." });
+  else {
+    const names = Object.fromEntries((conv.participants || []).map((p) => [p.userId, p.displayName]));
+    const reportedAt = conv.reportedAt ? new Date(conv.reportedAt).getTime() : null;
+    let markerShown = !reportedAt;
+    const items = [];
+    conv.messages.forEach((m) => {
+      if (!markerShown && new Date(m.sentAt).getTime() > reportedAt) {
+        markerShown = !0;
+        items.push(u.jsx("li", { className: "my-1 flex items-center gap-2 text-[10px] font-bold text-[#f5a3bb]", children: [
+          u.jsx("span", { className: "h-px flex-1 bg-[#5a2a3a]" }, "a"), "🚩 زمان ثبت گزارش", u.jsx("span", { className: "h-px flex-1 bg-[#5a2a3a]" }, "b")] }, "marker"));
+      }
+      const bad = m.senderId === conv.reportedId;
+      items.push(u.jsxs("li", {
+        className: Gt("flex flex-col", bad ? "items-start" : "items-end"),
+        children: [
+          u.jsxs("span", { className: "mb-0.5 text-[10px] text-[#687189]", children: [
+            names[m.senderId] || "?", " · ", bad ? "گزارش‌شده" : "گزارش‌دهنده", " · ", tt(m.sentAt)] }),
+          u.jsxs("div", {
+            className: Gt(
+              "max-w-[85%] whitespace-pre-wrap break-words rounded-xl border px-3 py-2 text-xs leading-6",
+              bad ? "border-[#5a2a3a] bg-[#2a1b23] text-[#ffd2df]" : "border-[#2a3042] bg-[#1e2230] text-[#e7eaf3]",
+            ),
+            children: [
+              m.type !== "text" && u.jsxs("span", { className: "ml-1 font-semibold text-[#aeb8ff]", children: [
+                MEDIA_LABEL[m.type] || m.type, m.mediaMeta && m.mediaMeta.fileSizeKb ? ` (${ve(m.mediaMeta.fileSizeKb)} KB)` : ""] }),
+              m.text,
+              m.flagged && u.jsx(fe, { tone: "rose", className: "mr-1", children: `فیلتر: ${m.flagReason || "—"}` }),
+            ],
+          }),
+        ],
+      }, m.id));
+    });
+    if (!markerShown)
+      items.push(u.jsx("li", { className: "mt-1 text-center text-[10px] font-bold text-[#f5a3bb]", children: "🚩 گزارش پس از این پیام‌ها ثبت شد" }, "marker"));
+    body = u.jsxs(u.Fragment, { children: [
+      conv.hasMore && u.jsx("p", { className: "mb-2 text-center text-[10px] text-[#687189]", children: "فقط پیام‌های پایانی تا لحظهٔ گزارش نمایش داده می‌شود." }),
+      u.jsx("ul", { className: "space-y-2", children: items }),
+    ] });
+  }
+  return u.jsxs("section", {
+    className: "space-y-2",
+    "aria-label": "گفتگوی مرتبط با گزارش",
+    children: [
+      head,
+      u.jsx("div", {
+        ref: boxRef,
+        tabIndex: 0,
+        role: "log",
+        "aria-label": "متن گفتگو",
+        className: "max-h-72 overflow-y-auto rounded-xl border border-[#2a3042] bg-[#12141c] p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#97a4fb]/45",
+        children: body,
+      }),
+    ],
+  });
+}
+function ReportCaseModal({ report: v, onClose, action, setAction, note, setNote, busy, onSubmit, conv, convState, onRetry, canResolve, openChats }) {
+  const open = !!v;
+  const pending = v && (v.status === "pending" || v.status === "under_review");
+  const decide = pending && canResolve;
+  const chosen = REPORT_ACTIONS.find((a) => a.value === action) || REPORT_ACTIONS[0];
+  const row = (label, value) =>
+    u.jsxs("div", { className: "flex items-center justify-between gap-2", children: [
+      u.jsx("span", { className: "text-[#949db3]", children: label }), value] });
+  return u.jsx(xr, {
+    open,
+    onClose,
+    size: "xl",
+    title: v ? (decide ? `رسیدگی به گزارش ${v.id}` : `جزئیات گزارش ${v.id}`) : "",
+    description: decide ? "گفتگو را ببینید و تصمیم بگیرید؛ نتیجه در سابقه کاربر و گزارش ممیزی ثبت می‌شود." : void 0,
+    footer: u.jsxs(u.Fragment, { children: [
+      u.jsx(Ae, { variant: "ghost", onClick: onClose, children: decide ? "انصراف" : "بستن" }),
+      decide && u.jsx(Ae, { variant: chosen.variant, loading: busy, onClick: onSubmit, children: chosen.cta }),
+    ] }),
+    children: v && u.jsxs("div", {
+      className: "grid grid-cols-1 gap-5 lg:grid-cols-2",
+      children: [
+        u.jsxs("div", { className: "space-y-4", children: [
+          u.jsxs("div", {
+            className: "rounded-xl border border-[#2a3042] bg-[#161925] p-3.5 text-xs space-y-2",
+            children: [
+              row("کاربر گزارش‌شده:", u.jsxs("span", { className: "font-bold text-[#f5a3bb]", children: [v.reported.displayName, " (", v.reported.publicId, ")"] })),
+              row("گزارش‌دهنده:", u.jsxs("span", { className: "font-semibold text-[#e7eaf3]", children: [v.reporter.displayName, " (", v.reporter.publicId, ")"] })),
+              row("دلیل:", u.jsx(fe, { tone: "amber", children: fx[v.reason] || v.reason })),
+              row("گزارش یکتا در ۲۴ ساعت:", u.jsxs(fe, { tone: v.reported.uniqueReports24h >= 3 ? "rose" : "amber", children: [ve(v.reported.uniqueReports24h), " مورد"] })),
+              row("سوابق مسدودیت قبلی:", u.jsxs("span", { className: "font-bold text-[#e7eaf3]", children: [ve(v.reported.previousViolations), " مورد"] })),
+              v.details && u.jsxs("div", { className: "border-t border-[#2a3042] pt-2", children: [
+                u.jsx("p", { className: "text-[#949db3]", children: "شرح گزارش:" }),
+                u.jsx("p", { className: "mt-1 leading-6 text-[#e7eaf3]", children: v.details }),
+              ] }),
+              !pending && row("نتیجه:", u.jsxs("span", { className: "text-[#e7eaf3]", children: [
+                v.status === "dismissed" ? "رد شده" : "اقدام اعمال شد", v.resolvedBy ? ` · ${v.resolvedBy}` : "", v.resolvedAt ? ` · ${tt(v.resolvedAt)}` : ""] })),
+            ],
+          }),
+          decide && u.jsxs("fieldset", { className: "space-y-2", children: [
+            u.jsx("legend", { className: "mb-2 text-xs font-bold text-[#c4cad9]", children: "تصمیم نظارتی" }),
+            u.jsx("div", {
+              className: "grid grid-cols-1 gap-2 sm:grid-cols-2",
+              children: REPORT_ACTIONS.map((a) => {
+                const on = action === a.value;
+                return u.jsxs("label", {
+                  className: Gt(
+                    "flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition focus-within:ring-2 focus-within:ring-[#97a4fb]/60",
+                    on ? REPORT_TONE[a.tone] : "border-[#2a3042] bg-[#161925] text-[#c4cad9] hover:border-[#363d52]",
+                  ),
+                  children: [
+                    u.jsx("input", { type: "radio", name: "report-action", value: a.value, checked: on, onChange: () => setAction(a.value), className: "sr-only" }),
+                    u.jsx("span", {
+                      "aria-hidden": "true",
+                      className: Gt("mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border-2 text-[11px] font-black", on ? "border-current bg-current" : "border-[#4a5270]"),
+                      children: on && u.jsx("span", { className: "text-[#12141c]", children: "✓" }),
+                    }),
+                    u.jsxs("span", { className: "min-w-0", children: [
+                      u.jsx("span", { className: "block text-xs font-bold", children: a.title }),
+                      u.jsx("span", { className: "mt-0.5 block text-[11px] leading-5 text-[#949db3]", children: a.desc }),
+                    ] }),
+                  ],
+                }, a.value);
+              }),
+            }),
+          ] }),
+          decide && u.jsx(Ms, {
+            label: "یادداشت ناظر (اختیاری، در ممیزی ثبت می‌شود)",
+            rows: 2,
+            placeholder: "مثلاً: پیام‌های توهین‌آمیز در دقیقهٔ آخر گفتگو",
+            value: note,
+            onChange: (O) => setNote(O.target.value),
+          }),
+        ] }),
+        u.jsx(ReportConversation, { report: v, conv, state: convState, onRetry, openChats }),
+      ],
+    }),
+  });
+}
 function wme() {
   const { hasPermission: e } = Bt(),
     t = ln(),
@@ -58465,9 +58698,11 @@ function wme() {
     [d, f] = b.useState("all"),
     [h, p] = b.useState("all"),
     [v, g] = b.useState(null),
-    [w, j] = b.useState("temp_ban_24h"),
+    [w, j] = b.useState("dismiss"),
     [S, _] = b.useState(""),
     [A, E] = b.useState(!1),
+    [conv, setConv] = b.useState(null),
+    [convState, setConvState] = b.useState("idle"),
     k = async () => {
       o(!0);
       try {
@@ -58475,6 +58710,23 @@ function wme() {
       } finally {
         o(!1);
       }
+    },
+    // v2.13: «رسیدگی» opens the case WITH its conversation; the safe
+    // default decision is «رد گزارش».
+    loadConv = async (rep) => {
+      setConv(null);
+      setConvState("loading");
+      try {
+        setConv(await ax.conversation(rep.id));
+        setConvState("ready");
+      } catch (err) {
+        setConv({ error: err instanceof Error ? err.message : "" });
+        setConvState("error");
+      }
+    },
+    openCase = (rep) => {
+      (g(rep), j("dismiss"), _(""));
+      loadConv(rep);
     };
   b.useEffect(() => {
     k();
@@ -58498,10 +58750,15 @@ function wme() {
             action: w,
             note: S.trim() || "بررسی توسط ناظر انجام شد.",
           });
-          (i(($) => $.map((F) => (F.id === O.id ? O : F))),
+          (i(($) => $.map((F) => (F.id === v.id ? { ...F, status: O.status, resolvedBy: O.resolvedBy, resolvedAt: O.resolvedAt } : F))),
             g(null),
             _(""),
-            t.success(`تصمیم نظارتی برای ${O.id} ثبت شد`));
+            t.success(
+              w === "dismiss" ? `گزارش ${v.id} رد شد` : `تصمیم نظارتی برای گزارش ${v.id} ثبت شد`,
+              w === "warn" && O.warningDelivered === !1 ? "تصمیم ثبت شد اما پیام اخطار به کاربر نرسید." : void 0,
+            ));
+        } catch (err) {
+          t.error("ثبت تصمیم ناموفق بود", err instanceof Error ? err.message : "");
         } finally {
           E(!1);
         }
@@ -58612,19 +58869,22 @@ function wme() {
         key: "chat",
         header: "چت مرتبط",
         render: (O) =>
-          u.jsxs(Ae, {
-            size: "xs",
-            variant: "ghost",
-            onClick: () => n("/chats"),
-            children: [
-              u.jsx("span", {
-                className: "font-mono",
-                dir: "ltr",
-                children: O.chatId,
-              }),
-              u.jsx(OL, { className: "size-3" }),
-            ],
-          }),
+          O.chatId && O.chatId !== "None"
+            ? u.jsxs(Ae, {
+                size: "xs",
+                variant: "ghost",
+                "aria-label": `نمایش گفتگوی ${O.chatId}`,
+                onClick: () => openCase(O),
+                children: [
+                  u.jsx("span", {
+                    className: "font-mono",
+                    dir: "ltr",
+                    children: O.chatId,
+                  }),
+                  u.jsx(OL, { className: "size-3" }),
+                ],
+              })
+            : u.jsx("span", { className: "text-[11px] text-[#687189]", children: "پیام ناشناس" }),
       },
       {
         key: "status",
@@ -58654,9 +58914,7 @@ function wme() {
                   O.status === "pending" || O.status === "under_review"
                     ? "primary"
                     : "secondary",
-                onClick: () => {
-                  (g(O), j("temp_ban_24h"));
-                },
+                onClick: () => openCase(O),
                 children: [
                   u.jsx(zL, { className: "size-3.5" }),
                   O.status === "pending" || O.status === "under_review"
@@ -58804,134 +59062,20 @@ function wme() {
               ],
             }),
             u.jsx(Rr, { data: M, columns: T }),
-            u.jsx(xr, {
-              open: !!v,
+            u.jsx(ReportCaseModal, {
+              report: v,
               onClose: () => g(null),
-              title: v ? `رسیدگی به پرونده ${v.id}` : "",
-              description:
-                "نتیجه تصمیم شما مستقیماً در سابقه کاربر و گزارش ممیزی ثبت خواهد شد.",
-              footer: u.jsxs(u.Fragment, {
-                children: [
-                  u.jsx(Ae, {
-                    variant: "ghost",
-                    onClick: () => g(null),
-                    children: "انصراف",
-                  }),
-                  u.jsx(Ae, {
-                    variant: "primary",
-                    loading: A,
-                    onClick: z,
-                    children: "ثبت تصمیم نظارتی",
-                  }),
-                ],
-              }),
-              children:
-                v &&
-                u.jsxs("div", {
-                  className: "space-y-4",
-                  children: [
-                    u.jsxs("div", {
-                      className:
-                        "rounded-xl border border-[#2a3042] bg-[#161925] p-3.5 text-xs space-y-2",
-                      children: [
-                        u.jsxs("div", {
-                          className: "flex items-center justify-between",
-                          children: [
-                            u.jsx("span", {
-                              className: "text-[#949db3]",
-                              children: "کاربر گزارش‌شده:",
-                            }),
-                            u.jsxs("span", {
-                              className: "font-bold text-[#f5a3bb]",
-                              children: [
-                                v.reported.displayName,
-                                " (",
-                                v.reported.publicId,
-                                ")",
-                              ],
-                            }),
-                          ],
-                        }),
-                        u.jsxs("div", {
-                          className: "flex items-center justify-between",
-                          children: [
-                            u.jsx("span", {
-                              className: "text-[#949db3]",
-                              children: "تعداد گزارش یکتا در ۲۴ ساعت:",
-                            }),
-                            u.jsxs(fe, {
-                              tone: "amber",
-                              children: [
-                                ve(v.reported.uniqueReports24h),
-                                " مورد",
-                              ],
-                            }),
-                          ],
-                        }),
-                        u.jsxs("div", {
-                          className: "flex items-center justify-between",
-                          children: [
-                            u.jsx("span", {
-                              className: "text-[#949db3]",
-                              children: "سوابق تخلف قبلی:",
-                            }),
-                            u.jsxs("span", {
-                              className: "font-bold text-[#e7eaf3]",
-                              children: [
-                                ve(v.reported.previousViolations),
-                                " مورد",
-                              ],
-                            }),
-                          ],
-                        }),
-                        u.jsxs("div", {
-                          className: "border-t border-[#2a3042] pt-2",
-                          children: [
-                            u.jsx("p", {
-                              className: "text-[#949db3]",
-                              children: "شرح گزارش:",
-                            }),
-                            u.jsx("p", {
-                              className: "mt-1 leading-6 text-[#e7eaf3]",
-                              children: v.details,
-                            }),
-                          ],
-                        }),
-                      ],
-                    }),
-                    u.jsxs(Xt, {
-                      label: "اقدام نظارتی",
-                      value: w,
-                      onChange: (O) => j(O.target.value),
-                      children: [
-                        u.jsx("option", {
-                          value: "warn",
-                          children: "ارسال اخطار رسمی به کاربر",
-                        }),
-                        u.jsx("option", {
-                          value: "temp_ban_24h",
-                          children: "مسدودیت موقت ۲۴ ساعته",
-                        }),
-                        u.jsx("option", {
-                          value: "perm_ban",
-                          children: "مسدودیت دائم (دارای امکان اعتراض)",
-                        }),
-                        u.jsx("option", {
-                          value: "dismiss",
-                          children: "رد گزارش (تخلفی محرز نشد)",
-                        }),
-                      ],
-                    }),
-                    u.jsx(Ms, {
-                      label: "یادداشت ناظر (ثبت در ممیزی)",
-                      rows: 3,
-                      placeholder:
-                        "توضیح مختصر درباره مستندات بررسی‌شده در مکالمه...",
-                      value: S,
-                      onChange: (O) => _(O.target.value),
-                    }),
-                  ],
-                }),
+              action: w,
+              setAction: j,
+              note: S,
+              setNote: _,
+              busy: A,
+              onSubmit: z,
+              conv: conv,
+              convState: convState,
+              onRetry: () => v && loadConv(v),
+              canResolve: e("reports.resolve"),
+              openChats: () => n("/chats"),
             }),
           ],
         })
@@ -63715,6 +63859,12 @@ function $me() {
     ],
   });
 }
+// v2.13: small archives showed as «0 MB»
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024 * 1024) return `${ve(Math.max(1, Math.round(n / 1024)))} KB`;
+  return `${ve(Number((n / (1024 * 1024)).toFixed(1)))} MB`;
+}
 function Lme() {
   const { hasPermission: e, isOwner: t } = Bt(),
     n = ln(),
@@ -63741,7 +63891,8 @@ function Lme() {
       .then((te) => {
         (o(te.backups), f(te.settings));
         const ke = te.backups.find((ce) => ce.status === "success");
-        ke && _(ke.id);
+        // v2.13: nothing on the server yet → start on «upload» (not an empty list)
+        ke ? _(ke.id) : j("upload");
       })
       .finally(() => p(!1));
   }, []);
@@ -63760,10 +63911,13 @@ function Lme() {
     we = async () => {
       (M(!0), C(null), J(null));
       try {
-        const te = w === "existing" ? await Zo.validateArchive({backupId:S}) : await Zo.upload(A.file);
+        const te = w === "existing" ? await Zo.validateArchive({backupId:S}) : await Zo.upload(A.files);
         C(te);
         if(te.valid && te.verified !== false) n.success("فایل بررسی شد؛ پیش از بازیابی هشدارها را بخوانید.");
         else n.warning((te.warnings || ["فایل معتبر نیست"]).join(" · "));
+      } catch (te) {
+        // v2.13: failures used to be silent (no toast, button just stopped spinning)
+        n.error("بررسی فایل پشتیبان ناموفق بود", te instanceof Error ? te.message : "");
       } finally {
         M(!1);
       }
@@ -63793,7 +63947,7 @@ function Lme() {
           password: U,
         });
         (R(100),
-          K("عملیات بازیابی با موفقیت پایان یافت."),
+          K(ke.status === "succeeded" ? "عملیات بازیابی با موفقیت پایان یافت." : (ke.message || "بازیابی انجام نشد؛ داده‌های قبلی حفظ شدند.")),
           je(ke.maintenanceEnabled),
           J(ke),
           F(""),
@@ -64130,7 +64284,7 @@ function Lme() {
                           })
                         : u.jsxs("label", {
                             className:
-                              "flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#363d52] bg-[#161925] p-6 text-center transition hover:border-[#97a4fb]",
+                              "flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#363d52] bg-[#161925] p-6 text-center transition hover:border-[#97a4fb] focus-within:border-[#97a4fb] focus-within:ring-2 focus-within:ring-[#97a4fb]/45",
                             children: [
                               u.jsx(_L, { className: "size-8 text-[#97a4fb]" }),
                               u.jsx("p", {
@@ -64138,29 +64292,26 @@ function Lme() {
                                   "mt-2 text-xs font-bold text-[#e7eaf3]",
                                 children: A
                                   ? A.name
-                                  : "فایل آرشیو رمزنگاری‌شده (.tar.zst.enc) را انتخاب کنید",
+                                  : "فایل پشتیبان (.json.gz.enc) را انتخاب کنید — برای آرشیو چندبخشی همهٔ بخش‌ها را با هم",
                               }),
                               u.jsx("p", {
                                 className: "mt-1 text-[11px] text-[#949db3]",
                                 children: A
-                                  ? `حجم فایل: ${ve(A.sizeMb)} مگابایت`
+                                  ? `حجم فایل: ${fmtBytes(A.bytes)}`
                                   : "رمزگشایی منحصراً توسط کلید امن سمت سرور انجام می‌شود",
                               }),
                               u.jsx("input", {
                                 type: "file",
-                                className: "hidden",
-                                accept: ".enc,.gz",
+                                className: "sr-only",
+                                multiple: !0,
+                                "aria-label": "انتخاب فایل یا بخش‌های پشتیبان",
                                 onChange: (te) => {
-                                  const ke = te.target.files?.[0];
-                                  ke &&
+                                  const ke = [...(te.target.files || [])];
+                                  ke.length &&
                                     (E({
-                                      file: ke,
-                                      name: ke.name,
-                                      sizeMb: Number(
-                                        (
-                                          ke.size / (1024 * 1024) || 0
-                                        ).toFixed(1),
-                                      ),
+                                      files: ke,
+                                      name: ke.length > 1 ? `${ve(ke.length)} بخش: ${ke.map((f) => f.name).sort().join("، ")}` : ke[0].name,
+                                      bytes: ke.reduce((sum, f) => sum + f.size, 0),
                                     }),
                                     C(null));
                                 },
@@ -64208,7 +64359,7 @@ function Lme() {
                                   w === "existing"
                                     ? `${ve(ht?.sizeMb || 0)} MB`
                                     : A
-                                      ? `${ve(A.sizeMb)} MB`
+                                      ? fmtBytes(A.bytes)
                                       : "—",
                               }),
                             ],
@@ -64251,15 +64402,20 @@ function Lme() {
                           className: "grid grid-cols-1 gap-3 md:grid-cols-2",
                           children: [
                             u.jsxs("div", {
-                              className:
-                                "rounded-2xl border border-[#1f4a3d] bg-[#16302a]/45 p-4 text-xs space-y-1.5",
+                              className: Gt(
+                                "rounded-2xl border p-4 text-xs space-y-1.5",
+                                z.valid ? "border-[#1f4a3d] bg-[#16302a]/45" : "border-[#5a2a3a] bg-[#2a1b23]",
+                              ),
+                              role: z.valid ? void 0 : "alert",
                               children: [
                                 u.jsxs("p", {
-                                  className:
-                                    "flex items-center gap-2 font-bold text-[#86dcb8]",
+                                  className: Gt(
+                                    "flex items-center gap-2 font-bold",
+                                    z.valid ? "text-[#86dcb8]" : "text-[#f5a3bb]",
+                                  ),
                                   children: [
-                                    u.jsx(Xr, { className: "size-4" }),
-                                    z.valid ? "۳. آرشیو معتبر؛ هش فایل محاسبه شد" : "۳. آرشیو نامعتبر یا نیازمند دریافت فایل",
+                                    z.valid ? u.jsx(Xr, { className: "size-4" }) : u.jsx(FL, { className: "size-4" }),
+                                    z.valid ? "۳. آرشیو معتبر؛ هش فایل محاسبه شد" : "۳. این آرشیو قابل بازیابی نیست — هشدار زیر را ببینید",
                                   ],
                                 }),
                                 u.jsxs("p", {

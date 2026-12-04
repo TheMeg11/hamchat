@@ -196,9 +196,9 @@ async def rescue_incomplete_signups() -> dict:
                 targets.append(u)
             if len(targets) >= budget:
                 break
+        outbox = []
         for u in targets:
             key = f"rescue_reminder_{min(u.reminder_stage + 1, 3)}"
-            text = tr(u.language, key)
             s.add(db.AdminNotification(  # panel trace of rescue activity
                 title=f"یادآوری ثبت‌نام ← {u.public_id}",
                 body=f"مرحله {u.reminder_stage + 1} ارسال شد.", severity="info",
@@ -207,18 +207,23 @@ async def rescue_incomplete_signups() -> dict:
             u.last_reminder_at = utcnow()
             used += 1
             sent += 1
-            adp = bot_mod.adapter(u.platform)
-            if adp:
-                try:
-                    await adp.send_message(
-                        u.platform_user_id, text,
-                        keyboard=[[{"text": tr(u.language, "btn_search"),
-                                    "callback_data": "resume_signup"}]])
-                except PlatformError as exc:
-                    if await mark_bot_blocked(u.id, u.platform, str(exc)):
-                        skipped += 1
-                    log.warning("rescue send failed %s: %s", u.public_id, exc)
+            outbox.append((u.id, u.platform, u.platform_user_id, u.public_id, u.language, key))
         await service.set_setting(s, "_rescue_counter", {"day": day, "count": used})
+    # v2.12: send AFTER the commit — the old loop kept up to 15 user rows
+    # locked during the sends, and mark_bot_blocked (its own transaction on
+    # the same row) then waited for the outer lock until lock_timeout.
+    for uid, platform, pid, public_id, lang, key in outbox:
+        adp = bot_mod.adapter(platform)
+        if not adp:
+            continue
+        try:
+            await adp.send_message(
+                pid, tr(lang, key), bulk=True,
+                keyboard=[[{"text": tr(lang, "btn_search"), "callback_data": "resume_signup"}]])
+        except PlatformError as exc:
+            if await mark_bot_blocked(uid, platform, str(exc)):
+                skipped += 1
+            log.warning("rescue send failed %s: %s", public_id, exc)
     if sent:
         log.info("rescue reminders sent: %d (skipped %d)", sent, skipped)
     return {"sent": sent, "skipped": skipped}
@@ -232,6 +237,7 @@ async def notify_stale_queue_waiters() -> int:
     from .i18n import tr
     n = 0
     cutoff = utcnow() - timedelta(seconds=60)
+    outbox = []
     async with db.session_scope() as s:
         eco = await service.get_setting(s, "economy")
         rows = (await s.execute(
@@ -241,21 +247,22 @@ async def notify_stale_queue_waiters() -> int:
         for e in rows:
             u = await s.get(User, e.user_id)
             e.notified_at = utcnow()
-            if not u or u.status != "active":
-                continue
-            adp = bot_mod.adapter(u.platform)
-            if not adp:
-                continue
-            try:
-                await adp.send_message(
-                    u.platform_user_id,
-                    tr(u.language, "search_still_waiting",
-                       coins=eco["referralRewardPerParty"]),
-                    keyboard=[[{"text": tr(u.language, "btn_stop_search"),
-                                "callback_data": "stop_search"}]])
-                n += 1
-            except PlatformError as exc:
-                log.warning("queue-wait notify failed %s: %s", u.public_id, exc)
+            if u and u.status == "active":
+                outbox.append((u.platform, u.platform_user_id, u.public_id, u.language))
+        coins = eco["referralRewardPerParty"]
+    # v2.12: queue rows are committed BEFORE sending — holding them locked
+    # during up to 20 sends blocked the matcher (it deletes matched rows).
+    for platform, pid, public_id, lang in outbox:
+        adp = bot_mod.adapter(platform)
+        if not adp:
+            continue
+        try:
+            await adp.send_message(
+                pid, tr(lang, "search_still_waiting", coins=coins),
+                keyboard=[[{"text": tr(lang, "btn_stop_search"), "callback_data": "stop_search"}]])
+            n += 1
+        except PlatformError as exc:
+            log.warning("queue-wait notify failed %s: %s", public_id, exc)
     if n:
         log.info("queue-wait nudges sent: %d", n)
     return n

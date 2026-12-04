@@ -28,18 +28,29 @@ def cleanup():
             _remove(token)
 
 
+async def _close_all(files):
+    for f in files:
+        try:
+            await f.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 async def store(file, sid):
+    """Store one upload — or several parts of a split archive (a list, in
+    order) concatenated into one file."""
+    files = list(file) if isinstance(file, (list, tuple)) else [file]
     cleanup()
     # Reserve before awaiting the first read: concurrent uploads count too.
     if sid in _receiving_sids:
-        await file.close()
+        await _close_all(files)
         raise ValueError("UPLOAD_IN_PROGRESS")
     # At most one pending archive per session, four across this process.
     for token, entry in list(_uploads.items()):
         if entry["sid"] == sid:
             _remove(token)
     if len(_uploads) + len(_receiving) >= 4:
-        await file.close()
+        await _close_all(files)
         raise ValueError("TOO_MANY_UPLOADS")
     fd, path = tempfile.mkstemp(prefix="hamchat-restore-")
     os.chmod(path, 0o600)
@@ -49,11 +60,12 @@ async def store(file, sid):
     _receiving_sids.add(sid)
     try:
         with os.fdopen(fd, "wb") as out:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > settings.restore_max_bytes:
-                    raise ValueError("TOO_LARGE")
-                out.write(chunk)
+            for one in files:
+                while chunk := await one.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > settings.restore_max_bytes:
+                        raise ValueError("TOO_LARGE")
+                    out.write(chunk)
         _uploads[token] = {"sid": sid, "path": path, "expires": time.monotonic() + 600}
         return token, Path(path).read_bytes()
     except BaseException:
@@ -62,7 +74,37 @@ async def store(file, sid):
     finally:
         _receiving.discard(token)
         _receiving_sids.discard(sid)
-        await file.close()
+        await _close_all(files)
+
+
+def store_bytes(blob: bytes, sid) -> str:
+    """v2.13: register an archive the SERVER fetched (restore from history)."""
+    cleanup()
+    for token, entry in list(_uploads.items()):
+        if entry["sid"] == sid:
+            _remove(token)
+    if len(_uploads) >= 4:
+        raise ValueError("TOO_MANY_UPLOADS")
+    fd, path = tempfile.mkstemp(prefix="hamchat-restore-")
+    os.chmod(path, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(blob)
+    token = secrets.token_urlsafe(32)
+    _uploads[token] = {"sid": sid, "path": path, "expires": time.monotonic() + 600}
+    return token
+
+
+def peek(token, sid) -> bytes:
+    """Read an upload WITHOUT removing it (a refused restore can be retried)."""
+    cleanup()
+    entry = _uploads.get(token)
+    if not entry or entry["sid"] != sid:
+        raise ValueError("UPLOAD_EXPIRED")
+    return Path(entry["path"]).read_bytes()
+
+
+def discard(token):
+    _remove(token)
 
 
 def consume(token, sid):

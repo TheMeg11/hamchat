@@ -83,12 +83,18 @@ async def dump_database(session) -> bytes:
 
 
 def _coerce(table, row: dict) -> dict:
-    """Parse ISO strings back into datetime columns."""
+    """Parse ISO strings back into datetime columns.
+
+    v2.13: columns that no longer exist in this version are skipped — an
+    archive from an older/newer build used to abort the whole restore with
+    «Unconsumed column names» (the panel then only said «rolled back»)."""
     import datetime as _dt
     out = {}
     for k, v in row.items():
         col = table.columns.get(k)
-        if v is not None and col is not None and _is_dt(col.type):
+        if col is None:
+            continue
+        if v is not None and _is_dt(col.type):
             if isinstance(v, str):
                 v = _dt.datetime.fromisoformat(v)
         out[k] = v
@@ -234,10 +240,14 @@ async def deliver_backup(bot, rec: BackupRecord, blob: bytes, owner_id: int) -> 
                     + "\n↩️ برای بازگردانی، همین فایل را با همین کپشن به ربات فوروارد کن."),
                 "parse_mode": "HTML",
             }, files={"document": (fname, part)})
-            sent_ids.append(msg.get("message_id"))
+            doc = (msg or {}).get("document") or {}
+            sent_ids.append((msg.get("message_id"), doc.get("file_id"), len(part)))
         rec.delivery_status = "delivered"
         rec.delivery_target = f"Telegram product bot -> {owner_id}"
-        rec.parts = [{"index": i + 1, "message_id": mid} for i, mid in enumerate(sent_ids)]
+        # v2.13: the file_id of every part lets the panel restore straight
+        # from «server history» (the server downloads the parts itself).
+        rec.parts = [{"index": i + 1, "message_id": mid, "file_id": fid, "size": size}
+                     for i, (mid, fid, size) in enumerate(sent_ids)]
         return True
     except PlatformError as exc:
         log.error("backup delivery failed: %s", exc)
@@ -432,6 +442,32 @@ async def execute_restore(blob: bytes, password: str = "") -> dict:
                 await lock_conn.execute(text("SELECT pg_advisory_unlock(71389201)"))
             finally:
                 await lock_conn.close()
+
+
+async def fetch_record_blob(bot, rec: BackupRecord) -> bytes:
+    """v2.13: download a delivered backup back from Telegram by the stored
+    file_ids, re-join the parts and verify the recorded SHA-256."""
+    parts = sorted(rec.parts or [], key=lambda p: p.get("index", 0))
+    if not parts or not all(isinstance(p.get("file_id"), str) and p["file_id"] for p in parts):
+        raise ValueError("NO_REMOTE_FILE")
+    if bot is None:
+        raise ValueError("BOT_UNAVAILABLE")
+    buf = bytearray()
+    for p in parts:
+        buf.extend(await bot.download_file(p["file_id"], 20 * 1024 * 1024))
+        if len(buf) > settings.restore_max_bytes:
+            raise ValueError("ARCHIVE_SIZE_LIMIT")
+    blob = bytes(buf)
+    if rec.sha256 and security.sha256_hex(blob) != rec.sha256:
+        raise ValueError("CHECKSUM_MISMATCH")
+    return blob
+
+
+def part_order(name: str) -> tuple:
+    """Sort key for uploaded parts: «….enc.part02of03» → (2, name)."""
+    import re as _re
+    m = _re.search(r"part(\d+)of(\d+)$", name or "")
+    return (int(m.group(1)) if m else 0, name or "")
 
 
 def func_count(col):

@@ -67,7 +67,11 @@ async def settle(platform, msg):
             raise ValueError("ORDER_ALREADY_PAID")
         target = await s.get(db.User, order.recipient_id)
         order.paid_at = db.utcnow()
-        payment = db.Payment(platform=platform, user_id=order.payer_id,
+        # v2.13: a Rial payment made through Bale FOR a Telegram account is
+        # that account's own purchase (not a gift): ledger, payment history
+        # and referral commission belong to the buyer.
+        own_purchase = order.recipient_id == (order.buyer_id or order.payer_id)
+        payment = db.Payment(platform=platform, user_id=order.buyer_id or order.payer_id,
             package_id=order.package_id, coins=order.coins, amount=order.amount,
             currency=order.currency, status="succeeded", telegram_payment_charge_id=charge,
             provider_payment_charge_id=event.get("provider_payment_charge_id"),
@@ -83,8 +87,8 @@ async def settle(platform, msg):
         except Exception:  # noqa: BLE001
             logging.getLogger("hamchat.orders").exception("referral commission failed for %s", charge)
         await service.credit(s, target, order.coins,
-            "gift_received" if order.recipient_id != order.payer_id else "store_purchase",
-            "خرید سکه" if order.recipient_id == order.payer_id else "هدیه ناشناس",
+            "store_purchase" if own_purchase else "gift_received",
+            ("خرید ریالی از بله" if order.buyer_id else "خرید سکه") if own_purchase else "هدیه ناشناس",
             reference_id=charge, idempotency_key=f"pay:{platform}:{charge}")
         return target, order.coins
 

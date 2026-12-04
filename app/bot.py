@@ -1,6 +1,7 @@
 """User-facing bot logic (shared by Telegram and Bale) — v3."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from datetime import timedelta
@@ -123,6 +124,15 @@ def back_kb(lang: str, extra_rows=None):
 
 def adapter(platform: str):
     return RUNTIME.get(f"adapter_{platform}")
+
+
+def _touch_seen(user: User) -> None:
+    """v2.12: write last_seen_at at most once a minute. Every write takes
+    the user's row lock until the update commits; nothing reads it at finer
+    than 5-minute resolution (online counters, invites, audiences)."""
+    now = utcnow()
+    if user.last_seen_at is None or (now - user.last_seen_at).total_seconds() >= 60:
+        user.last_seen_at = now
 
 
 # ------------------------------------------- v2.11 normal keyboards ------
@@ -1034,9 +1044,10 @@ async def _notify_ban(user: User, ban) -> None:
 async def begin_registration(user: User) -> None:
     """Rules only (v3): read and accept — no privacy message."""
     user.state = _st_with_after(user.state, {"step": "rules"})
-    await send(user, "rules_title")
-    await send(user, "rules_body")
-    await send(user, "accept_rules", keyboard=kb([btn(tr(user.language, "accept"), "accept_rules")]))
+    # v2.12: ONE message instead of three (title, body, «read and accept»).
+    # Four messages in a row (with «language changed») exceeded the per-chat
+    # burst, so the accept button arrived 1–3 s late on a newcomer's first screen.
+    await send(user, "rules_full", keyboard=kb([btn(tr(user.language, "accept"), "accept_rules")]))
 
 
 # v2.3.4: hard registration gate — nothing outside the signup FSM may be used
@@ -1116,6 +1127,12 @@ async def handle_command(user: User, command: str, args: str) -> None:
     cmd = command.split("@")[0].lower()
     lang = user.language
     if cmd in ("/start",):
+        from . import xpay
+        xm = xpay.PAYLOAD_RE.fullmatch(args.strip())
+        if xm and user.platform == "bale":
+            # v2.13: Rial payment link of a Telegram user — ONLY the invoice
+            await xpay.claim(user, xm.group(1))
+            return
         await cmd_start(user, args.strip())
     elif cmd == "/help":
         await send(user, "help_body", keyboard=back_kb(lang))
@@ -1637,6 +1654,7 @@ async def invite_recently_active(seeker: User) -> None:
                     User.id != seeker.id,
                     (User.last_invite_at.is_(None)) | (User.last_invite_at < cutoff))
                 .limit(10))).scalars()
+            invited = []
             for cand in candidates:
                 if cand.id in busy:
                     continue
@@ -1645,8 +1663,16 @@ async def invite_recently_active(seeker: User) -> None:
                 if in_q:
                     continue
                 cand.last_invite_at = utcnow()
-                await send(cand, "invite_msg", keyboard=kb(
-                    [btn(tr(cand.language, "invite_btn"), "quick_connect")]))
+                invited.append(cand)
+            # v2.12: commit BEFORE any network I/O. The invites used to be sent
+            # inside this transaction, so up to 10 user rows stayed locked for
+            # as long as the sends took; when a send waited on flood control,
+            # those users' own messages hit the 10 s lock_timeout and failed.
+            await s.commit()
+        if invited:
+            await asyncio.gather(*(send(cand, "invite_msg", keyboard=kb(
+                [btn(tr(cand.language, "invite_btn"), "quick_connect")])) for cand in invited),
+                return_exceptions=True)
     except Exception:
         log.exception("invite_recently_active failed")
 
@@ -2312,6 +2338,8 @@ async def show_coin_store(user: User) -> None:
         # the way back is the chat panel, not the home menu.
         live_chat = await service.active_chat_for(s, user.id)
         live_chat_id = live_chat.id if live_chat else None
+        from . import xpay
+        xpay_ok = user.platform == "telegram" and await xpay.available(s)
     for p in pkgs:
         if user.platform == "telegram" and p.telegram_enabled and pay_tg:
             rows.append([btn(tr(user.language, "pay_stars",
@@ -2326,6 +2354,9 @@ async def show_coin_store(user: User) -> None:
     if has_any:
         # v2.2 (item 3): custom amount — the user picks the coin count
         rows.append([btn(tr(user.language, "store_custom"), "custom_coins")])
+    if user.platform == "telegram" and xpay_ok:
+        # v2.13: pay in Rial through the Bale bot (one-time 10-minute link)
+        rows.append([btn(tr(user.language, "btn_xpay"), "xpay_menu", style="success")])
     chat_back_row = [btn(tr(user.language, "btn_chat_back_panel"), "chat_back")]
     if not rows:
         if live_chat_id:
@@ -2344,12 +2375,55 @@ async def show_coin_store(user: User) -> None:
     await send(user, "store_title", keyboard=rows)
 
 
-async def start_custom_coins(user: User) -> None:
+async def show_xpay_menu(user: User) -> None:
+    """v2.13: Telegram user → coin packages priced in Toman, paid in Bale."""
+    from . import xpay
+    async with session_scope() as s:
+        ok = await xpay.available(s)
+        pkgs = list((await s.execute(select(StorePackage).where(
+            StorePackage.active == True, StorePackage.bale_enabled == True)  # noqa: E712
+            .order_by(StorePackage.coins))).scalars())
+        store_cfg = await service.get_setting(s, "store")
+        live = await service.active_chat_for(s, user.id)
+        live_id = live.id if live else None
+    if user.platform != "telegram" or not ok:
+        await send(user, "pay_unavailable", keyboard=back_kb(user.language))
+        return
+    rows = [[btn(tr(user.language, "pay_bale", toman=f"{service.coins_price_toman(store_cfg, p.coins):,}",
+                    coins=p.coins), f"xpb_{p.id}", style=None)]
+            for p in pkgs if p.id != "first_offer"]
+    rows.append([btn(tr(user.language, "store_custom"), "xpay_custom", style=None)])
+    if live_id:
+        rows.append([btn(tr(user.language, "btn_chat_back_panel"), "chat_back")])
+        await send(user, "xpay_menu_title", keyboard=rows, kind="chat", chat_id=live_id)
+        return
+    rows.append([btn(tr(user.language, "btn_back"), "m:coins")])
+    await send(user, "xpay_menu_title", keyboard=rows)
+
+
+async def send_xpay_link(user: User, *, package_id: Optional[str] = None,
+                         coins: Optional[int] = None) -> None:
+    from . import xpay
+    try:
+        token, coins, toman = await xpay.create_link(user, package_id=package_id, coins=coins)
+    except xpay.XPayError as exc:
+        await send(user, {"rate": "xpay_rate", "unavailable": "pay_unavailable",
+                          "account": "pay_unavailable", "platform": "pay_unavailable",
+                          }.get(exc.code, "xpay_bad_package"),
+                   keyboard=back_kb(user.language))
+        return
+    url = bale_link("xp" + token)
+    await send(user, "xpay_link_ready", coins=coins, toman=f"{toman:,}",
+               keyboard=[[{"text": tr(user.language, "btn_xpay_open"), "url": url}],
+                         [btn(tr(user.language, "btn_xpay_new"), "xpay_menu", style=None)]])
+
+
+async def start_custom_coins(user: User, rial: bool = False) -> None:
     """v2.2 (item 3): ask for the desired coin count."""
     async with session_scope() as s:
         store_cfg = await service.get_setting(s, "store")
         u = await s.get(User, user.id)
-        u.state = _st_with_after(u.state, {"step": "custom_coins"})
+        u.state = _st_with_after(u.state, {"step": "custom_coins", **({"rial": 1} if rial else {})})
     await send(user, "store_custom_ask",
                min=store_cfg.get("customMinCoins", 10),
                max=store_cfg.get("customMaxCoins", 5000),
@@ -2453,6 +2527,13 @@ async def handle_successful_payment(platform: str, msg: dict) -> None:
     if result:
         target, coins = result
         await send(target, "pay_ok", coins=coins)
+        payer_pid = str((msg.get("from") or {}).get("id", ""))
+        if target.platform != platform or target.platform_user_id != payer_pid:
+            async with session_scope() as s:
+                payer = (await s.execute(select(User).where(
+                    User.platform == platform, User.platform_user_id == payer_pid))).scalar_one_or_none()
+            if payer is not None and target.platform != platform:
+                await send(payer, "xpay_paid_payer", coins=coins)
         try:
             from . import ref_wallet
             sp = msg.get("successful_payment") or {}
@@ -2479,7 +2560,7 @@ async def handle_message(platform: str, msg: dict) -> None:
                         gender="male", username=from_u.get("username"))
             s.add(user)
             await s.flush()
-        user.last_seen_at = utcnow()
+        _touch_seen(user)
         if from_u.get("username") and from_u["username"] != user.username:
             user.username = from_u["username"]
         # v2.4: a blocked-bot user who messages again returns to the active population
@@ -2667,7 +2748,13 @@ async def handle_message(platform: str, msg: dict) -> None:
             if not (cmin <= coins <= cmax):
                 await send(user, "store_custom_invalid", min=cmin, max=cmax)
                 return
+            rial = bool(state.get("rial")) and user.platform == "telegram"
+            if rial:
+                user.state = None
             await s.commit()
+            if rial:
+                await send_xpay_link(user, coins=coins)
+                return
             await start_custom_invoice(user, coins)
             return
         if step == "bio":
@@ -2860,6 +2947,8 @@ async def handle_message(platform: str, msg: dict) -> None:
             return
 
         friend_room = (chat.kind or "anon") == "friend"
+        # v2.13: a reply stays a reply on the other side
+        reply_to = await _partner_reply_target(s, chat.id, user.id, partner.id, msg)
         # moderation (text + captions)
         if text:
             ok, reason = await service.check_message(s, text)
@@ -2897,6 +2986,7 @@ async def handle_message(platform: str, msg: dict) -> None:
 
         await s.commit()  # release wallet/connection before waiting on platform I/O
         delivered = False
+        dst_msg_id = None
         failure = "transient"
         padp = adapter(partner.platform)
         try:
@@ -2906,12 +2996,18 @@ async def handle_message(platform: str, msg: dict) -> None:
                 # v2.5: relayed messages carry NO keyboard — the chat's single
                 # control panel (sent at match time) owns the buttons, so stale
                 # keyboards never pile up under every message.
-                await padp.send_message(partner.platform_user_id, text, reply_to=None)
+                res = await _with_reply(lambda r: padp.send_message(
+                    partner.platform_user_id, text, reply_to=r), reply_to)
+                dst_msg_id = (res or {}).get("message_id")
                 delivered = True
             else:
-                delivered = await relay_media(adp, padp, partner, msg, mtype, media, text)
+                dst_msg_id = await relay_media(adp, padp, partner, msg, mtype, media, text,
+                                               reply_to=reply_to, sender=user)
+                delivered = True
         except UnsupportedMethod as exc:
-            failure = "too_big" if "exceed" in (exc.description or "") else "cross"
+            failure = ("too_big" if "exceed" in (exc.description or "")
+                       # v2.13: same-platform Bale↔Bale — not a cross-platform issue
+                       else "bale_kind" if partner.platform == platform == "bale" else "cross")
         except PlatformError as exc:
             failure = "unreachable" if partner_unreachable_error(exc) else "transient"
             log.warning("relay failed (%s): %s", failure, exc)
@@ -2936,6 +3032,7 @@ async def handle_message(platform: str, msg: dict) -> None:
                 await send(user, "partner_unreachable", keyboard=search_cta(user.language))
                 return
             await send(user, {"too_big": "msg_rejected_media_big",
+                              "bale_kind": "msg_rejected_bale_kind",
                               "cross": "msg_rejected_cross"}.get(failure, "msg_not_delivered"))
             return
 
@@ -2945,7 +3042,9 @@ async def handle_message(platform: str, msg: dict) -> None:
                           media_file_id=(media or {}).get("file_id") if media else None,
                           media_file_unique_id=(media or {}).get("file_unique_id") if media else None,
                           media_size=(media or {}).get("file_size") if media else None,
-                          mime=(media or {}).get("mime_type") if media else None))
+                          mime=(media or {}).get("mime_type") if media else None,
+                          src_msg_id=msg.get("message_id") if isinstance(msg.get("message_id"), int) else None,
+                          dst_msg_id=dst_msg_id if isinstance(dst_msg_id, int) else None))
         from sqlalchemy import update
         await s.execute(update(Chat).where(Chat.id == chat.id).values(
             message_count=Chat.message_count + 1, last_activity_at=utcnow()))
@@ -3023,39 +3122,81 @@ async def handle_edited_message(platform: str, msg: dict) -> None:
     await send(user, "edit_not_relayed")
 
 
+async def _partner_reply_target(s, chat_id: int, me_id: int, partner_id: int,
+                                msg: dict) -> Optional[int]:
+    """v2.13: the message id in the PARTNER's chat that matches the message
+    this one replies to. Replying to a message I received → the partner's own
+    original; replying to my own message → the partner's delivered copy."""
+    rid = (msg.get("reply_to_message") or {}).get("message_id")
+    if not isinstance(rid, int):
+        return None
+    with s.no_autoflush:
+        row = (await s.execute(select(ChatMessage.sender_id, ChatMessage.src_msg_id,
+                                      ChatMessage.dst_msg_id).where(
+            ChatMessage.chat_id == chat_id,
+            ((ChatMessage.sender_id == partner_id) & (ChatMessage.dst_msg_id == rid))
+            | ((ChatMessage.sender_id == me_id) & (ChatMessage.src_msg_id == rid)))
+            .order_by(ChatMessage.id.desc()).limit(1))).first()
+    if row is None:
+        return None
+    return row.src_msg_id if row.sender_id == partner_id else row.dst_msg_id
+
+
+async def _with_reply(send_fn, reply_to: Optional[int]):
+    """Send as a reply; if the platform refuses the reply target (deleted,
+    too old), send the message without it rather than losing it."""
+    if not reply_to:
+        return await send_fn(None)
+    try:
+        return await send_fn(reply_to)
+    except PlatformError as exc:
+        if exc.error_code == 400 and "repl" in (exc.description or "").lower():
+            return await send_fn(None)
+        raise
+
+
+def _msg_id(res) -> Optional[int]:
+    mid = (res or {}).get("message_id") if isinstance(res, dict) else None
+    return mid if isinstance(mid, int) else None
+
+
 async def relay_media(src, dst, partner: User, msg: dict, mtype: str,
-                      media: Optional[dict], caption: str) -> bool:
-    if partner.platform == src.platform:
-        if mtype == "location":
-            loc = msg["location"]
-            await dst.call("sendLocation", {"chat_id": partner.platform_user_id,
-                                            "latitude": loc["latitude"], "longitude": loc["longitude"]})
-            return True
-        if mtype == "contact":
-            c = msg["contact"]
-            await dst.call("sendContact", {"chat_id": partner.platform_user_id,
-                                           "phone_number": c["phone_number"],
-                                           "first_name": c.get("first_name", "")})
-            return True
-        await dst.send_media(partner.platform_user_id, mtype, media.get("file_id"),
-                             caption=caption)
-        return True
+                      media: Optional[dict], caption: str, *, reply_to: Optional[int] = None,
+                      sender: Optional[User] = None) -> Optional[int]:
+    """Deliver a media message; returns the partner-side message id.
+
+    Same platform: re-send by file_id (no download, any size). If the
+    platform refuses that (unsupported method, odd file id…), copyMessage
+    copies the original message as-is. Cross-platform: download + upload."""
+    pid = partner.platform_user_id
     if mtype == "location":
         loc = msg["location"]
-        await dst.call("sendLocation", {"chat_id": partner.platform_user_id,
-                                        "latitude": loc["latitude"], "longitude": loc["longitude"]})
-        return True
+        return _msg_id(await _with_reply(lambda r: dst.call("sendLocation", {
+            "chat_id": pid, "latitude": loc["latitude"], "longitude": loc["longitude"],
+            **dst._reply_fields(r)}), reply_to))
     if mtype == "contact":
         c = msg["contact"]
-        await dst.call("sendContact", {"chat_id": partner.platform_user_id,
-                                       "phone_number": c["phone_number"],
-                                       "first_name": c.get("first_name", "")})
-        return True
+        return _msg_id(await _with_reply(lambda r: dst.call("sendContact", {
+            "chat_id": pid, "phone_number": c["phone_number"],
+            "first_name": c.get("first_name", ""), **dst._reply_fields(r)}), reply_to))
+    if partner.platform == src.platform:
+        try:
+            return _msg_id(await _with_reply(lambda r: dst.send_media(
+                pid, mtype, media.get("file_id"), caption=caption, reply_to=r), reply_to))
+        except (UnsupportedMethod, PlatformError) as exc:
+            if isinstance(exc, PlatformError) and partner_unreachable_error(exc):
+                raise
+            from_chat = (msg.get("chat") or {}).get("id") or (sender.platform_user_id if sender else None)
+            if not from_chat or not isinstance(msg.get("message_id"), int):
+                raise
+            log.warning("relay of %s by file_id failed (%s) — falling back to copyMessage",
+                        mtype, exc)
+            return _msg_id(await _with_reply(lambda r: dst.copy_message(
+                pid, from_chat, msg["message_id"], reply_to=r), reply_to))
     data = await src.download_file(media["file_id"], settings.cross_media_max_bytes)
     filename = (media.get("file_name") or f"hamchat_{mtype}")
-    await dst.send_media(partner.platform_user_id, mtype, bytes_data=data,
-                         filename=filename, caption=caption)
-    return True
+    return _msg_id(await _with_reply(lambda r: dst.send_media(
+        pid, mtype, bytes_data=data, filename=filename, caption=caption, reply_to=r), reply_to))
 
 
 # -------------------------------------------------------------- callbacks ----
@@ -3078,7 +3219,7 @@ async def handle_callback(platform: str, query: dict) -> None:
         user = res.scalar_one_or_none()
         if user is None:
             return
-        user.last_seen_at = utcnow()
+        _touch_seen(user)
         if data.startswith("c:"):
             try:
                 _, expected_chat, action = data.split(":", 2)
@@ -3383,6 +3524,19 @@ async def handle_callback(platform: str, query: dict) -> None:
             # v2.2 (item 3): custom-amount coin purchase
             await s.commit()
             await start_custom_coins(user)
+            return
+        # v2.13: Rial payment through Bale (Telegram users)
+        if data == "xpay_menu":
+            await s.commit()
+            await show_xpay_menu(user)
+            return
+        if data == "xpay_custom":
+            await s.commit()
+            await start_custom_coins(user, rial=True)
+            return
+        if data.startswith("xpb_"):
+            await s.commit()
+            await send_xpay_link(user, package_id=data[4:])
             return
         if data == "rewards":
             # v2.2 (item 7): rewards submenu (invite friends / daily bonus / home)

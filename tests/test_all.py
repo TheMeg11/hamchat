@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import time
@@ -42,6 +43,8 @@ async def clean_db():
     from app.limits import login_limiter, message_limiter
     login_limiter.entries.clear()
     message_limiter.entries.clear()
+    from app import uploads as _uploads
+    _uploads.clear_uploads()
     RUNTIME.pop("restore_in_progress", None)
     RUNTIME.pop("backup_in_progress", None)
     RUNTIME.pop("coins_out", None)
@@ -64,7 +67,7 @@ class FakeAdapter:
         self.sent: list[tuple] = []
         self.edits: list[tuple] = []      # (chat_id, message_id, keyboard)
 
-    async def edit_reply_markup(self, chat_id, message_id, keyboard=None):
+    async def edit_reply_markup(self, chat_id, message_id, keyboard=None, *, optional=False):
         self.edits.append((chat_id, message_id, keyboard))
         return {"message_id": message_id, "ok": True}
 
@@ -74,6 +77,17 @@ class FakeAdapter:
 
     async def send_message(self, chat_id, text, keyboard=None, reply_to=None, bulk=False):
         self.sent.append((chat_id, text, keyboard))
+        self.replies = getattr(self, "replies", {})
+        self.replies[len(self.sent)] = reply_to
+        return {"message_id": len(self.sent)}
+
+    def _reply_fields(self, reply_to):
+        return {"reply_to_message_id": reply_to} if reply_to else {}
+
+    async def copy_message(self, chat_id, from_chat_id, message_id, reply_to=None):
+        self.sent.append((chat_id, "[copy]", None))
+        self.copies = getattr(self, "copies", [])
+        self.copies.append((chat_id, from_chat_id, message_id, reply_to))
         return {"message_id": len(self.sent)}
 
     async def send_media(self, chat_id, msg_type, file_id=None, *, caption="",
@@ -82,7 +96,8 @@ class FakeAdapter:
         self.sent.append((chat_id, f"[{msg_type}]", keyboard))
         self.media = getattr(self, "media", [])
         self.media.append({"chat_id": chat_id, "type": msg_type, "file_id": file_id,
-                           "caption": caption, "bytes": bytes_data is not None})
+                           "caption": caption, "bytes": bytes_data is not None,
+                           "reply_to": reply_to})
         res = {"message_id": len(self.sent)}
         if bytes_data is not None:
             fid = f"up-{self.platform}-{len(self.sent)}"
@@ -96,6 +111,9 @@ class FakeAdapter:
         return {"message_id": len(self.sent)}
 
     async def download_file(self, file_id, max_bytes):
+        files = getattr(self, "files", {})
+        if file_id in files:
+            return files[file_id]
         return b"fakedata" * 10
 
     async def send_invoice(self, chat_id, title, description, payload, prices,
@@ -113,7 +131,16 @@ class FakeAdapter:
 
     async def call(self, method, payload=None, files=None):
         self.sent.append((payload.get("chat_id") if payload else None, method, None))
-        return {"message_id": 1, "ok": True}
+        self.calls = getattr(self, "calls", [])
+        self.calls.append((method, payload, files))
+        res = {"message_id": len(self.sent), "ok": True}
+        if method == "sendDocument" and files and "document" in files:
+            # keep uploaded documents retrievable by file_id (backup restore)
+            self.files = getattr(self, "files", {})
+            fid = f"doc-{self.platform}-{len(self.sent)}"
+            self.files[fid] = files["document"][1]
+            res["document"] = {"file_id": fid}
+        return res
 
     async def get_webhook_info(self):
         return {"url": ""}
@@ -1113,6 +1140,13 @@ async def test_adapters_mocked_http(monkeypatch):
     body = calls[-1][1].decode()
     assert "&lt;b&gt;" in body or "\\u003c" in body  # HTML-escaped
     assert tg.verify_webhook_secret("sekrit") and not tg.verify_webhook_secret("nope")
+    # v2.13: Telegram replies use reply_parameters everywhere (media + copies)
+    await tg.send_media(123, "photo", "ph1", reply_to=5)
+    assert '"reply_parameters":{"message_id":5' in calls[-1][1].decode().replace(" ", "")
+    await tg.send_media(123, "sticker", "st1", reply_to=6)
+    assert "sendSticker" in calls[-1][0] and '"message_id":6' in calls[-1][1].decode().replace(" ", "")
+    await tg.copy_message(123, 9, 10, reply_to=8)
+    assert "copyMessage" in calls[-1][0] and '"message_id":8' in calls[-1][1].decode().replace(" ", "")
     await tg.close()
 
     # Bale: no secret, markdown escaping
@@ -1126,8 +1160,13 @@ async def test_adapters_mocked_http(monkeypatch):
     await bale.send_message(5, "hi *bold* [x](y)")
     body = calls[-1][1].decode()
     assert "\\*" in body  # markdown neutralised
+    # v2.13: Bale stickers are sent with sendSticker (relay falls back to copyMessage)
+    await bale.send_media(5, "sticker", file_id="s1", reply_to=4)
+    assert "sendSticker" in calls[-1][0] and '"reply_to_message_id":4' in calls[-1][1].decode().replace(" ", "")
+    await bale.copy_message(5, 6, 77, reply_to=3)
+    assert "copyMessage" in calls[-1][0]
     with pytest.raises(UnsupportedMethod):
-        await bale.send_media(5, "sticker", file_id="s1")
+        await bale.send_media(5, "video_note", file_id="v1")
     with pytest.raises(UnsupportedMethod):
         await bale.refund_payment(5, "chg")
     assert bale.verify_webhook_secret(None) is True  # no secret documented
@@ -2019,49 +2058,67 @@ async def test_admin_text_flows_and_broadcast_runner(adapters):
 
 @pytest.mark.asyncio
 async def test_send_throttle_and_429_cooldown():
-    """v2.2 (item 5): per-chat spacing, global sliding window and a global
-    cooldown after a 429 (retry_after) so the bot never floods the API."""
+    """v2.2 (item 5) / v2.12: per-chat token bucket, global sliding window,
+    and 429 handling that cools down ONLY the flooded chat — one flooded chat
+    must never freeze every other chat of the bot."""
     import asyncio as aio
     import httpx
     from app.platform import TelegramAdapter
 
     tg = TelegramAdapter("1:throttle", "s")
-    # v2.11: per-chat budget = burst window (chat_burst sends per chat_window)
-    tg.chat_burst, tg.chat_window = 1, 0.15
     tg.rate_per_sec = 1000
-    state = {"n": 0}
+    state = {"n": 0, "chat1": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         state["n"] += 1
-        if state["n"] == 1:
-            return httpx.Response(200, json={"ok": False, "error_code": 429,
-                                             "description": "Too Many Requests",
-                                             "parameters": {"retry_after": 1}})
+        body = json.loads(request.content or b"{}")
+        if body.get("chat_id") == 1:
+            state["chat1"] += 1
+            if state["chat1"] == 1:
+                return httpx.Response(200, json={"ok": False, "error_code": 429,
+                                                 "description": "Too Many Requests",
+                                                 "parameters": {"retry_after": 1}})
         return httpx.Response(200, json={"ok": True, "result": {"message_id": state["n"]}})
 
     tg._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    t0 = time.monotonic()
-    results = await aio.gather(tg.send_message(1, "a"), tg.send_message(2, "b"),
-                               tg.send_message(3, "c"))
-    elapsed = time.monotonic() - t0
+    done = {}
+
+    async def timed(chat):
+        t0 = time.monotonic()
+        res = await tg.send_message(chat, "a")
+        done[chat] = time.monotonic() - t0
+        return res
+
+    results = await aio.gather(timed(1), timed(2), timed(3))
     assert all(r["message_id"] for r in results)
-    # the first call hit a 429 with retry_after=1 -> every send waited it out
-    assert elapsed >= 1.0, elapsed
-    # per-chat spacing: three sends to the SAME chat must be spaced apart
+    assert done[1] >= 1.0, done              # the flooded chat waited retry_after
+    assert done[2] < 0.5 and done[3] < 0.5   # …the other chats did not
+    assert tg.stats["429"] == 1 and tg.stats["global_cooldowns"] == 0
+    # after its cooldown chat 1 needs a fresh token before it may send again
+    t0 = time.monotonic()
+    await tg.send_message(1, "again")
+    assert time.monotonic() - t0 >= 0.5
+
+    # per-chat bucket: a burst of chat_burst goes out at once, then ~chat_rate/s
+    tg.chat_burst, tg.chat_rate = 3, 4.0
     t0 = time.monotonic()
     for _ in range(3):
         await tg.send_message(9, "x")
-    spaced = time.monotonic() - t0
-    assert spaced >= 2 * tg.chat_window - 0.05, spaced
-    # v2.11: the default burst lets a short multi-part reply go out at once,
-    # and keyboard clean-ups (edits) never wait for the per-chat budget
-    tg.chat_burst, tg.chat_window = 3, 1.0
-    t0 = time.monotonic()
-    for _ in range(3):
-        await tg.send_message(10, "y")
-    for _ in range(3):
-        await tg.edit_reply_markup(10, 1, None)
-    assert time.monotonic() - t0 < 0.5
+    assert time.monotonic() - t0 < 0.2
+    for _ in range(2):
+        await tg.send_message(9, "x")
+    assert time.monotonic() - t0 >= 2 / 4.0 - 0.05
+
+    # optional clean-ups never wait: skipped while the chat has no spare budget
+    assert await tg.edit_reply_markup(9, 1, None, optional=True) is None
+    assert tg.stats["optional_skipped"] >= 1
+    await aio.sleep(0.6)                     # bucket refills
+    assert await tg.edit_reply_markup(9, 1, None, optional=True) is not None
+
+    # floods in several different chats at once -> short global pause
+    for c in ("a", "b", "c"):
+        tg._note_429(c, 2)
+    assert tg.stats["global_cooldowns"] == 1 and tg._cooldown_until > time.monotonic()
     await tg.close()
 
 

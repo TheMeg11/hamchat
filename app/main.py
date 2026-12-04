@@ -209,6 +209,18 @@ async def setup_webhooks() -> None:
         except (PlatformError, _a.TimeoutError) as exc:
             log.warning("deleteWebhook failed on bale (continuing with polling): %s", exc)
         RUNTIME["bale_polling"] = True
+    # v2.13: deep links (referral, anon links, Rial payment through Bale)
+    # need the REAL bot usernames — they used to fall back to hard-coded names.
+    for plat, key in (("telegram", "tg_username"), ("bale", "bale_username")):
+        adp = RUNTIME.get(f"adapter_{plat}")
+        if adp is None:
+            continue
+        try:
+            me = await _a.wait_for(adp.call("getMe"), timeout=10)
+            if isinstance(me, dict) and me.get("username"):
+                RUNTIME[key] = str(me["username"]).lstrip("@")
+        except Exception as exc:  # noqa: BLE001 — fallback names still work
+            log.warning("getMe failed on %s: %s", plat, exc)
 
 
 async def ensure_webadmin() -> None:
@@ -332,31 +344,38 @@ async def daily_maintenance_jobs() -> None:
             changed = await service.update_dynamic_ages(s)
             if changed:
                 log.info("dynamic age refresh: %d users", changed)
+        greetings = []
         async with session_scope() as s:
             for u in await service.today_birthdays(s):
                 gifted = 0
                 try:
                     # v2.1: 50-coin birthday gift (idempotent per user per year)
-                    gifted = await service.grant_birthday_gift(s, u)
+                    async with s.begin_nested():
+                        gifted = await service.grant_birthday_gift(s, u)
                 except Exception:
                     log.exception("birthday gift failed for %s", u.public_id)
-                try:
-                    adp = bot_mod.adapter(u.platform)
-                    if adp:
-                        text = tr(u.language, "birthday_greet", name=u.display_name)
-                        if gifted:
-                            text += "\n\n" + tr(u.language, "birthday_gift_coins", coins=gifted)
-                        await adp.send_message(u.platform_user_id, text)
-                except PlatformError as exc:
-                    # v2.4.4: 403 "bot was blocked by the user" used to dump a
-                    # full traceback on EVERY maintenance run — flag the user
-                    # into the bot-blocked isolation list (same mechanism as
-                    # the growth reminders) and move on quietly.
-                    from . import growth as _growth
-                    if not await _growth.mark_bot_blocked(u.id, u.platform, str(exc)):
-                        log.error("birthday greet failed for %s: %s", u.public_id, exc)
-                except Exception:
-                    log.exception("birthday greet failed for %s", u.public_id)
+                greetings.append((u.id, u.platform, u.platform_user_id, u.public_id,
+                                  u.language, u.display_name, gifted))
+        # v2.12: greet AFTER the gifts are committed — sending inside the
+        # transaction kept every birthday user's row locked for the whole loop.
+        for uid, platform, pid, public_id, lang, name, gifted in greetings:
+            try:
+                adp = bot_mod.adapter(platform)
+                if adp:
+                    text = tr(lang, "birthday_greet", name=name)
+                    if gifted:
+                        text += "\n\n" + tr(lang, "birthday_gift_coins", coins=gifted)
+                    await adp.send_message(pid, text, bulk=True)
+            except PlatformError as exc:
+                # v2.4.4: 403 "bot was blocked by the user" used to dump a
+                # full traceback on EVERY maintenance run — flag the user
+                # into the bot-blocked isolation list (same mechanism as
+                # the growth reminders) and move on quietly.
+                from . import growth as _growth
+                if not await _growth.mark_bot_blocked(uid, platform, str(exc)):
+                    log.error("birthday greet failed for %s: %s", public_id, exc)
+            except Exception:
+                log.exception("birthday greet failed for %s", public_id)
     except Exception:
         log.exception("daily maintenance jobs failed")
 

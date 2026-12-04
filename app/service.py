@@ -817,6 +817,8 @@ async def purge_expired(session) -> dict:
     await session.execute(delete(db.LoginChallenge).where(db.LoginChallenge.expires_at < utcnow()))
     await session.execute(delete(db.InvoiceOrder).where(db.InvoiceOrder.paid_at.is_(None), or_(db.InvoiceOrder.package_id.is_(None),db.InvoiceOrder.package_id != "first_offer"),
         db.InvoiceOrder.expires_at < utcnow() - timedelta(days=7)))
+    from . import xpay
+    await xpay.purge(session)
     await session.execute(delete(db.ShopQuote).where(db.ShopQuote.status.in_(["quoted","cancelled"]),
         db.ShopQuote.expires_at < utcnow()-timedelta(days=7)))
     await session.execute(delete(db.SocialGame).where(db.SocialGame.expires_at < utcnow()-timedelta(days=7)))

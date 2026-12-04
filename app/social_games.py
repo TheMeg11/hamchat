@@ -442,7 +442,7 @@ async def _publish(gid):
                     user.platform_user_id, mid, text, keyboard=keyboard
                 )
                 if not keyboard:
-                    await adp.edit_reply_markup(user.platform_user_id, mid, [])
+                    await adp.edit_reply_markup(user.platform_user_id, mid, [], optional=True)
             else:
                 res = await adp.send_message(
                     user.platform_user_id, text, keyboard=keyboard
