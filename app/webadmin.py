@@ -1366,6 +1366,12 @@ async def list_reports(request: Request):
             func.distinct(Report.reporter_id))).where(
             Report.created_at >= window).group_by(Report.reported_id))).all()
         uniq_map = {rid: cnt for rid, cnt in uniq_rows}
+        # v2.14: reporter credibility (false reports in the last 30 days)
+        false_rows = (await s.execute(select(Report.reporter_id, func.count(Report.id)).where(
+            Report.status == "false_report",
+            Report.resolved_at >= utcnow() - timedelta(days=service.FALSE_REPORT_WINDOW_DAYS))
+            .group_by(Report.reporter_id))).all()
+        false_map = {rid: cnt for rid, cnt in false_rows}
         out = []
         for r in rows:
             rep = people.get(r.reporter_id)
@@ -1375,7 +1381,9 @@ async def list_reports(request: Request):
                 "id": str(r.id), "chatId": str(r.chat_id),
                 "reporter": {"userId": str(r.reporter_id), "publicId": rep.public_id if rep else "?",
                              "displayName": rep.display_name if rep else "?",
-                             "platform": rep.platform if rep else "?"},
+                             "platform": rep.platform if rep else "?",
+                             "reportsSent": rep.reports_sent if rep else 0,
+                             "falseReports30d": false_map.get(r.reporter_id, 0)},
                 "reported": {"userId": str(r.reported_id), "publicId": target.public_id if target else "?",
                              "displayName": target.display_name if target else "?",
                              "platform": target.platform if target else "?",
@@ -1388,6 +1396,7 @@ async def list_reports(request: Request):
                                                    "fraud", "anon_message")
                           else "other",
                 "details": r.details, "status": r.status,
+                "evidence": r.evidence or [], "trusted": bool(r.trusted),
                 "autoBanTriggered": r.auto_ban_triggered, "createdAt": iso(r.created_at),
                 "resolvedBy": r.resolved_by or "", "resolvedAt": iso(r.resolved_at)})
         return out
@@ -1436,7 +1445,7 @@ async def report_conversation(report_id: int, request: Request,
                 "chatStatus": sess["status"], "startedAt": sess["startedAt"]}
 
 
-REPORT_ACTIONS = {"dismiss", "warn", "temp_ban_24h", "perm_ban"}
+REPORT_ACTIONS = {"dismiss", "warn", "temp_ban_24h", "perm_ban", "false_report"}
 
 
 class ResolveBody(BaseModel):
@@ -1453,9 +1462,14 @@ async def resolve_report(report_id: str, body: ResolveBody, request: Request):
         r = await s.get(Report, int(report_id))
         if not r:
             raise ApiErr(404, "گزارش یافت نشد.", "REPORT_NOT_FOUND")
-        r.status = "dismissed" if body.action == "dismiss" else "action_taken"
-        r.resolved_by = admin.username
-        r.resolved_at = utcnow()
+        false_reporter = None
+        if body.action == "false_report":
+            # v2.14: strike for the reporter + deterrent notice
+            false_reporter = await service.mark_false_report(s, r, admin.username)
+        else:
+            r.status = "dismissed" if body.action == "dismiss" else "action_taken"
+            r.resolved_by = admin.username
+            r.resolved_at = utcnow()
         if body.action in ("temp_ban_24h", "perm_ban"):
             target = await s.get(User, r.reported_id)
             if target:
@@ -1470,6 +1484,9 @@ async def resolve_report(report_id: str, body: ResolveBody, request: Request):
         out = {"ok": True, "id": str(r.id), "status": r.status,
                "resolvedBy": r.resolved_by, "resolvedAt": iso(r.resolved_at)}
         warn_target = await s.get(User, r.reported_id) if body.action == "warn" else None
+    if false_reporter is not None and false_reporter.status != "deleted":
+        from .bot_admin import notify_false_reporter
+        out["reporterNotified"] = await notify_false_reporter(false_reporter)
     if warn_target is not None and warn_target.status != "deleted":
         # v2.13: «ارسال اخطار رسمی» really reaches the user now
         from . import bot as bot_mod, i18n as i18n_mod
@@ -1516,7 +1533,8 @@ async def moderation_all(request: Request):
                            "blockInstagramIds": cfg.get("blockInstagramIds", True),
                            "autoBanReportThreshold": cfg.get("autoBanReportThreshold", 3),
                            "autoBanWindowHours": cfg.get("autoBanWindowHours", 24),
-                           "autoBanDurationHours": cfg.get("autoBanDurationHours", 24)},
+                           "autoBanDurationHours": cfg.get("autoBanDurationHours", 24),
+                           **{k: cfg.get(k) for k in REPORT_GUARD_KEYS}},
                 "violations": out_v}
 
 
@@ -1583,6 +1601,19 @@ class ModConfigBody(BaseModel):
     autoBanReportThreshold: int | None = None
     autoBanWindowHours: int | None = None
     autoBanDurationHours: int | None = None
+    # v2.14 anti-fake reporting
+    reportMinChatSeconds: int | None = Field(None, ge=0, le=3600)
+    reportMinPartnerMessages: int | None = Field(None, ge=1, le=6)
+    reportDailyLimit: int | None = Field(None, ge=0, le=100)
+    reportFalseLimit: int | None = Field(None, ge=0, le=50)
+    reportSuspendDays: int | None = Field(None, ge=0, le=365)
+    autoBanMinReporterAgeHours: int | None = Field(None, ge=0, le=24 * 365)
+    autoBanMinReporterChats: int | None = Field(None, ge=0, le=1000)
+
+
+REPORT_GUARD_KEYS = ("reportMinChatSeconds", "reportMinPartnerMessages", "reportDailyLimit",
+                     "reportFalseLimit", "reportSuspendDays", "autoBanMinReporterAgeHours",
+                     "autoBanMinReporterChats")
 
 
 @router.patch("/moderation/config")
@@ -1604,7 +1635,8 @@ async def patch_mod_config(body: ModConfigBody, request: Request):
                 "blockInstagramIds": cfg["blockInstagramIds"],
                 "autoBanReportThreshold": cfg["autoBanReportThreshold"],
                 "autoBanWindowHours": cfg["autoBanWindowHours"],
-                "autoBanDurationHours": cfg["autoBanDurationHours"]}
+                "autoBanDurationHours": cfg["autoBanDurationHours"],
+                **{k: cfg.get(k) for k in REPORT_GUARD_KEYS}}
 
 
 # ---------------------------------------------------------- bans/appeals ----

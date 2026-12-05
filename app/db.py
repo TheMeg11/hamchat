@@ -220,6 +220,12 @@ class Report(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
     resolved_by: Mapped[Optional[str]] = mapped_column(String(64), default=None)
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
+    # v2.14 (anti-fake reports): the partner messages the reporter picked as
+    # proof ([{id, type, text, at, flagged}], or the reported display name for
+    # «bad_name»), and whether the report may count towards the automatic ban
+    # (evidence attached + an established reporter without false reports).
+    evidence: Mapped[Optional[list]] = mapped_column(JSON, default=None)
+    trusted: Mapped[bool] = mapped_column(Boolean, default=False)
     __table_args__ = (UniqueConstraint("chat_id", "reporter_id", "reported_id", name="uq_report_dedup"),)
 
 
@@ -724,6 +730,13 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
     "chats": {
         "kind": {"postgresql": "VARCHAR(12) NOT NULL DEFAULT 'anon'",
                  "sqlite": "VARCHAR(12) NOT NULL DEFAULT 'anon'"},
+    },
+    # v2.14: evidence-backed reports; legacy rows stay untrusted (never count
+    # towards an automatic ban)
+    "reports": {
+        "evidence": {"postgresql": "JSON", "sqlite": "JSON"},
+        "trusted": {"postgresql": "BOOLEAN NOT NULL DEFAULT FALSE",
+                    "sqlite": "INTEGER NOT NULL DEFAULT 0"},
     },
 }
 

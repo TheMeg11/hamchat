@@ -21,6 +21,7 @@ os.environ.setdefault("ADMIN_BALE_IDS", "133609405")
 import pytest
 import pytest_asyncio
 from sqlalchemy import delete, select, text
+from sqlalchemy import update as update_
 
 from app import db, security, service
 from app.i18n import tr
@@ -496,16 +497,31 @@ async def test_report_threshold_auto_ban(adapters):
         target = (await s.execute(select(User).where(User.platform_user_id == "851"))).scalar_one()
         chat_id = chat.id
         target_id = target.id
-    # three unique reports from three different users in 24h
+    # v2.14: reports WITHOUT evidence / from brand-new accounts are stored for
+    # moderators but never auto-ban anybody (they were practically all fake)
     async with db.session_scope() as s:
         for i, pid in enumerate(reporters):
             rep = (await s.execute(select(User).where(User.platform_user_id == pid))).scalar_one()
+            res = await service.create_report(s, await s.get(Chat, chat_id), rep,
+                                              await s.get(User, target_id), "harassment", "test",
+                                              evidence=[{"type": "text", "text": "x"}])
+            assert res["created"] and res["trusted"] is False
+        assert (await s.get(User, target_id)).status == "active"
+        await s.execute(delete(Report))
+    # three unique, evidence-backed reports from established users in 24h
+    async with db.session_scope() as s:
+        for i, pid in enumerate(reporters):
+            rep = (await s.execute(select(User).where(User.platform_user_id == pid))).scalar_one()
+            rep.registered_at = utcnow() - timedelta(days=3)
+            rep.total_chats = 5
             await service.create_report(s, await s.get(Chat, chat_id), rep,
-                                        await s.get(User, target_id), "harassment", "test")
+                                        await s.get(User, target_id), "harassment", "test",
+                                        evidence=[{"type": "text", "text": "x"}])
         # duplicate report from same user is deduplicated
         rep0 = (await s.execute(select(User).where(User.platform_user_id == "860"))).scalar_one()
         res = await service.create_report(s, await s.get(Chat, chat_id), rep0,
-                                          await s.get(User, target_id), "harassment", "dup")
+                                          await s.get(User, target_id), "harassment", "dup",
+                                          evidence=[{"type": "text", "text": "x"}])
         assert res["created"] is False
         target = await s.get(User, target_id)
         assert target.status == "banned"
@@ -1523,10 +1539,18 @@ async def test_anon_reply_report_block(adapters):
     await bot_mod.process_update("telegram", {"update_id": 500106, "callback_query": {
         "id": "ar2b", "from": {"id": 990}, "message": {"chat": {"id": 990}},
         "data": f"anonrep_{thread_id}_spam"}})
+    # v2.14: a confirmation step that quotes the reported message comes first
+    assert not any("ثبت شد" in str(t[1]) for t in tg.sent)
+    assert any("پیام دوم" in str(t[1]) and "فیک" in str(t[1]) for t in tg.sent)
+    await bot_mod.process_update("telegram", {"update_id": 5001061, "callback_query": {
+        "id": "ar2c", "from": {"id": 990}, "message": {"chat": {"id": 990}},
+        "data": f"anonrep_{thread_id}_spam_ok"}})
     assert any("گزارش" in str(t[1]) and "ثبت شد" in str(t[1]) for t in tg.sent)
     async with db.session_scope() as s:
         rep = (await s.execute(select(Report).where(Report.reported_id != 0))).scalar_one()
         assert rep.reason == "spam"
+        # the evidence is the stranger's message, not the owner's reply
+        assert rep.evidence[0]["text"] == "پیام دوم"
     # owner taps BLOCK -> thread blocked + Block row
     await bot_mod.process_update("telegram", {"update_id": 500107, "callback_query": {
         "id": "ar3", "from": {"id": 990}, "message": {"chat": {"id": 990}}, "data": f"anonblk_{thread_id}"}})
@@ -1790,7 +1814,8 @@ async def test_display_name_validation(adapters):
 @pytest.mark.asyncio
 async def test_report_reason_selection(adapters):
     """v2.2 (item 2): the report button adds a reason-choosing step; the chosen
-    reason is stored with the report."""
+    reason is stored with the report. v2.14: the reason is followed by an
+    evidence step and a confirmation — a reason tap alone files nothing."""
     from app import bot as bot_mod
     tg, _ = adapters
     await register_via_bot(adapters, "telegram", "751", "Reporter", 25, "male")
@@ -1799,23 +1824,35 @@ async def test_report_reason_selection(adapters):
         await bot_mod.process_update("telegram", {"update_id": 710 + int(pid), "callback_query": {
             "id": f"c{pid}", "from": {"id": int(pid)},
             "message": {"chat": {"id": int(pid)}}, "data": "gf_everyone"}})
+    async with db.session_scope() as s:
+        await s.execute(update_(Chat).values(started_at=utcnow() - timedelta(minutes=5)))
+    await bot_mod.process_update("telegram", {"update_id": 719, "message": {
+        "message_id": 8, "chat": {"id": 752}, "from": {"id": 752}, "text": "اسپم اسپم اسپم"}})
     tg.sent.clear()
-    # pressing گزارش shows the four-reason menu
+    # pressing گزارش shows the four-reason menu (with the false-report warning)
     await bot_mod.process_update("telegram", {"update_id": 720, "callback_query": {
         "id": "cr1", "from": {"id": 751}, "message": {"chat": {"id": 751}}, "data": "chat_report"}})
     joined = "".join(str(t[1]) for t in tg.sent)
-    assert "دلیل" in joined
+    assert "دلیل" in joined and "فیک" in joined
     kb_all = [t[2] for t in tg.sent if t[2]]
     datas = {b.get("callback_data") for k in kb_all for r in _rows(k) for b in r}
-    assert {"report_bad_name", "report_abuse", "report_spam", "report_other"} <= datas
-    # choosing "spam" files the report with that reason
+    assert {"rp:r:n", "rp:r:a", "rp:r:s", "rp:r:o"} <= datas
+    # a legacy one-tap reason button does NOT file a report any more
     tg.sent.clear()
     await bot_mod.process_update("telegram", {"update_id": 721, "callback_query": {
         "id": "cr2", "from": {"id": 751}, "message": {"chat": {"id": 751}}, "data": "report_spam"}})
+    assert not any("ثبت شد" in str(t[1]) for t in tg.sent)
+    async with db.session_scope() as s:
+        assert (await s.execute(select(Report))).first() is None
+        msg_id = (await s.execute(select(ChatMessage.id))).scalar_one()
+    # evidence picked + confirmed → stored with reason and evidence
+    for i, data in enumerate((f"rp:t:s:{msg_id}:0:0", f"rp:n:s:{msg_id}:1", f"rp:ok:s:{msg_id}:1")):
+        await bot_mod.process_update("telegram", {"update_id": 730 + i, "callback_query": {
+            "id": f"cr3{i}", "from": {"id": 751}, "message": {"chat": {"id": 751}}, "data": data}})
     assert any("ثبت شد" in str(t[1]) for t in tg.sent)
     async with db.session_scope() as s:
         rep = (await s.execute(select(Report))).scalar_one()
-        assert rep.reason == "spam"
+        assert rep.reason == "spam" and rep.evidence[0]["text"] == "اسپم اسپم اسپم"
     # /report command also opens the reason menu
     tg.sent.clear()
     await bot_mod.process_update("telegram", {"update_id": 722, "message": {

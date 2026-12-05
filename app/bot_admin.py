@@ -521,9 +521,13 @@ async def _report_detail(user: User, role: str, perms: list, rid: int) -> None:
         uniq = (await s.execute(select(func.count(func.distinct(Report.reporter_id))).where(
             Report.reported_id == r.reported_id,
             Report.created_at >= utcnow() - timedelta(hours=24)))).scalar()
+        false_n = await service.false_report_count(s, r.reporter_id) if rep_by else 0
         txt = (f"🚩 گزارش #{r.id} — وضعیت: {r.status}\n"
                f"گزارش‌دهنده: {rep_by.public_id if rep_by else '?'} "
-               f"({rep_by.display_name if rep_by else '?'})\n"
+               f"({rep_by.display_name if rep_by else '?'}) — "
+               f"{rep_by.reports_sent if rep_by else 0} گزارش ارسالی، "
+               f"{false_n} گزارش فیک در ۳۰ روز\n"
+               f"اعتبار: {'✅ مستند و معتبر (در مسدودی خودکار شمرده می‌شود)' if r.trusted else '⚠️ فقط بررسی دستی (در مسدودی خودکار شمرده نمی‌شود)'}\n"
                f"گزارش‌شده: {rep_u.public_id if rep_u else '?'} "
                f"({rep_u.display_name if rep_u else '?'}) — "
                f"{rep_u.ban_count if rep_u else 0} مسدودی قبلی\n"
@@ -534,7 +538,8 @@ async def _report_detail(user: User, role: str, perms: list, rid: int) -> None:
         if "reports.resolve" in perms and r.status in ("pending", "under_review"):
             rows.append([btn("✅ رد گزارش", f"admrep_{r.id}_dismiss"),
                          btn("⛔ مسدود ۲۴س", f"admrep_{r.id}_tban")])
-            rows.append([btn("♾ مسدود همیشگی", f"admrep_{r.id}_pban")])
+            rows.append([btn("♾ مسدود همیشگی", f"admrep_{r.id}_pban"),
+                         btn("🤥 گزارش فیک", f"admrep_{r.id}_false")])
         rows.append([btn("◀️ بازگشت به گزارش‌ها", "adm_reports")])
         rows.append([btn("🏠 بازگشت به منوی اصلی", "back_home")])
     await _say(user, txt, keyboard=kb(*rows))
@@ -546,9 +551,21 @@ async def _resolve_report(user: User, role: str, rid: int, action: str) -> None:
         if not r:
             await _say(user, "گزارش یافت نشد.")
             return
+        notify_reporter = None
+        if r.status not in ("pending", "under_review"):
+            await _say(user, f"ℹ️ گزارش #{r.id} قبلاً رسیدگی شده است ({r.status}).",
+                       keyboard=kb([[btn("◀️ بازگشت به گزارش‌ها", "adm_reports")]]))
+            return
         if action == "dismiss":
             r.status = "dismissed"
             msg = f"✅ گزارش #{r.id} رد شد."
+        elif action == "false":
+            # v2.14: a fake report — strike for the reporter (suspension after
+            # reportFalseLimit strikes) and a deterrent notice
+            notify_reporter = await service.mark_false_report(s, r, f"bot:{user.platform_user_id}")
+            msg = f"🤥 گزارش #{r.id} به‌عنوان گزارش فیک ثبت شد و به گزارش‌دهنده اخطار داده شد."
+        elif action not in ("tban", "pban"):
+            return
         else:
             r.status = "action_taken"
             target = await s.get(User, r.reported_id)
@@ -566,7 +583,25 @@ async def _resolve_report(user: User, role: str, rid: int, action: str) -> None:
                             action="report.resolved", module="reports",
                             target_type="report", target_id=r.id,
                             details=action)
+    if notify_reporter is not None and notify_reporter.status != "deleted":
+        await notify_false_reporter(notify_reporter)
     await _say(user, msg, keyboard=kb([[btn("◀️ بازگشت به گزارش‌ها", "adm_reports")]]))
+
+
+async def notify_false_reporter(reporter: User) -> bool:
+    """v2.14: tell a reporter their report was judged fake (best effort)."""
+    from . import bot as bot_mod
+    from .i18n import tr as _tr
+    adp = bot_mod.adapter(reporter.platform)
+    if adp is None:
+        return False
+    try:
+        await adp.send_message(reporter.platform_user_id,
+                               _tr(reporter.language or "fa", "report_false_notice"))
+        return True
+    except Exception:  # noqa: BLE001 — the decision is recorded either way
+        log.warning("false-report notice could not be delivered to user %s", reporter.id)
+        return False
 
 
 async def _bans_list(user: User, page: int = 0) -> None:
@@ -658,7 +693,11 @@ async def _moderation_panel(user: User) -> None:
            f"• مسدودسازی شماره تماس: {_on_off(cfg.get('blockPhoneNumbers', True))}\n"
            f"• مسدودسازی آیدی اینستاگرام: {_on_off(cfg.get('blockInstagramIds', True))}\n"
            f"• آستانه مسدودی خودکار: {cfg.get('autoBanReportThreshold', 3)} گزارش\n"
-           f"• مدت مسدودی خودکار: {cfg.get('autoBanDurationHours', 24)} ساعت")
+           f"• مدت مسدودی خودکار: {cfg.get('autoBanDurationHours', 24)} ساعت\n"
+           f"• فقط گزارش‌های مستند از کاربران باسابقه (حداقل {cfg.get('autoBanMinReporterChats', 3)} گفتگو، "
+           f"{cfg.get('autoBanMinReporterAgeHours', 24)} ساعت عمر حساب، بدون گزارش فیک) در مسدودی خودکار شمرده می‌شوند\n"
+           f"• سقف گزارش هر کاربر: {cfg.get('reportDailyLimit', 5)} در ۲۴ ساعت\n"
+           f"• محرومیت از گزارش: {cfg.get('reportFalseLimit', 2)} گزارش فیک → {cfg.get('reportSuspendDays', 7)} روز")
     await _say(user, txt, keyboard=kb(*rows))
 
 
@@ -675,6 +714,12 @@ async def _mod_config_panel(user: User) -> None:
              "admmodcfg_blockInstagramIds")],
         [btn("🔢 آستانه گزارش → متن", "admmodnum_autoBanReportThreshold"),
          btn("⏱ مدت مسدودی (ساعت)", "admmodnum_autoBanDurationHours")],
+        # v2.14 anti-fake reporting
+        [btn(f"🚩 سقف گزارش روزانه: {cfg.get('reportDailyLimit', 5)}", "admmodnum_reportDailyLimit"),
+         btn(f"⏳ حداقل عمر گفتگو: {cfg.get('reportMinChatSeconds', 20)}ث", "admmodnum_reportMinChatSeconds")],
+        [btn(f"💬 حداقل پیام طرف مقابل: {cfg.get('reportMinPartnerMessages', 1)}", "admmodnum_reportMinPartnerMessages"),
+         btn(f"🤥 گزارش فیک تا محرومیت: {cfg.get('reportFalseLimit', 2)}", "admmodnum_reportFalseLimit")],
+        [btn(f"📅 روزهای محرومیت: {cfg.get('reportSuspendDays', 7)}", "admmodnum_reportSuspendDays")],
         [btn("◀️ بازگشت", "admmod")],
     ]
     await _say(user, "🎛 قوانین فیلتر — برای تغییر، دکمه موردنظر را بزن:",
@@ -1258,6 +1303,9 @@ async def _dispatch(user: User, role: str, perms: list, data: str, chat_id) -> b
         return True
     if data.startswith("admmodnum_") and "moderation.manage" in perms:
         key = data[len("admmodnum_"):]
+        default = service.DEFAULT_SETTINGS["moderation"].get(key)
+        if not isinstance(default, int) or isinstance(default, bool):
+            return True
         user.state = {"step": "adm_mod_num", "key": key}
         await _say(user, f"مقدار جدید «{key}» را به عدد بفرستید:")
         return True

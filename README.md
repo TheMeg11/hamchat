@@ -88,6 +88,17 @@ See [features, pricing defaults, consent, recovery and test evidence](docs/MONET
   - The report-table chat link opens the case.
   - Utilities missing from the static stylesheet were added (`sr-only`, `focus-within:*`, …).
 
+## Evidence-backed reports against fake reporting (2026-12-05, v2.14)
+
+Before this, a chat report took two taps (🚩 → reason). It could be filed the moment a chat started, before the partner had written anything, and three such reports auto-banned the partner. In practice almost every stored report was fake. Now:
+
+- **Three steps, checked on the server (`app/report_flow.py`):** reason → evidence → confirmation. On the evidence step the reporter ticks at least one of the partner's own last 6 messages (only messages that were really delivered are listed). «Inappropriate name» uses the partner's display name as evidence. The confirmation shows the evidence and warns about false reports. Every callback (`rp:*`) is checked again on the server. Pre-v2.14 `report_<reason>` buttons only open the evidence step. A forged message id, or one from another chat or from the reporter, is rejected.
+- **Gates (moderation settings, editable in the bot panel «🎛 قوانین فیلتر» and via `PATCH /moderation/config`):** no report in the first `reportMinChatSeconds` (20) of a chat. The partner must have sent `reportMinPartnerMessages` (1). Each reporter gets at most `reportDailyLimit` (5) reports per 24 h. `reportFalseLimit` (2) reports judged fake within 30 days suspend reporting for `reportSuspendDays` (7). Blocking always stays available.
+- **Auto-ban counts only trusted reports:** a report needs evidence AND a reporter whose account is at least `autoBanMinReporterAgeHours` (24) old, who has had `autoBanMinReporterChats` (3) chats, and who has no false reports. Other reports are still stored for a moderator to review, but they never ban anyone. Reports stored before v2.14 are untrusted.
+- **«گزارش فیک» moderator action (bot panel and web panel):** the report is closed as `false_report`, the reported user's counter is corrected, and the reporter gets a strike plus a deterrent notice. The web report screen shows the selected evidence, whether the report is trusted, and the reporter's history (sent / fake in 30 days).
+- **Anonymous messages:** the reason is followed by a confirmation that quotes the exact reported message. The same daily cap and suspension apply. The owner's reply no longer overwrites the sender's message used as evidence.
+- New columns `reports.evidence` (JSON) and `reports.trusted` are added in place at startup (`db.ensure_added_columns`).
+
 ## Local start
 
 ```sh

@@ -38,7 +38,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "moderation": {"blockUrls": True, "blockTelegramHandles": True, "blockPhoneNumbers": True,
                    "blockInstagramIds": True, "autoBanReportThreshold": 3,
                    "autoBanWindowHours": 24, "autoBanDurationHours": 24,
-                   "profanityEscalationHours": [24, 168, 720, 0]},  # 0 = permanent
+                   "profanityEscalationHours": [24, 168, 720, 0],  # 0 = permanent
+                   # v2.14 anti-fake reports (see create_report / report_flow)
+                   "reportMinChatSeconds": 20,      # no report in the first seconds of a chat
+                   "reportMinPartnerMessages": 1,   # the partner must have written something
+                   "reportDailyLimit": 5,           # reports per reporter per 24 h
+                   "reportFalseLimit": 2,           # false reports (30 days) before suspension
+                   "reportSuspendDays": 7,          # reporting suspension after that
+                   "autoBanMinReporterAgeHours": 24,  # reporter account age to count for auto-ban
+                   "autoBanMinReporterChats": 3},     # reporter chat history to count for auto-ban
     "app": {"maintenanceMode": False, "maintenanceMessage": "سیستم در حال به‌روزرسانی است.",
             "allowNewRegistrations": True, "enableReferralSystem": True,
             "enableDailyRewards": True, "enableGenderFilter": True,
@@ -761,30 +769,120 @@ async def active_ban(session, user: User) -> Optional[Ban]:
     return None
 
 
-async def create_report(session, chat: Chat, reporter: User, reported: User,
-                        reason: str, details: str) -> dict:
-    dup = await session.execute(select(Report).where(
-        Report.chat_id == chat.id, Report.reporter_id == reporter.id,
-        Report.reported_id == reported.id))
-    if dup.scalar_one_or_none():
-        return {"created": False, "auto_ban": False}
-    session.add(Report(chat_id=chat.id, reporter_id=reporter.id, reported_id=reported.id,
-                       reason=reason, details=details[:2000]))
+# --------------------------------------------------- reports (v2.14) ----
+# Every report used to be one or two taps away, so nearly all of them were
+# fake (a dislike, a joke, revenge) and three of them auto-banned innocent
+# users. Now a report needs real evidence, reporters have a daily cap, false
+# reports suspend the reporter, and only TRUSTED reports count towards the
+# automatic ban.
+FALSE_REPORT_WINDOW_DAYS = 30
+
+
+async def false_report_count(session, reporter_id: int, days: int = FALSE_REPORT_WINDOW_DAYS) -> int:
+    return (await session.execute(select(func.count(Report.id)).where(
+        Report.reporter_id == reporter_id, Report.status == "false_report",
+        Report.resolved_at >= utcnow() - timedelta(days=days)))).scalar() or 0
+
+
+async def report_block_reason(session, reporter: User, cfg: Optional[dict] = None
+                              ) -> Optional[tuple[str, dict]]:
+    """Why this user may NOT file a report right now — (i18n key, params) —
+    or None when reporting is allowed."""
+    cfg = cfg or await get_setting(session, "moderation")
+    limit = int(cfg.get("reportFalseLimit", 2) or 0)
+    if limit > 0:
+        rows = list((await session.execute(select(Report.resolved_at).where(
+            Report.reporter_id == reporter.id, Report.status == "false_report",
+            Report.resolved_at >= utcnow() - timedelta(days=FALSE_REPORT_WINDOW_DAYS))
+            .order_by(Report.resolved_at.desc()))).scalars())
+        if len(rows) >= limit and rows[0] is not None:
+            until = rows[0] + timedelta(days=int(cfg.get("reportSuspendDays", 7) or 0))
+            if until > utcnow():
+                left = until - utcnow()
+                days = max(1, left.days + (1 if left.seconds else 0))
+                return "report_suspended", {"days": days}
+    daily = int(cfg.get("reportDailyLimit", 5) or 0)
+    if daily > 0:
+        sent = (await session.execute(select(func.count(Report.id)).where(
+            Report.reporter_id == reporter.id,
+            Report.created_at >= utcnow() - timedelta(hours=24)))).scalar() or 0
+        if sent >= daily:
+            return "report_daily_limit", {"n": daily}
+    return None
+
+
+async def reporter_is_trusted(session, reporter: User, cfg: Optional[dict] = None) -> bool:
+    """Only established reporters without false reports can push a user
+    towards the automatic ban. Throw-away accounts can still report (a
+    moderator reviews it) but never ban anyone by themselves."""
+    cfg = cfg or await get_setting(session, "moderation")
+    hours = int(cfg.get("autoBanMinReporterAgeHours", 24) or 0)
+    if reporter.registered_at and utcnow() - reporter.registered_at < timedelta(hours=hours):
+        return False
+    if (reporter.total_chats or 0) < int(cfg.get("autoBanMinReporterChats", 3) or 0):
+        return False
+    return await false_report_count(session, reporter.id) == 0
+
+
+async def create_report(session, chat: Optional[Chat], reporter: User, reported: User,
+                        reason: str, details: str,
+                        evidence: Optional[list] = None) -> dict:
+    """File a report. ``chat`` is None for anonymous-message reports (those
+    are de-duplicated per pair for 24 h instead of per chat). Without
+    ``evidence`` the report is stored for moderators but never counts towards
+    the automatic ban."""
+    if chat is not None:
+        dup = await session.execute(select(Report.id).where(
+            Report.chat_id == chat.id, Report.reporter_id == reporter.id,
+            Report.reported_id == reported.id))
+    else:
+        dup = await session.execute(select(Report.id).where(
+            Report.reporter_id == reporter.id, Report.reported_id == reported.id,
+            Report.created_at >= utcnow() - timedelta(hours=24)))
+    if dup.first():
+        return {"created": False, "auto_ban": False, "trusted": False}
+    cfg = await get_setting(session, "moderation")
+    trusted = bool(evidence) and await reporter_is_trusted(session, reporter, cfg)
+    rep = Report(chat_id=chat.id if chat is not None else None, reporter_id=reporter.id,
+                 reported_id=reported.id, reason=reason[:24], details=(details or "—")[:2000],
+                 evidence=evidence or None, trusted=trusted)
+    session.add(rep)
     reported.reports_received += 1
     reporter.reports_sent += 1
-    chat.has_report = True
-    cfg = await get_setting(session, "moderation")
+    if chat is not None:
+        chat.has_report = True
+    await session.flush()
+    if not trusted:
+        return {"created": True, "auto_ban": False, "trusted": False, "id": rep.id}
     window = utcnow() - timedelta(hours=cfg.get("autoBanWindowHours", 24))
     unique = await session.execute(
         select(func.count(func.distinct(Report.reporter_id))).where(
-            Report.reported_id == reported.id, Report.created_at >= window))
+            Report.reported_id == reported.id, Report.created_at >= window,
+            Report.trusted == True,  # noqa: E712
+            Report.status.in_(["pending", "under_review", "action_taken"])))
     count = unique.scalar() or 0
     if count >= cfg.get("autoBanReportThreshold", 3) and reported.status == "active":
+        rep.auto_ban_triggered = True
         await ban_user(session, reported, "temporary", "auto_3_reports",
-                       f"{count} گزارش مستقل در ۲۴ ساعت", "system",
+                       f"{count} گزارش مستقل و مستند در ۲۴ ساعت", "system",
                        hours=cfg.get("autoBanDurationHours", 24))
-        return {"created": True, "auto_ban": True}
-    return {"created": True, "auto_ban": False}
+        return {"created": True, "auto_ban": True, "trusted": True, "id": rep.id}
+    return {"created": True, "auto_ban": False, "trusted": True, "id": rep.id}
+
+
+async def mark_false_report(session, report: Report, resolved_by: str) -> Optional[User]:
+    """A moderator judged the report fake: it is closed as «false_report»,
+    the reported user's counter is corrected, and the reporter collects a
+    strike (``reportFalseLimit`` strikes in 30 days suspend reporting).
+    Returns the reporter so the caller can notify them."""
+    report.status = "false_report"
+    report.trusted = False
+    report.resolved_by = resolved_by
+    report.resolved_at = utcnow()
+    reported = await session.get(User, report.reported_id)
+    if reported and reported.reports_received > 0:
+        reported.reports_received -= 1
+    return await session.get(User, report.reporter_id)
 
 
 # ------------------------------------------------------------ retention ----

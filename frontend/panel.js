@@ -20663,6 +20663,10 @@ const hc = {
     external_link: "ارسال لینک یا اطلاعات تماس",
     underage_suspicion: "مغایرت رده سنی",
     fraud: "کلاهبرداری یا فیشینگ",
+    bad_name: "نام نامناسب",
+    abuse: "محتوای توهین‌آمیز",
+    other: "سایر",
+    anon_message: "پیام ناشناس",
   };
 function Ae({
   variant: e = "secondary",
@@ -58518,7 +58522,11 @@ const REPORT_ACTIONS = [
   { value: "warn", title: "اخطار رسمی", desc: "پیام اخطار برای کاربر فرستاده و در سابقه ثبت می‌شود.", tone: "amber", cta: "ارسال اخطار", variant: "primary" },
   { value: "temp_ban_24h", title: "مسدودیت ۲۴ ساعته", desc: "چت فعال پایان می‌یابد و ۲۴ ساعت بعد خودکار رفع می‌شود.", tone: "rose", cta: "مسدودسازی ۲۴ ساعته", variant: "danger" },
   { value: "perm_ban", title: "مسدودیت دائم", desc: "تا رفع دستی؛ کاربر امکان اعتراض دارد.", tone: "rose", cta: "مسدودسازی دائم", variant: "danger" },
+  // v2.14: a fake report is a strike for the REPORTER (suspension after repeated strikes)
+  { value: "false_report", title: "گزارش فیک", desc: "گزارش نادرست بوده؛ به گزارش‌دهنده اخطار داده می‌شود و با تکرار، از گزارش‌دادن محروم می‌شود.", tone: "amber", cta: "ثبت گزارش فیک", variant: "primary" },
 ];
+const REPORT_STATUS_LABEL = { dismissed: "رد شده", false_report: "گزارش فیک", action_taken: "اقدام اعمال شد" };
+const EVIDENCE_TYPE_LABEL = { name: "نام نمایشی", anon_message: "پیام ناشناس", text: "متن" };
 const REPORT_TONE = {
   mint: "border-[#2f7a62] bg-[#16302a] text-[#86dcb8]",
   amber: "border-[#7a5c2a] bg-[#33291a] text-[#f1c27a]",
@@ -58638,15 +58646,28 @@ function ReportCaseModal({ report: v, onClose, action, setAction, note, setNote,
             children: [
               row("کاربر گزارش‌شده:", u.jsxs("span", { className: "font-bold text-[#f5a3bb]", children: [v.reported.displayName, " (", v.reported.publicId, ")"] })),
               row("گزارش‌دهنده:", u.jsxs("span", { className: "font-semibold text-[#e7eaf3]", children: [v.reporter.displayName, " (", v.reporter.publicId, ")"] })),
+              row("سابقه گزارش‌دهنده:", u.jsxs(fe, { tone: (v.reporter.falseReports30d || 0) > 0 ? "rose" : "neutral", children: [ve(v.reporter.reportsSent || 0), " گزارش · ", ve(v.reporter.falseReports30d || 0), " فیک در ۳۰ روز"] })),
+              row("اعتبار گزارش:", u.jsx(fe, { tone: v.trusted ? "mint" : "amber", children: v.trusted ? "مستند و معتبر (در مسدودی خودکار شمرده می‌شود)" : "فقط بررسی دستی" })),
               row("دلیل:", u.jsx(fe, { tone: "amber", children: fx[v.reason] || v.reason })),
               row("گزارش یکتا در ۲۴ ساعت:", u.jsxs(fe, { tone: v.reported.uniqueReports24h >= 3 ? "rose" : "amber", children: [ve(v.reported.uniqueReports24h), " مورد"] })),
               row("سوابق مسدودیت قبلی:", u.jsxs("span", { className: "font-bold text-[#e7eaf3]", children: [ve(v.reported.previousViolations), " مورد"] })),
-              v.details && u.jsxs("div", { className: "border-t border-[#2a3042] pt-2", children: [
+              (v.evidence && v.evidence.length > 0)
+                ? u.jsxs("div", { className: "border-t border-[#2a3042] pt-2", children: [
+                    u.jsx("p", { className: "text-[#949db3]", children: "مدرک انتخاب‌شده توسط گزارش‌دهنده:" }),
+                    u.jsx("ul", { className: "mt-1 space-y-1", children: v.evidence.map((e, i) => u.jsxs("li", {
+                      className: "rounded-lg border border-[#2a3042] bg-[#12141c] px-2.5 py-1.5 leading-6 text-[#e7eaf3]",
+                      children: [
+                        u.jsx("span", { className: "ml-1.5 text-[10px] text-[#949db3]", children: [EVIDENCE_TYPE_LABEL[e.type] || MEDIA_LABEL[e.type] || e.type, e.at ? ` · ${tt(e.at)}` : ""].join("") }),
+                        e.flagged && u.jsx(fe, { tone: "rose", children: "فیلتر" }),
+                        u.jsx("span", { className: "block whitespace-pre-wrap break-words", children: e.text || "—" }),
+                      ] }, i)) }),
+                  ] })
+                : v.details && u.jsxs("div", { className: "border-t border-[#2a3042] pt-2", children: [
                 u.jsx("p", { className: "text-[#949db3]", children: "شرح گزارش:" }),
                 u.jsx("p", { className: "mt-1 leading-6 text-[#e7eaf3]", children: v.details }),
               ] }),
               !pending && row("نتیجه:", u.jsxs("span", { className: "text-[#e7eaf3]", children: [
-                v.status === "dismissed" ? "رد شده" : "اقدام اعمال شد", v.resolvedBy ? ` · ${v.resolvedBy}` : "", v.resolvedAt ? ` · ${tt(v.resolvedAt)}` : ""] })),
+                REPORT_STATUS_LABEL[v.status] || "اقدام اعمال شد", v.resolvedBy ? ` · ${v.resolvedBy}` : "", v.resolvedAt ? ` · ${tt(v.resolvedAt)}` : ""] })),
             ],
           }),
           decide && u.jsxs("fieldset", { className: "space-y-2", children: [
@@ -58754,7 +58775,7 @@ function wme() {
             g(null),
             _(""),
             t.success(
-              w === "dismiss" ? `گزارش ${v.id} رد شد` : `تصمیم نظارتی برای گزارش ${v.id} ثبت شد`,
+              w === "dismiss" ? `گزارش ${v.id} رد شد` : w === "false_report" ? `گزارش ${v.id} فیک ثبت شد و به گزارش‌دهنده اخطار داده شد` : `تصمیم نظارتی برای گزارش ${v.id} ثبت شد`,
               w === "warn" && O.warningDelivered === !1 ? "تصمیم ثبت شد اما پیام اخطار به کاربر نرسید." : void 0,
             ));
         } catch (err) {
@@ -58771,7 +58792,9 @@ function wme() {
           ? u.jsx(fe, { tone: "sky", children: "در حال بررسی" })
           : O === "action_taken"
             ? u.jsx(fe, { tone: "rose", children: "اقدام اعمال شد" })
-            : u.jsx(fe, { tone: "neutral", children: "رد شده" }),
+            : O === "false_report"
+              ? u.jsx(fe, { tone: "amber", children: "گزارش فیک" })
+              : u.jsx(fe, { tone: "neutral", children: "رد شده" }),
     T = [
       {
         key: "id",
@@ -59040,6 +59063,11 @@ function wme() {
                       value: "dismissed",
                       label: "ردشده",
                       count: r.filter((O) => O.status === "dismissed").length,
+                    },
+                    {
+                      value: "false_report",
+                      label: "فیک",
+                      count: r.filter((O) => O.status === "false_report").length,
                     },
                   ],
                 }),
