@@ -461,3 +461,27 @@ async def test_v211_concurrent_like_double_tap_keeps_one_row():
         # two toggles → the pair is either liked or not, never counted twice
         assert await service.like_count(s, b.id) in (0, 1)
     assert sum(1 for r in results if r[2]) == 1        # «someone liked you» at most once
+
+
+async def test_v214_report_columns_added_and_trusted_auto_ban():
+    # an older deployment: reports table without the v2.14 columns
+    async with db.get_engine().begin() as conn:
+        await conn.execute(text("ALTER TABLE reports DROP COLUMN evidence"))
+        await conn.execute(text("ALTER TABLE reports DROP COLUMN trusted"))
+    added = await db.ensure_added_columns(db.get_engine())
+    assert {"reports.evidence", "reports.trusted"} <= set(added)
+    target = await person("80")
+    reporters = [await person(str(81 + i)) for i in range(3)]
+    async with db.session_scope() as s:
+        t = await s.get(db.User, target.id)
+        results = []
+        for r in reporters:
+            u = await s.get(db.User, r.id)
+            u.registered_at = db.utcnow() - timedelta(days=3)
+            u.total_chats = 5
+            results.append(await service.create_report(
+                s, None, u, t, "abuse", "proof", evidence=[{"type": "text", "text": "bad"}]))
+        assert [r["auto_ban"] for r in results] == [False, False, True]
+        rep = (await s.execute(select(db.Report).order_by(db.Report.id))).scalars().first()
+        assert rep.evidence[0]["text"] == "bad" and rep.trusted is True
+        assert await service.report_block_reason(s, await s.get(db.User, reporters[0].id)) is None

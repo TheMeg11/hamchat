@@ -653,12 +653,28 @@ async def test_persona_panel_tour_every_button_then_keep_chatting(adapters):
 async def test_persona_reporter_flow_mid_chat(adapters):
     s, o = sara(), omid()
     await pair(adapters, s, o)
+    # v2.14: no report in the first seconds of a chat
     await s.press_chat("chat_safety")
-    await s.press_chat("chat_report")
-    assert any(d.startswith("report_") for d in datas(s.last_kb()))
     s.mark()
-    await s.press("report_abuse")
-    assert s.texts()
+    await s.press_chat("chat_report")
+    assert any("ثانیه" in t for t in s.texts())
+    async with db.session_scope() as ss:
+        await ss.execute(update(Chat).where(Chat.status == "active").values(
+            started_at=db.utcnow() - __import__("datetime").timedelta(minutes=2)))
+    await o.say("یه پیام بد")
+    s.mark()
+    await s.press_chat("chat_report")
+    assert any(d.startswith("rp:r:") for d in datas(s.last_kb()))
+    # reason → evidence picker (edited in place) → tick → continue → confirm
+    await s.press("rp:r:a")
+    picker = s.adp.edits[-1][2]
+    toggle = next(d for d in datas(picker) if d.startswith("rp:t:"))
+    await s.press(toggle)
+    nxt = next(d for d in datas(s.adp.edits[-1][2]) if d.startswith("rp:n:"))
+    await s.press(nxt)
+    ok = next(d for d in datas(s.adp.edits[-1][2]) if d.startswith("rp:ok:"))
+    await s.press(ok)
+    assert s.adp.edits[-1][3] == tr("fa", "report_done")
     s.mark(); o.mark()
     await s.say("بعد از گزارش")
     # either the chat continues (message delivered) or it was closed with a CTA

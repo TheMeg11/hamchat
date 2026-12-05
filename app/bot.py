@@ -1189,8 +1189,9 @@ async def handle_command(user: User, command: str, args: str) -> None:
     elif cmd == "/gift":
         await start_gift(user)
     elif cmd == "/report":
-        # v2.2: the reason is chosen in an extra step (item 2)
-        await ask_report_reason(user)
+        # v2.14: evidence-backed three-step report (reason → evidence → confirm)
+        from . import report_flow
+        await report_flow.open_chat_report(user)
     elif cmd == "/block":
         await do_block(user)
     elif cmd == "/appeal":
@@ -1297,7 +1298,8 @@ async def anon_reply_flow(owner: User, text: str, thread_id: Optional[int] = Non
         if not thread or thread.status != "open":
             await main_menu(u)
             return
-        thread.last_text = text[:2000]
+        # v2.14: last_text keeps the SENDER's latest message — it is the
+        # evidence of an anonymous-message report, never the owner's reply.
         thread.updated_at = utcnow()
         sender = await s.get(User, thread.sender_id)
         if sender and sender.status == "active":
@@ -1319,7 +1321,15 @@ async def anon_reply_flow(owner: User, text: str, thread_id: Optional[int] = Non
 
 async def anon_report(owner: User, thread_marker: str = "", reason: str = "anon_message") -> None:
     """Report the sender of the most recent (or marked) anonymous thread.
-    v2.2: the report carries the reason chosen in the extra step (item 2)."""
+    v2.2: the report carries the reason chosen in the extra step (item 2).
+    v2.14: only after the confirmation step, within the reporter's daily cap
+    and never while suspended for false reports; the reported message is
+    stored as evidence."""
+    from . import report_flow
+    blocked = await report_flow.anon_gate(owner)
+    if blocked:
+        await send(owner, blocked[0], **blocked[1])
+        return
     async with session_scope() as s:
         u = await s.get(User, owner.id)
         q = select(AnonThread).where(AnonThread.owner_id == u.id)
@@ -1327,32 +1337,19 @@ async def anon_report(owner: User, thread_marker: str = "", reason: str = "anon_
             q = q.where(AnonThread.id == int(thread_marker))
         thread = (await s.execute(q.order_by(AnonThread.updated_at.desc())
                                   .limit(1))).scalar_one_or_none()
-        if not thread:
+        if not thread or not thread.message_count:
             await send(u, "invalid_input")
             return
         sender = await s.get(User, thread.sender_id)
         if not sender:
             return
-        dup = await s.execute(select(Report).where(
-            Report.reporter_id == u.id, Report.reported_id == sender.id,
-            Report.created_at >= utcnow() - timedelta(hours=24)))
-        if dup.scalar_one_or_none():
+        evidence = [{"type": "anon_message", "text": (thread.last_text or "")[:500],
+                     "at": (thread.updated_at or utcnow()).isoformat(), "thread": thread.id}]
+        res = await service.create_report(s, None, u, sender, reason[:24],
+                                          report_flow.evidence_details(evidence), evidence)
+        if not res["created"]:
             await send(u, "report_dup", keyboard=anon_thread_kb(u.language, thread.id))
             return
-        s.add(Report(chat_id=None, reporter_id=u.id, reported_id=sender.id,
-                     reason=reason[:24], details=(thread.last_text or "")[:500]))
-        sender.reports_received += 1
-        u.reports_sent += 1
-        cfg = await service.get_setting(s, "moderation")
-        window = utcnow() - timedelta(hours=cfg.get("autoBanWindowHours", 24))
-        unique = await s.execute(
-            select(func.count(func.distinct(Report.reporter_id))).where(
-                Report.reported_id == sender.id, Report.created_at >= window))
-        count = unique.scalar() or 0
-        if count >= cfg.get("autoBanReportThreshold", 3) and sender.status == "active":
-            await service.ban_user(s, sender, "temporary", "auto_3_reports",
-                                   f"{count} گزارش مستقل در ۲۴ ساعت", "system",
-                                   hours=cfg.get("autoBanDurationHours", 24))
     await send(owner, "anon_report_done")
 
 
@@ -1840,30 +1837,22 @@ REPORT_REASONS = [("report_bad_name", "bad_name"), ("report_abuse", "abuse"),
 
 async def ask_report_reason(user: User, kind: str = "chat",
                             thread_id: Optional[int] = None) -> None:
-    """Extra step after the report button: choose a reason (item 2)."""
+    """Extra step after the report button: choose a reason (item 2).
+    v2.14: chat reports run the evidence-backed flow in report_flow."""
+    from . import report_flow
+    if kind == "chat":
+        await report_flow.open_chat_report(user)
+        return
+    blocked = await report_flow.anon_gate(user)
+    if blocked:
+        await send(user, blocked[0], **blocked[1])
+        return
     lang = user.language
     rows = []
     for i18n_key, rid in REPORT_REASONS:
-        data = (f"anonrep_{thread_id}_{rid}" if kind == "anon" else f"report_{rid}")
-        rows.append([btn(tr(lang, i18n_key), data)])
-    rows.append([btn(tr(lang, "btn_back"), "chat_back" if kind == "chat" else "back_home")])
-    await send(user, "report_reason_title", keyboard=kb(*rows))
-
-
-async def do_report(user: User, reason: str, details: str = "") -> None:
-    async with session_scope() as s:
-        u = await s.get(User, user.id)
-        chat = await service.active_chat_for(s, u.id)
-        if not chat:
-            await send(u, "not_in_chat", keyboard=search_cta(u.language))
-            return
-        partner = await partner_of(s, chat, u)
-        res = await service.create_report(s, chat, u, partner, reason, details or "—")
-        if not res["created"]:
-            await send_controls(u, chat.id, key="report_dup")
-            return
-        cid = chat.id
-    await send_controls(user, cid, key="report_done")
+        rows.append([btn(tr(lang, i18n_key), f"anonrep_{thread_id}_{rid}")])
+    rows.append([btn(tr(lang, "btn_back"), "back_home")])
+    await send(user, "report_intro", keyboard=kb(*rows))
 
 
 async def do_block(user: User) -> None:
@@ -3444,11 +3433,19 @@ async def handle_callback(platform: str, query: dict) -> None:
         if data.startswith("anonrep_"):
             # v2.2 (item 2): "anonrep_<tid>" opens the reason menu,
             # "anonrep_<tid>_<reason>" files the report with that reason.
+            # v2.14: "anonrep_<tid>_<reason>" shows the confirmation (with the
+            # reported message), "anonrep_<tid>_<reason>_ok" files it.
             marker = data[len("anonrep_"):]
             await s.commit()
             if "_" in marker:
-                tid, _, reason = marker.partition("_")
-                await anon_report(user, tid, reason)
+                from . import report_flow
+                tid, reason, confirmed = report_flow.parse_anon(marker)
+                if reason not in ("bad_name", "abuse", "spam", "other"):
+                    return
+                if confirmed:
+                    await anon_report(user, tid, reason)
+                else:
+                    await report_flow.anon_confirm(user, tid, reason)
             else:
                 await ask_report_reason(user, "anon",
                                         int(marker) if marker.isdigit() else None)
@@ -3470,8 +3467,20 @@ async def handle_callback(platform: str, query: dict) -> None:
             await ask_report_reason(user, "chat")
             return
         if data.startswith("report_") and data[7:] in ("bad_name", "abuse", "spam", "other"):
+            # v2.14: a pre-v2.14 reason button no longer files a report
+            # directly — it enters the evidence step of the new flow.
             await s.commit()
-            await do_report(user, data[7:])
+            from . import report_flow
+            await report_flow.handle(user, f"rp:r:{report_flow.CODES[data[7:]]}")
+            return
+        if data.startswith("rp:"):
+            # v2.14: evidence-backed chat report (report_flow docstring)
+            if user.status != "active" or await service.active_ban(s, user):
+                return
+            user.state = None
+            await s.commit()
+            from . import report_flow
+            await report_flow.handle(user, data, msg.get("message_id"))
             return
         if data.startswith("gift_"):
             await s.commit()
