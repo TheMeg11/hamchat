@@ -304,9 +304,8 @@ async def test_tictactoe_consent_board_turns_replay_and_win():
     async with db.session_scope() as s:
         g = await s.get(db.SocialGame, gid)
         assert g.status == "won" and g.data["winner"] == a.id
-    with pytest.raises(C.ShopError, match="LOCKED"):
-        await social_games.invite(a.id, "ttt")
-    assert await balance(a.id) == 2000
+    await social_games.invite(a.id, "ttt")
+    assert await balance(a.id) == 1999
 
 
 async def test_cooperative_challenge_clues_and_guests_free():
@@ -664,3 +663,31 @@ async def test_game_boards_recreated_when_deleted_without_resetting_game(
         assert g.version == 1 and g.status == "playing"
         assert g.message_a > 2 and g.message_b > 2
     await social_games.publish("already-deleted")
+
+
+async def test_game_charges_only_on_accept_and_not_on_decline():
+    a, b, cid = await pair()
+    before = await balance(a.id)
+    gid = await social_games.invite(a.id, "compat")
+    assert await balance(a.id) == before
+    await social_games.act(b.id, gid, 0, "stop")
+    assert await balance(a.id) == before
+    gid = await social_games.invite(a.id, "ttt")
+    await social_games.act(b.id, gid, 0, "accept")
+    assert await balance(a.id) == before - 1
+    assert await balance(b.id) == 100
+    with pytest.raises(C.ShopError, match="STALE"):
+        await social_games.act(b.id, gid, 0, "accept")
+    assert await balance(a.id) == before - 1
+
+
+async def test_game_cannot_start_if_host_has_no_coins():
+    a, b, cid = await pair()
+    async with db.session_scope() as s:
+        (await s.get(db.User, a.id)).coin_balance = 0
+    gid = await social_games.invite(a.id, "ttt")
+    with pytest.raises(C.ShopError, match="BALANCE"):
+        await social_games.act(b.id, gid, 0, "accept")
+    async with db.session_scope() as s:
+        assert (await s.get(db.SocialGame, gid)).status == "invited"
+    assert await balance(a.id) == 0

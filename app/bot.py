@@ -362,7 +362,7 @@ async def _is_admin(user: User) -> bool:
 
 
 # ------------------------------------------------------- friends (v2.4) ----
-FRIENDS_PAGE = 15   # friends rendered per screen
+FRIENDS_PAGE = 10   # friends rendered per screen
 
 
 async def show_friends(user: User, page: int = 0) -> None:
@@ -379,13 +379,10 @@ async def show_friends(user: User, page: int = 0) -> None:
         start = page * FRIENDS_PAGE
         chunk = list((await s.execute(query.order_by(Friend.id.desc())
             .offset(start).limit(FRIENDS_PAGE))).scalars())
-    if count == 0:
-        await send(user, "friends_empty", keyboard=back_kb(lang))
-        return
     kb_rows = []
-    for p in chunk:
-        kb_rows.append([btn(f"💬 {p.display_name}", f"frdm_{p.id}"),
-                        btn(tr(lang, "btn_friend_del"), f"frdel_{p.id}")])
+    for index in range(0, len(chunk), 2):
+        kb_rows.append([btn(f"👤 {p.display_name}", f"frview_{p.id}")
+                        for p in chunk[index:index + 2]])
     nav = []
     # v2.5 FIX: the two labels were swapped — «previous» paged forward and
     # «next» paged backward.
@@ -395,10 +392,11 @@ async def show_friends(user: User, page: int = 0) -> None:
         nav.append(btn("▶️ بعدی", f"frpg_{page + 1}"))
     if nav:
         kb_rows.append(nav)
-    # v2.4: invite-friend entry inside the friends submenu (referral reward)
+    # Keep one-time game invitations reachable from the consolidated friends menu.
+    kb_rows.append([btn(tr(lang, "btn_games_hub"), "gh:home")])
     kb_rows.append([btn(tr(lang, "btn_myref"), "referral")])
     kb_rows.append([btn(tr(lang, "btn_back"), "back_home")])
-    await send(user, "friends_title", count=count, keyboard=kb(*kb_rows))
+    await send(user, "friends_title" if count else "friends_empty", count=count, keyboard=kb(*kb_rows))
 
 
 async def add_friend_flow(user: User) -> None:
@@ -429,7 +427,9 @@ async def friend_message_flow(user: User, friend_id: int) -> None:
     async with session_scope() as s:
         u = await s.get(User, user.id)
         target = await s.get(User, friend_id)
-        if not target or target.status != "active":
+        relation = (await s.execute(select(Friend.id).where(
+            Friend.user_id == u.id, Friend.friend_id == friend_id))).scalar_one_or_none()
+        if not relation or not target or target.status != "active":
             await send(u, "friend_gone")
             await show_friends(u)
             return
@@ -606,6 +606,36 @@ async def chat_icebreaker_flow(user: User) -> None:
         text=tr(user.language, "chat_icebreaker_sent",
                 question=entry[_lang_idx(user.language)]),
     )
+
+
+async def chat_random_question(user: User) -> None:
+    """Send the same fresh question to both participants without a submenu."""
+    from .compat_questions import QUESTIONS, text_of
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        chat = await service.active_chat_for(s, u.id)
+        if not chat:
+            await send(u, "not_in_chat", keyboard=search_cta(u.language))
+            return
+        partner = await partner_of(s, chat, u)
+        cid = chat.id
+    seen_map = _bounded_dict("chat_question_seen", 2000)
+    used = seen_map.setdefault(cid, set())
+    available = [entry["q"] for entry in QUESTIONS if entry["q"]["fa"] not in used]
+    if not available:
+        used.clear()
+        available = [entry["q"] for entry in QUESTIONS]
+    question = secrets.choice(available)
+    used.add(question["fa"])
+    if partner and adapter(partner.platform):
+        try:
+            await adapter(partner.platform).send_message(
+                partner.platform_user_id,
+                tr(partner.language, "random_chat_question", question=text_of(question, partner.language)))
+        except PlatformError as exc:
+            log.debug("random question partner send failed: %s", exc)
+    await send_controls(user, cid, text=tr(user.language, "random_chat_question",
+                                           question=text_of(question, user.language)))
 
 
 def _wyr_render(item: tuple, lang: str, rid: str, my_vote: Optional[int],
@@ -3719,8 +3749,43 @@ async def handle_callback(platform: str, query: dict) -> None:
             await s.commit()
             await friend_message_flow(user, int(data[5:]))
             return
-        if data.startswith("frdel_"):
-            fid = int(data[6:])
+        if data.startswith(("frview_", "frgames_", "frdel_")):
+            prefix, fid_text = data.split("_", 1)
+            if not fid_text.isdigit():
+                return
+            fid = int(fid_text)
+            relation = (await s.execute(select(Friend).where(
+                Friend.user_id == user.id, Friend.friend_id == fid))).scalar_one_or_none()
+            p = await s.get(User, fid)
+            if not relation or not p or p.status != "active":
+                await s.commit()
+                await send(user, "friend_gone")
+                return
+            name = p.display_name
+            if prefix == "frview":
+                rows = kb([btn(tr(user.language, "btn_friend_msg"), f"frdm_{fid}"),
+                           btn(tr(user.language, "btn_friend_game"), f"frgames_{fid}")],
+                          [btn(tr(user.language, "btn_friend_del"), f"frdel_{fid}")],
+                          [btn(tr(user.language, "btn_friend_back"), "friends_list")])
+                key = "friend_options_title"
+            elif prefix == "frgames":
+                from . import game_hub
+                rows = [[btn(game_hub.game_name(user, kind), f"gh:send:{kind}:{fid}")]
+                        for kind in game_hub.GAMES]
+                rows.append([btn(tr(user.language, "btn_friend_back"), f"frview_{fid}")])
+                key = "friend_games_title"
+            else:
+                rows = kb([btn(tr(user.language, "confirm_yes"), f"frdelok_{fid}"),
+                           btn(tr(user.language, "confirm_no"), f"frview_{fid}")])
+                key = "friend_delete_confirm"
+            await s.commit()
+            await send(user, key, name=name, keyboard=rows)
+            return
+        if data.startswith("frdelok_"):
+            fid_text = data[8:]
+            if not fid_text.isdigit():
+                return
+            fid = int(fid_text)
             f = (await s.execute(select(Friend).where(
                 Friend.user_id == user.id, Friend.friend_id == fid))).scalar_one_or_none()
             if f:

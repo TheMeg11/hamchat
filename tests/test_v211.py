@@ -81,7 +81,7 @@ def test_reply_markup_minimal_on_bale_and_persistent_on_telegram():
 def test_home_keyboard_layout_matches_the_approved_design():
     home = keyboards.home_keyboard("fa")
     acts = [[keyboards.action_for(lbl) for lbl in row] for row in home["keyboard"]]
-    assert acts == [["search"], ["gh:home", "friends_list"], ["profile", "store"],
+    assert acts == [["search"], ["friends_list"], ["profile", "store"],
                     ["rewards", "home_more"]]
     searching = keyboards.home_keyboard("fa", searching=True)
     assert keyboards.action_for(searching["keyboard"][0][0]) == "stop_search"

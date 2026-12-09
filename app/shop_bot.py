@@ -707,6 +707,7 @@ async def fun(user):
         chatting = await service.active_chat_for(s, user.id)
     friend_room = bool(chatting and (chatting.kind or "anon") == "friend")
     rows = [
+        [button(L(user, "❓ سؤال بپرس", "❓ Ask a question", "❓ Задать вопрос"), "m:question")],
         [
             button(
                 L(user, "💞 تست تفاهم", "💞 Compatibility test", "💞 Тест совместимости"),
@@ -717,9 +718,9 @@ async def fun(user):
             button(
                 L(
                     user,
-                    "❌⭕ دعوت به دوز",
-                    "❌⭕ Invite to tic-tac-toe",
-                    "❌⭕ Пригласить в игру",
+                    "❌⭕ دوز",
+                    "❌⭕ Tic-tac-toe",
+                    "❌⭕ Крестики-нолики",
                 ),
                 "m:game:ttt",
             )
@@ -763,9 +764,9 @@ async def fun(user):
     else:
         text = L(
             user,
-            "🎮 سرگرمی داخل گفتگو\nبازی فقط با پذیرش طرف مقابل شروع می‌شود. تست تفاهم رایگان است؛ مهمان هزینه‌ای ندارد و یک بازی میزبانی رایگان است.",
-            "🎮 Chat activities. Games start with consent. The compatibility test is free; guests free; one free hosted trial.",
-            "🎮 Развлечения. Игра только после согласия. Тест совместимости бесплатный; гостю бесплатно; одна пробная игра.",
+            "🎮 سرگرمی داخل گفتگو\nبازی فقط با پذیرش طرف مقابل شروع می‌شود. دوز و تست تفاهم هنگام شروع برای دعوت‌کننده یک سکه هزینه دارند؛ مهمان رایگان بازی می‌کند.",
+            "🎮 Games start with consent. Tic-tac-toe and compatibility cost the host one coin when started; guests play free.",
+            "🎮 Игры начинаются с согласия. Доз и тест совместимости стоят пригласившему одну монету; гостю бесплатно.",
         )
     await say(user, text, rows)
 
@@ -900,6 +901,8 @@ async def handle(user, data):
             )
         elif action == "fun":
             await fun(user)
+        elif action == "question":
+            await bot.chat_random_question(user)
         elif action == "game":
             gid = await social_games.invite(user.id, arg)
             await social_games.publish(gid)

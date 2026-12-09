@@ -18,7 +18,7 @@ LINES = (
     (2, 4, 6),
 )
 GAME_KINDS = ("ttt", "coop", "compat")
-PAID_KINDS = ("ttt", "coop")  # host trial / VIP gating — anonymous chats only
+PAID_KINDS = ("ttt", "compat")  # one coin per accepted game in anonymous chats
 COMPAT_ROUND = 5
 PUZZLES = (("۲ + ۳", "2 + 3", 5), ("۳ × ۲", "3 × 2", 6), ("۸ − ۴", "8 - 4", 4))
 
@@ -32,8 +32,7 @@ def _new_data(kind):
 
 
 def is_free(chat, kind):
-    """v2.9: friend rooms play everything free; the compatibility test is
-    free everywhere. Only ttt/coop in anonymous chats keep the host trial."""
+    """Friend rooms are free; anonymous tic-tac-toe and compatibility cost one coin."""
     return kind not in PAID_KINDS or (getattr(chat, "kind", None) or "anon") == "friend"
 
 
@@ -94,7 +93,7 @@ async def invite(uid, kind):
             else:
                 existing.message_b = None
             return existing.id
-        if not is_free(chat, kind):
+        if kind == "coop" and (chat.kind or "anon") != "friend":
             p = await commerce.profile(s, uid)
             if p.game_trial_used and not await commerce.owns(s, uid, "games"):
                 raise commerce.ShopError("LOCKED")
@@ -145,6 +144,12 @@ async def act(uid, gid, version, action):
             if uid == g.host_id or action != "accept":
                 raise commerce.ShopError("STALE")
             if not is_free(chat, g.kind):
+                charged = await service.debit(s, users[g.host_id], 1, "game_cost",
+                                              "هزینه شروع بازی", reference_id=g.id,
+                                              idempotency_key=f"game_start:{g.id}")
+                if charged is None:
+                    raise commerce.ShopError("BALANCE")
+            elif g.kind == "coop" and (chat.kind or "anon") != "friend":
                 p = await commerce.profile(s, g.host_id)
                 if p.game_trial_used and not await commerce.owns(s, g.host_id, "games"):
                     raise commerce.ShopError("LOCKED")
@@ -312,25 +317,20 @@ def render(g, chat, user):
         rows = (
             [end]
             if user.id == g.host_id
-            else [[B(L("✅ قبول دعوت", "✅ Accept", "✅ Принять"), "accept")], end]
+            else [[B(L("✅ قبول دعوت", "✅ Accept", "✅ Принять"), "accept"),
+                   B(L("❌ رد دعوت", "❌ Decline", "❌ Отклонить"), "stop")]]
         )
-        if g.kind == "compat":
+        if not is_free(chat, g.kind):
             note = L(
-                "دعوت به تست تفاهم: ۵ سؤال، هرکدوم جدا جواب می‌دید و آخرش جواب‌ها کنار هم با درصد تفاهم نشون داده می‌شه. رایگان.",
-                "Compatibility test invite: 5 questions answered separately, then both answers are revealed with a % score. Free.",
-                "Тест совместимости: 5 вопросов, отвечаете отдельно, затем ответы и % совместимости. Бесплатно.",
-            )
-        elif is_free(chat, g.kind):
-            note = L(
-                "دعوت بازی؛ شروع با پذیرش هم‌بازی. در اتاق دوستان همه بازی‌ها رایگان است.",
-                "Game invitation; starts when your partner accepts. Free in friend rooms.",
-                "Приглашение; начнётся после согласия. В комнате друзей бесплатно.",
+                "دعوت بازی؛ با پذیرش، ۱ سکه از دعوت‌کننده کسر می‌شود. مهمان هزینه‌ای نمی‌پردازد.",
+                "The game starts on acceptance and costs the host one coin. The guest plays free.",
+                "Игра начнётся после согласия; с пригласившего спишется одна монета.",
             )
         else:
             note = L(
-                "دعوت بازی؛ شروع فقط با پذیرش هم‌چت. یک بازی آزمایشی رایگان، مهمان همیشه رایگان.",
-                "Game invitation. Starts with partner consent. One free hosted trial; guests always free.",
-                "Приглашение. Игра после согласия. Одна пробная игра; гость играет бесплатно.",
+                "دعوت بازی؛ شروع با پذیرش هم‌بازی. بازی‌های اتاق دوستان رایگان‌اند.",
+                "Game invitation; starts on acceptance. Friend-room games are free.",
+                "Игра начнётся после согласия; игры в комнате друзей бесплатны.",
             )
         if user.id == g.host_id:
             note += "\n" + L("⏳ منتظر پذیرش هم‌بازی…", "⏳ Waiting for your partner…",

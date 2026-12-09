@@ -175,7 +175,7 @@ def _label(lang: str, key: str) -> str:
 
 def home_keyboard(lang: str, *, searching: bool = False, admin: bool = False) -> dict:
     rows = [[_label(lang, "btn_stop_search" if searching else "btn_search")],
-            [_label(lang, "btn_games_hub"), _label(lang, "btn_friends")],
+            [_label(lang, "btn_friends")],
             [_label(lang, "btn_profile"), _label(lang, "btn_rk_store")],
             [_label(lang, "btn_rewards"), _label(lang, "btn_home_more")]]
     if admin:

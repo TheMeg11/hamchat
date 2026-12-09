@@ -2796,6 +2796,10 @@ async def test_friends_flow(adapters):
     await bot_mod.process_update("telegram", {"update_id": 3315, "callback_query": {
         "id": "fl3", "from": {"id": 980}, "message": {"chat": {"id": 980}}, "data": f"frdel_{b_id}"}})
     async with db.session_scope() as s:
+        assert (await s.execute(select(Friend).where(Friend.user_id == a.id))).scalar_one()
+    await bot_mod.process_update("telegram", {"update_id": 3316, "callback_query": {
+        "id": "fl4", "from": {"id": 980}, "message": {"chat": {"id": 980}}, "data": f"frdelok_{b_id}"}})
+    async with db.session_scope() as s:
         left = (await s.execute(select(Friend).where(Friend.user_id == a.id))).scalar_one_or_none()
         assert left is None
 

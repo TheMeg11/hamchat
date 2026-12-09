@@ -84,6 +84,7 @@ S = {
     "matched": {"fa": "💬✅ وصل شدی!\n\n👤 نام: {name}\n🎂 سن: {age}\n🚻 {gender}\n📝 {bio}\n\n🔥 هر چی بفرستی (متن، عکس، ویس، ویدیو و...) کاملاً ناشناس برای طرف مقابل ارسال می‌شه 🕶\n🎯 برای رفتن به کاربر بعدی، دکمه «کاربر بعدی» رو بزن ⏭",
                 "en": "💬✅ Connected!\n\n👤 Name: {name}\n🎂 Age: {age}\n🚻 {gender}\n📝 {bio}\n\n🔥 Everything you send (text, photos, voice, video...) is relayed completely anonymously 🕶\n🎯 Use \"Next\" to move to another user ⏭",
                 "ru": "💬✅ Соединение установлено!\n\n👤 Имя: {name}\n🎂 Возраст: {age}\n🚻 {gender}\n📝 {bio}\n\n🔥 Всё, что отправите, пересылается полностью анонимно 🕶\n🎯 Кнопка «Следующий» — сменить собеседника ⏭"},
+    "random_chat_question": {"fa": "❓ سؤال برای هر دوی شما:\n\n{question}\n\n✍️ هر دو پاسخ خود را در گفتگو بنویسید.", "en": "❓ A question for you both:\n\n{question}\n\n✍️ Share your answers in the chat.", "ru": "❓ Вопрос для вас обоих:\n\n{question}\n\n✍️ Напишите свои ответы в чате."},
     "confirm_chat_end": {"fa": "❓ مطمئنی می‌خوای گفتگو رو تموم کنی؟", "en": "❓ Are you sure you want to end this chat?", "ru": "❓ Завершить этот разговор?"},
     "confirm_chat_next": {"fa": "❓ مطمئنی می‌خوای این هم‌چت رو رد کنی و سراغ کاربر بعدی بری؟", "en": "❓ Leave this partner and find another?", "ru": "❓ Завершить разговор и найти другого собеседника?"},
     "confirm_yes": {"fa": "✅ بله", "en": "✅ Yes", "ru": "✅ Да"},
@@ -430,6 +431,11 @@ S = {
                             "ru": "💬 Ответ поддержки ({ticket}):\n\n{body}"},
 
     # --- E: friends feature ---
+    "friend_options_title": {"fa": "👥 دوست: {name}\nیک گزینه انتخاب کن 👇", "en": "👥 Friend: {name}\nChoose an option 👇", "ru": "👥 Друг: {name}\nВыберите действие 👇"},
+    "friend_games_title": {"fa": "🎮 کدام بازی را با {name} انجام می‌دهی؟", "en": "🎮 Which game with {name}?", "ru": "🎮 Во что сыграть с {name}?"},
+    "friend_delete_confirm": {"fa": "❓ مطمئنی می‌خوای {name} رو از فهرست دوستانت حذف کنی؟", "en": "❓ Remove {name} from your friends?", "ru": "❓ Удалить {name} из друзей?"},
+    "btn_friend_game": {"fa": "🎮 بازی با دوست", "en": "🎮 Play with friend", "ru": "🎮 Играть с другом"},
+    "btn_friend_back": {"fa": "↩️ فهرست دوستان", "en": "↩️ Friends list", "ru": "↩️ Список друзей"},
     "btn_friends": {"fa": "👥 لیست دوستان", "en": "👥 Friends list", "ru": "👥 Список друзей"},
     "btn_add_friend": {"fa": "➕ افزودن به لیست دوستان", "en": "➕ Add to friends", "ru": "➕ В друзья"},
     "friends_title": {"fa": "👥✨ لیست دوستان تو\n\n🔮 با هر دوست می‌تونی هر وقت خواستی پیام ناشناس بفرستی — حتی اگه هفته‌ها از گفتگوت گذشته باشه!\n\n👥 تعداد دوستان: {count}",

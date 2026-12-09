@@ -70,6 +70,8 @@ async def test_main_menu_has_games_hub_listing_every_game(adapters):
     await n.register(adapters)
     n.mark()
     await n.press("back_home")
+    assert "friends_list" in datas(n.last_kb())
+    await n.press("friends_list")
     assert "gh:home" in datas(n.last_kb())
     n.mark()
     await n.press("gh:home")
@@ -358,7 +360,7 @@ async def test_friends_list_invite_accept_and_decline(adapters):
 
 
 @pytest.mark.asyncio
-async def test_compat_in_anonymous_chat_needs_consent_and_is_free(adapters):
+async def test_compat_in_anonymous_chat_needs_consent_and_costs_one_coin(adapters):
     s_, o = Persona("telegram", 8407, "Sara", 24, "female"), Persona("bale", 8408, "Omid", 26, "male")
     cid = await pair(adapters, s_, o)
     before = await s_.coins()
@@ -391,7 +393,7 @@ async def test_compat_in_anonymous_chat_needs_consent_and_is_free(adapters):
     from app import commerce
     async with db.session_scope() as s:
         assert not (await commerce.profile(s, (await s_.user()).id)).game_trial_used
-    assert await s_.coins() == before  # the compatibility test is free
+    assert await s_.coins() == before - 1
     s_.assert_clean(); o.assert_clean()
 
 
@@ -417,3 +419,39 @@ async def test_my_invites_and_cancel(adapters):
     await open_link(l, token)
     assert await active_chat_id() is None
     assert any("قبلاً استفاده شده" in t for t in l.texts())
+
+
+@pytest.mark.asyncio
+async def test_friends_menu_has_two_column_names_and_confirmed_one_sided_delete(adapters):
+    n, l = nima(), lili()
+    await n.register(adapters); await l.register(adapters)
+    a, b = await n.user(), await l.user()
+    async with db.session_scope() as s:
+        s.add_all([db.Friend(user_id=a.id, friend_id=b.id),
+                   db.Friend(user_id=b.id, friend_id=a.id)])
+    n.mark()
+    await n.press("friends_list")
+    assert f"frview_{b.id}" in datas(n.last_kb())
+    assert f"frdel_{b.id}" not in datas(n.last_kb())
+    await n.press(f"frview_{b.id}")
+    assert {f"frdm_{b.id}", f"frgames_{b.id}", f"frdel_{b.id}"} <= datas(n.last_kb())
+    await n.press(f"frdel_{b.id}")
+    async with db.session_scope() as s:
+        assert (await s.execute(select(db.Friend).where(db.Friend.user_id == a.id))).scalar_one()
+    await n.press(f"frdelok_{b.id}")
+    async with db.session_scope() as s:
+        assert (await s.execute(select(db.Friend).where(db.Friend.user_id == a.id))).scalar_one_or_none() is None
+        assert (await s.execute(select(db.Friend).where(db.Friend.user_id == b.id))).scalar_one()
+
+
+@pytest.mark.asyncio
+async def test_random_question_directly_sends_a_fresh_question_to_both(adapters):
+    n, l = nima(), lili()
+    await pair(adapters, n, l)
+    n.mark(); l.mark()
+    await n.press("m:question")
+    first_n, first_l = n.texts()[-1], l.texts()[-1]
+    assert "❓" in first_n and first_n == first_l
+    n.mark(); l.mark()
+    await n.press("m:question")
+    assert n.texts()[-1] == l.texts()[-1] and n.texts()[-1] != first_n
