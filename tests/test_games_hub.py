@@ -3,6 +3,7 @@ compatibility test («تست تفاهم»)."""
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select, update
@@ -455,3 +456,47 @@ async def test_random_question_directly_sends_a_fresh_question_to_both(adapters)
     n.mark(); l.mark()
     await n.press("m:question")
     assert n.texts()[-1] == l.texts()[-1] and n.texts()[-1] != first_n
+
+
+@pytest.mark.asyncio
+async def test_gift_popup_shows_counts_and_honours_recipient_privacy(adapters):
+    n, l = nima(), lili()
+    cid = await pair(adapters, n, l)
+    host, recipient = await n.user(), await l.user()
+    async with db.session_scope() as s:
+        s.add(db.ShopQuote(id="delivered-gift", payer_id=host.id, recipient_id=recipient.id,
+                           sku="rose", coins=5, status="delivered", detail={},
+                           expires_at=db.utcnow() + timedelta(minutes=1)))
+        s.add(db.Payment(platform="telegram", user_id=host.id, coins=100, amount=5,
+                         currency="XTR", status="succeeded", telegram_payment_charge_id="gift-charge"))
+        s.add(db.CoinTransaction(user_id=recipient.id, amount=100, balance_after=130,
+                                 type="gift_received", reference_id="gift-charge"))
+    await n.press(f"gc:{cid}")
+    text = adapters[0].toasts[-1][1]
+    assert "🌹" in text and "100" in text
+    from app import commerce
+    async with db.session_scope() as s:
+        (await commerce.profile(s, recipient.id)).show_coin_gifts = False
+    await n.press(f"gc:{cid}")
+    text = adapters[0].toasts[-1][1]
+    assert "🌹" in text and "100" not in text
+
+
+@pytest.mark.asyncio
+async def test_pause_requests_blocks_game_but_not_direct_question(adapters):
+    from app import social_games, commerce
+    n, l = nima(), lili()
+    cid = await pair(adapters, n, l)
+    host, guest = await n.user(), await l.user()
+    await l.press(f"c:{cid}:chat_toggle_requests")
+    with pytest.raises(commerce.ShopError, match="REQUESTS_PAUSED"):
+        await social_games.invite(host.id, "ttt")
+    l.mark()
+    await n.press("m:question")
+    assert any("❓" in text for text in l.texts())
+    await l.press(f"c:{cid}:chat_toggle_requests")
+    gid = await social_games.invite(host.id, "ttt")
+    assert gid
+    await l.press(f"c:{cid}:chat_toggle_requests")
+    with pytest.raises(commerce.ShopError, match="REQUESTS_PAUSED"):
+        await social_games.act(guest.id, gid, 0, "accept")

@@ -3833,7 +3833,7 @@ async def test_inchat_talk_panel_layout_and_strict_menu(adapters):
     kb_rows = bot_mod.chat_controls("fa")
     flat = [b["callback_data"] for r in kb_rows for b in r]
     assert flat == ["chat_icebreaker", "chat_wyr", "chat_compat", "chat_gift",
-                    "chat_addfriend", "chat_tools"]
+                    "chat_addfriend", "chat_tools", "chat_toggle_requests"]
     # …while the always-needed actions sit on the normal keyboard
     from app import keyboards
     chat_kb = keyboards.chat_keyboard("fa")
@@ -3880,7 +3880,8 @@ async def test_inchat_icebreaker_partner_safety_tools(adapters):
     tg.sent.clear()
     await _press("telegram", 9701, f"c:{cid}:chat_gift")
     d = _datas([t_[2] for t_ in tg.sent if t_[2]][-1])
-    assert {"m:visual", "chat_back"} <= d
+    assert {"giftcoins_menu", "chat_back"} <= d
+    assert any(item.startswith("m:gift:rose:") for item in d)
 
 
 @pytest.mark.asyncio
@@ -4049,6 +4050,8 @@ async def test_coins_run_out_mid_chat_notifies_both(adapters):
     # partner can open the gift menu straight from the notice
     bale.sent.clear()
     await _press("bale", 9702, f"c:{cid}:chat_gift")
+    assert any("giftcoins_menu" in _datas(t_[2]) for t_ in bale.sent if t_[2])
+    await _press("bale", 9702, "giftcoins_menu")
     assert any(any(d.startswith("gift_") for d in _datas(t_[2])) for t_ in bale.sent if t_[2])
 
     # any credit path (purchase / gift / admin) resolves it for BOTH sides

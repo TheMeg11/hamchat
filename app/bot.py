@@ -465,6 +465,7 @@ def chat_controls(lang: str, friend: bool = False):
             [btn(tr(lang, "btn_add_friend"), "chat_addfriend"),
              btn(tr(lang, "btn_gift"), "chat_gift")],
             [btn(tr(lang, "btn_chat_safety"), "chat_safety")],
+            [btn(tr(lang, "chat_requests_toggle"), "chat_toggle_requests")],
         )
     return kb(
         [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
@@ -473,20 +474,32 @@ def chat_controls(lang: str, friend: bool = False):
          btn(tr(lang, "btn_gift"), "chat_gift")],
         [btn(tr(lang, "btn_add_friend"), "chat_addfriend"),
          btn(tr(lang, "btn_chat_tools"), "chat_tools")],
+        [btn(tr(lang, "chat_requests_toggle"), "chat_toggle_requests")],
     )
 
 
-def match_card_rows(lang: str, friend: bool, chat_id: int, likes: int, liked: bool):
-    """Glass buttons under the match card (v2.11): like + next/end/report.
-    Friend rooms have no «next partner»."""
-    rows = [[like_button(chat_id, likes, liked, match=True)]]
+def match_card_rows(lang: str, friend: bool, chat_id: int, likes: int, liked: bool,
+                    gifts: int = 0):
+    """The card keeps the like toggle and exposes the partner's gift summary."""
+    rows = [[like_button(chat_id, likes, liked, match=True),
+             btn(f"🎁 {gifts}", f"gc:{chat_id}")],
+            [btn(tr(lang, "btn_gift"), "chat_gift"),
+             btn(tr(lang, "btn_rk_fun"), "chat_fun")]]
     if friend:
         rows.append([btn(tr(lang, "btn_room_end"), "chat_end")])
     else:
         rows.append([btn(tr(lang, "btn_next"), "chat_next"),
-                     btn(tr(lang, "btn_end"), "chat_end"),
                      btn(tr(lang, "btn_report"), "chat_report")])
     return rows
+
+
+async def gift_counts(s, user_id: int):
+    from . import commerce
+    from .db import ShopQuote
+    rows = (await s.execute(select(ShopQuote.sku, func.count(ShopQuote.id)).where(
+        ShopQuote.recipient_id == user_id, ShopQuote.sku.in_(commerce.VISUAL),
+        ShopQuote.status == "delivered").group_by(ShopQuote.sku))).all()
+    return dict(rows)
 
 
 def like_button(chat_id: int, likes: int, liked: bool, match: bool = False) -> dict:
@@ -700,6 +713,10 @@ async def chat_wyr_flow(user: User) -> None:
         partner = await partner_of(s, chat, u)
         if not partner:
             return
+        from .db import ChatRequestBlock
+        if await s.get(ChatRequestBlock, (chat.id, partner.id)):
+            await send(u, "chat_requests_unavailable")
+            return
         cid = chat.id
     if not message_limiter.allow(f"wyr:{user.id}", 4, 60):
         await send_controls(user, cid, key="chat_rate_limit_soft")
@@ -812,6 +829,7 @@ async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
             if target is not None and target.status == "active" and fresh:
                 liked_now, count, first = await service.toggle_like(s, user.id, target.id)
         friend = bool(chat and (chat.kind or "anon") == "friend")
+        gifts = sum((await gift_counts(s, target.id)).values()) if target else 0
     if adp and callback_id:
         note = ("like_unavailable" if liked_now is None
                 else "like_done" if liked_now else "like_undone")
@@ -823,7 +841,7 @@ async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
         return
     if adp and message_id:
         if on_match_card and active:
-            rows = match_card_rows(user.language, friend, chat_id, count, liked_now)
+            rows = match_card_rows(user.language, friend, chat_id, count, liked_now, gifts)
             rows = [[{**b, "callback_data": f"c:{chat_id}:" + b["callback_data"]}
                      if b["callback_data"].startswith("chat_") else b for b in row] for row in rows]
         else:
@@ -1483,6 +1501,26 @@ GIFT_COINS = [100, 300, 700, 1500]
 
 
 async def start_gift(user: User) -> None:
+    from . import commerce
+    async with session_scope() as s:
+        chat = await service.active_chat_for(s, user.id)
+        if not chat:
+            await send(user, "not_in_chat", keyboard=search_cta(user.language))
+            return
+        target = await partner_of(s, chat, user)
+        if not target:
+            return
+        target_id, cid = target.id, chat.id
+        cfg = await commerce.config(s)
+    order = ("flower", "rose", "heart", "candy", "coffee", "book", "chocolate", "cake", "balloon", "bouquet", "teddy")
+    rows = [[btn(f"{commerce.name(user, sku)} · {cfg[sku]} 🪙", f"m:gift:{sku}:{target_id}")
+             for sku in order[i:i + 2]] for i in range(0, len(order), 2)]
+    rows.insert(0, [btn(tr(user.language, "btn_gift_partner"), "giftcoins_menu")])
+    rows.append([btn(tr(user.language, "btn_chat_back_panel"), "chat_back")])
+    await send(user, "gift_visual_menu", keyboard=rows, kind="chat", chat_id=cid)
+
+
+async def start_coin_gift(user: User) -> None:
     async with session_scope() as s:
         chat = await service.active_chat_for(s, user.id)
         if not chat:
@@ -1771,7 +1809,8 @@ async def send_match_card(me: User, other: User, chat_id: int, card: str,
     async with session_scope() as s:
         likes = await service.like_count(s, other.id)
         liked = await service.has_liked(s, me.id, other.id)
-    rows = match_card_rows(me.language, friend, chat_id, likes, liked)
+        gifts = sum((await gift_counts(s, other.id)).values())
+    rows = match_card_rows(me.language, friend, chat_id, likes, liked, gifts)
     scoped = [[{**b, "callback_data": f"c:{chat_id}:" + b["callback_data"]}
                if b["callback_data"].startswith("chat_") else b for b in row] for row in rows]
     try:
@@ -1973,6 +2012,7 @@ async def show_profile(user: User) -> None:
          btn(tr(lang, "btn_direct_msg"), "direct_msg")],
         # v2.2 (item 7): language switch lives in the profile submenu now
         [btn(tr(lang, "btn_language"), "language")],
+        [btn(tr(lang, "btn_gift_privacy"), "gift_privacy")],
     ]
     # v2.2 (item 4): the "ثبت تاریخ تولد و دریافت پاداش" option is REMOVED —
     # the birthdate is collected once during registration.
@@ -3227,7 +3267,7 @@ async def handle_callback(platform: str, query: dict) -> None:
     chat_id = msg.get("chat", {}).get("id")
     # v2.11: normal-keyboard taps are dispatched here without a callback id;
     # like taps answer themselves (with a ❤️ toast) further down.
-    if query.get("id") and not data.startswith("lk:"):
+    if query.get("id") and not data.startswith(("lk:", "gc:")):
         try:
             await adp.answer_callback(query["id"])
         except PlatformError:
@@ -3282,6 +3322,39 @@ async def handle_callback(platform: str, query: dict) -> None:
         app_cfg = await service.get_setting(s, "app")
         if app_cfg.get("maintenanceMode") and not await _is_admin(user):
             await send(user, "maintenance")
+            return
+        if data.startswith("gc:"):
+            from . import commerce
+            parts = data.split(":")
+            message = tr(user.language, "gift_none")
+            if len(parts) == 2 and parts[1].isdigit():
+                card_chat = await s.get(Chat, int(parts[1]))
+                if card_chat and user.id in (card_chat.user_a_id, card_chat.user_b_id):
+                    if card_chat.status == "active" or (card_chat.ended_at and
+                            utcnow() - card_chat.ended_at <= timedelta(days=1)):
+                        target_id = card_chat.user_b_id if user.id == card_chat.user_a_id else card_chat.user_a_id
+                        counts = await gift_counts(s, target_id)
+                        if counts:
+                            message = "، ".join(
+                                f"{commerce.name(user, sku).replace(' برای هم‌چت', '').replace(' for partner', '').replace(' собеседнику', '')} {count}"
+                                for sku, count in sorted(counts.items()))
+                        from .db import CoinTransaction, MemberProfile
+                        profile = await s.get(MemberProfile, target_id)
+                        if profile is None or profile.show_coin_gifts:
+                            coins = (await s.execute(select(func.coalesce(func.sum(CoinTransaction.amount), 0))
+                                .join(Payment, Payment.telegram_payment_charge_id == CoinTransaction.reference_id)
+                                .where(CoinTransaction.user_id == target_id,
+                                       CoinTransaction.type == "gift_received", Payment.status == "succeeded"))).scalar_one()
+                            coin_line = tr(user.language, "gift_coins_line", coins=coins)
+                            # Bot API alerts are limited to 200 characters; reserve the
+                            # final line rather than silently truncating it.
+                            budget = max(0, 199 - len(coin_line))
+                            if len(message) > budget:
+                                message = message[:max(0, budget - 1)].rstrip() + "…"
+                            message += "\n" + coin_line
+            await s.commit()
+            if query.get("id") and adp:
+                await adp.answer_callback(query["id"], message, alert=True)
             return
         if data.startswith("lk:"):
             # v2.11: ❤️/🤍 like on a partner card — lk:<chat_id>[:m]
@@ -3518,9 +3591,21 @@ async def handle_callback(platform: str, query: dict) -> None:
             await s.commit()
             await send_gift_invoice(user, int(data[5:]))
             return
+        if data == "gift_privacy":
+            from . import commerce
+            profile = await commerce.profile(s, user.id)
+            profile.show_coin_gifts = not profile.show_coin_gifts
+            await s.commit()
+            await send(user, "gift_privacy_changed")
+            await show_profile(user)
+            return
         if data == "chat_gift":
             await s.commit()
             await start_gift(user)
+            return
+        if data == "giftcoins_menu":
+            await s.commit()
+            await start_coin_gift(user)
             return
         if data == "quick_connect":
             await s.commit()
@@ -3668,13 +3753,25 @@ async def handle_callback(platform: str, query: dict) -> None:
         # re-queue the user into the search).
         if data in ("chat_next", "chat_block", "chat_report", "chat_gift",
                     "chat_addfriend", "chat_icebreaker", "chat_wyr", "chat_compat",
-                    "chat_partner", "chat_safety", "chat_tools", "chat_more"):
+                    "chat_partner", "chat_safety", "chat_tools", "chat_more", "chat_toggle_requests"):
             chat_now = await service.active_chat_for(s, user.id)
             if not chat_now:
                 await s.commit()
                 await send(user, "not_in_chat", keyboard=search_cta(user.language))
                 return
             user.state = None
+        if data == "chat_toggle_requests":
+            from .db import ChatRequestBlock
+            block = await s.get(ChatRequestBlock, (chat_now.id, user.id))
+            if block:
+                await s.delete(block)
+                key = "chat_requests_enabled"
+            else:
+                s.add(ChatRequestBlock(chat_id=chat_now.id, user_id=user.id))
+                key = "chat_requests_blocked"
+            await s.commit()
+            await send_controls(user, chat_now.id, key=key)
+            return
         if data == "chat_icebreaker":
             await s.commit()
             await chat_icebreaker_flow(user)

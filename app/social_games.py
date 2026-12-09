@@ -70,6 +70,9 @@ async def invite(uid, kind):
         if not chat:
             raise commerce.ShopError("STALE")
         users = await commerce.lock_users(s, [chat.user_a_id, chat.user_b_id])
+        target_id = chat.user_b_id if uid == chat.user_a_id else chat.user_a_id
+        if await s.get(db.ChatRequestBlock, (chat.id, target_id)):
+            raise commerce.ShopError("REQUESTS_PAUSED")
         if not await commerce.allowed_pair(
             s, users[chat.user_a_id], users[chat.user_b_id]
         ):
@@ -141,6 +144,8 @@ async def act(uid, gid, version, action):
         if action == "stop":
             g.status = "cancelled"
         elif g.status == "invited":
+            if await s.get(db.ChatRequestBlock, (chat.id, uid)):
+                raise commerce.ShopError("REQUESTS_PAUSED")
             if uid == g.host_id or action != "accept":
                 raise commerce.ShopError("STALE")
             if not is_free(chat, g.kind):

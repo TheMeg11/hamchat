@@ -182,7 +182,7 @@ async def test_visual_gift_failure_refunds_once(adapters):
     tg, _ = adapters
     a, b, cid = await pair()
     q, fresh = await buy(a.id, "rose", b.id)
-    assert await balance(a.id) == 1997
+    assert await balance(a.id) == 1995
     original = tg.send_message
 
     async def fail(chat_id, *args, **kwargs):
@@ -611,7 +611,7 @@ async def test_promo_entry_can_exit_to_command_or_other_menu(adapters):
 async def test_deleting_recipient_compensates_pending_gift_to_payer():
     a, b, cid = await pair()
     q, _ = await buy(a.id, "rose", b.id)
-    assert await balance(a.id) == 1997
+    assert await balance(a.id) == 1995
     async with db.session_scope() as s:
         await service.delete_account(s, await s.get(db.User, b.id))
     assert await balance(a.id) == 2000 and await balance(b.id) == 0
@@ -691,3 +691,14 @@ async def test_game_cannot_start_if_host_has_no_coins():
     async with db.session_scope() as s:
         assert (await s.get(db.SocialGame, gid)).status == "invited"
     assert await balance(a.id) == 0
+
+
+async def test_visual_gift_cross_platform_and_delivered_count(adapters):
+    a, b, cid = await pair()
+    async with db.session_scope() as s:
+        (await s.get(db.User, b.id)).platform = "bale"
+    q, fresh = await buy(a.id, "rose", b.id)
+    await shop_bot.deliver_purchase(a, q, fresh)
+    async with db.session_scope() as s:
+        assert await bot.gift_counts(s, b.id) == {"rose": 1}
+        assert (await s.get(db.ShopQuote, q.id)).status == "delivered"

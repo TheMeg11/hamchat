@@ -62,6 +62,11 @@ async def say(user, text, rows=None):
 
 async def error(user, code):
     messages = {
+        "REQUESTS_PAUSED": (
+            "🔕 درخواست‌های این گفتگو متوقف شده‌اند.",
+            "🔕 Requests are paused for this chat.",
+            "🔕 Запросы в этом чате отключены.",
+        ),
         "BALANCE": (
             "موجودی کافی نیست؛ هنوز هزینه‌ای کسر نشده است.",
             "Insufficient coins. No new charge.",

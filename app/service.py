@@ -1127,6 +1127,14 @@ async def seed(session) -> None:
             eco["updatedAt"] = utcnow().isoformat()
             await set_setting(session, "economy", eco)
         await set_setting(session, "economyDefaultsVersion", 2)
+    # Adopt the new rose price only for installations retaining the former default.
+    # A separate marker ensures subsequent admin changes are never overwritten.
+    if await session.get(AppSetting, "giftPricesVersion") is None:
+        prices = (await get_setting(session, "monetization")) or {}
+        if prices.get("rose") == 3:
+            prices = {**prices, "rose": 5}
+            await set_setting(session, "monetization", prices)
+        await set_setting(session, "giftPricesVersion", 1)
     medias = await session.execute(select(MediaType))
     if list(medias.scalars()) == []:
         session.add_all([MediaType(key=k, enabled=True) for k in MEDIA_KEYS])

@@ -178,6 +178,14 @@ class RecentPair(Base):
     __table_args__ = (Index("ix_recent_pair", "user_a_id", "user_b_id", "ended_at"),)
 
 
+class ChatRequestBlock(Base):
+    """A user's opt-out lasts only for the referenced conversation."""
+    __tablename__ = "chat_request_blocks"
+    chat_id: Mapped[int] = mapped_column(ForeignKey("chats.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+
+
 class Friend(Base):
     """v2.4: one-sided friends list — user_id saved friend_id from a chat (or
     an anonymous thread) and can send them an anonymous direct message later."""
@@ -719,6 +727,7 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
     "chat_messages": {"source_key": {"postgresql":"VARCHAR(128)", "sqlite":"VARCHAR(128)"},
                       "src_msg_id": {"postgresql": "BIGINT", "sqlite": "BIGINT"},
                       "dst_msg_id": {"postgresql": "BIGINT", "sqlite": "BIGINT"}},
+    "member_profiles": {"show_coin_gifts": {"postgresql": "BOOLEAN NOT NULL DEFAULT TRUE", "sqlite": "INTEGER NOT NULL DEFAULT 1"}},
     "invoice_orders": {"buyer_id": {"postgresql": "INTEGER", "sqlite": "INTEGER"}},
     "broadcasts": {"last_user_id": {"postgresql":"INTEGER NOT NULL DEFAULT 0", "sqlite":"INTEGER NOT NULL DEFAULT 0"},
                    "content": {"postgresql": "JSON", "sqlite": "JSON"},
@@ -831,6 +840,7 @@ class MemberProfile(Base):
     game_trial_used: Mapped[bool] = mapped_column(Boolean, default=False)
     allow_reconnect: Mapped[bool] = mapped_column(Boolean, default=True)
     allow_gifts: Mapped[bool] = mapped_column(Boolean, default=True)
+    show_coin_gifts: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
 
 
 class ShopQuote(Base):

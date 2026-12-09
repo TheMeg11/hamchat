@@ -19,9 +19,17 @@ DEFAULTS = {
     "theme_ocean": 15,
     "theme_garden": 15,
     "links": 20,
-    "rose": 3,
+    "rose": 5,
     "coffee": 5,
     "book": 8,
+    "flower": 3,
+    "heart": 5,
+    "candy": 6,
+    "chocolate": 10,
+    "cake": 12,
+    "balloon": 15,
+    "bouquet": 25,
+    "teddy": 50,
     "reconnectToman": 1000,
     "firstBaseCoins": 100,
     "firstBonusPct": 50,
@@ -54,9 +62,17 @@ PRODUCTS = {
     "rose": ("🌹 گل برای هم‌چت", "🌹 Rose for partner", "🌹 Роза собеседнику"),
     "coffee": ("☕ قهوه برای هم‌چت", "☕ Coffee for partner", "☕ Кофе собеседнику"),
     "book": ("📚 کتاب برای هم‌چت", "📚 Book for partner", "📚 Книга собеседнику"),
+    "flower": ("🌼 گل کوچک", "🌼 Small flower", "🌼 Цветок"),
+    "heart": ("❤️ قلب", "❤️ Heart", "❤️ Сердце"),
+    "candy": ("🍬 شیرینی", "🍬 Candy", "🍬 Конфета"),
+    "chocolate": ("🍫 شکلات", "🍫 Chocolate", "🍫 Шоколад"),
+    "cake": ("🍰 کیک", "🍰 Cake", "🍰 Торт"),
+    "balloon": ("🎈 بادکنک", "🎈 Balloon", "🎈 Шарик"),
+    "bouquet": ("💐 دسته‌گل", "💐 Bouquet", "💐 Букет"),
+    "teddy": ("🧸 عروسک", "🧸 Teddy bear", "🧸 Мишка"),
 }
 TIMED = {"vip30": timedelta(days=30), "pass60": timedelta(minutes=60)}
-VISUAL = {"rose", "coffee", "book"}
+VISUAL = {"rose", "coffee", "book", "flower", "heart", "candy", "chocolate", "cake", "balloon", "bouquet", "teddy"}
 
 
 class ShopError(ValueError):
@@ -225,7 +241,7 @@ async def quote(uid, sku, recipient_id=None):
         if target.id != uid:
             if sku not in TIMED and sku not in VISUAL:
                 raise ShopError("NOT_GIFTABLE")
-            if target.platform != u.platform or not await allowed_pair(s, u, target):
+            if (target.platform != u.platform and sku not in VISUAL) or not await allowed_pair(s, u, target):
                 raise ShopError("UNAVAILABLE")
             tp = await profile(s, target.id)
             if not tp.allow_gifts:

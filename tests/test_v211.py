@@ -151,8 +151,8 @@ async def test_keyboard_follows_the_user_home_search_chat_home(adapters):
         assert p.last_reply_kb()["mode"] == "chat"
         card = [k for k in glass_kbs(p) if any(str(d).startswith("lk:") for d in raw_datas(k))]
         assert card, p.inbox()
-        assert raw_datas(card[-1]) == {f"lk:{cid}:m", f"c:{cid}:chat_next",
-                                       f"c:{cid}:chat_end", f"c:{cid}:chat_report"}
+        assert raw_datas(card[-1]) == {f"lk:{cid}:m", f"gc:{cid}", f"c:{cid}:chat_gift",
+                                       f"c:{cid}:chat_fun", f"c:{cid}:chat_next", f"c:{cid}:chat_report"}
         assert "🤍 0" in [btn["text"] for row in card[-1] for btn in row]
     # ending the chat: the end message itself brings back the home keyboard
     t.mark(); b.mark()
