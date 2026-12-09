@@ -3209,6 +3209,7 @@ async def handle_callback(platform: str, query: dict) -> None:
         if user is None:
             return
         _touch_seen(user)
+        scoped_chat = False
         if data.startswith("c:"):
             try:
                 _, expected_chat, action = data.split(":", 2)
@@ -3217,6 +3218,7 @@ async def handle_callback(platform: str, query: dict) -> None:
                     await send(user, "not_in_chat", keyboard=search_cta(user.language))
                     return
                 data = action
+                scoped_chat = True
             except ValueError:
                 return
         # v2.4: blocked-bot user pressing any button returns to the active population
@@ -3671,13 +3673,30 @@ async def handle_callback(platform: str, query: dict) -> None:
                                 keyboard=chat_controls(user.language,
                                                        friend=(chat_now.kind or "anon") == "friend"))
             return
-        if data == "chat_next":
+        if data in ("chat_next", "chat_end"):
+            current = await service.active_chat_for(s, user.id)
+            if not current:
+                await s.commit()
+                await send(user, "not_in_chat", keyboard=search_cta(user.language))
+                return
+            cid = current.id
             await s.commit()
-            await do_next(user)
+            await send(user, "confirm_chat_next" if data == "chat_next" else "confirm_chat_end",
+                       keyboard=kb([btn(tr(user.language, "confirm_yes"), f"c:{cid}:confirm_{data}"),
+                                    btn(tr(user.language, "confirm_no"), f"c:{cid}:confirm_cancel")]),
+                       kind="note", chat_id=cid)
             return
-        if data == "chat_end":
+        if data == "confirm_cancel":
             await s.commit()
-            await do_stop(user)
+            return
+        if data in ("confirm_chat_next", "confirm_chat_end"):
+            if not scoped_chat:
+                return
+            await s.commit()
+            if data == "confirm_chat_next":
+                await do_next(user)
+            else:
+                await do_stop(user)
             return
         if data == "chat_block":
             await s.commit()

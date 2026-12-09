@@ -434,7 +434,7 @@ async def dashboard_metrics(request: Request, period: str = Query("24h", alias="
             Payment.status == "succeeded", Payment.currency == "XTR",
             Payment.created_at >= utcnow() - timedelta(days=30)))).scalar()
         toman = (await s.execute(select(func.coalesce(func.sum(Payment.amount), 0)).where(
-            Payment.status == "succeeded", Payment.currency != "XTR",
+            Payment.status == "succeeded", Payment.currency == "IRR",
             Payment.created_at >= utcnow() - timedelta(days=30)))).scalar()
         coins_issued = (await s.execute(select(func.coalesce(func.sum(CoinTransaction.amount), 0)).where(
             CoinTransaction.amount > 0, CoinTransaction.created_at >= utcnow() - timedelta(days=30)))).scalar()
@@ -500,7 +500,7 @@ async def dashboard_metrics(request: Request, period: str = Query("24h", alias="
             .where(ChatMessage.created_at >= since7).group_by(d_msg))).all()}
         rev_by_d = {r[0]: r[1] for r in (await s.execute(select(
             d_pay, func.coalesce(func.sum(Payment.amount), 0)).where(
-            Payment.status == "succeeded", Payment.currency != "XTR",
+            Payment.status == "succeeded", Payment.currency == "IRR",
             Payment.created_at >= since7).group_by(d_pay))).all()}
         ci_by_d = {r[0]: r[1] for r in (await s.execute(select(
             d_txn, func.coalesce(func.sum(CoinTransaction.amount), 0)).where(
@@ -517,7 +517,7 @@ async def dashboard_metrics(request: Request, period: str = Query("24h", alias="
             daily.append({"date": key,
                           "registrations": regs_by_d.get(key, 0),
                           "dau": act_by_d.get(key, 0),
-                          "revenueToman": rev_by_d.get(key, 0),
+                          "revenueToman": rev_by_d.get(key, 0) / 10,
                           "coinsIssued": ci_by_d.get(key, 0),
                           "coinsSpent": cs_by_d.get(key, 0)})
         mod_breakdown = [
@@ -551,7 +551,7 @@ async def dashboard_metrics(request: Request, period: str = Query("24h", alias="
             "signupFunnel": funnel,
             "searchingUsers": searching, "activeChats": active_chats, "chatsPerHour": chats_hr,
             "messagesPerHour": msgs_hr, "newRegistrations24h": new_reg, "telegramUsers": tg,
-            "baleUsers": bal, "revenueToman30d": toman, "revenueStars30d": stars,
+            "baleUsers": bal, "revenueToman30d": toman / 10, "revenueStars30d": stars,
             "coinsIssued30d": coins_issued, "coinsSpent30d": coins_spent,
             "pendingReports": pending, "autoBans24h": autobans, "manualBans24h": manualbans,
             "filteredMessages24h": filtered, "hourlyActivity": hourly, "dailyGrowth": daily,
@@ -1257,7 +1257,7 @@ async def list_chats(request: Request, userId: int | None = None, page: int = Qu
         if not any(service.has_perm(admin.role, perms, p) for p in ("chats.view_all", "chats.view_reported")):
             raise ApiErr(403, "مجوز مشاهده گفتگو را ندارید.", "FORBIDDEN")
         can_all = admin.role == "owner" and service.has_perm(admin.role, perms, "chats.view_all")
-        query = select(Chat).order_by(Chat.id.desc()).offset((page-1)*50).limit(50)
+        query = select(Chat).where(Chat.message_count > 0).order_by(Chat.id.desc()).offset((page-1)*50).limit(50)
         if userId is not None:
             query = query.where(or_(Chat.user_a_id == userId, Chat.user_b_id == userId))
         if not can_all:

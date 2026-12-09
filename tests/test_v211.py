@@ -158,6 +158,9 @@ async def test_keyboard_follows_the_user_home_search_chat_home(adapters):
     t.mark(); b.mark()
     await t.say(tr("fa", "btn_end"))
     async with db.session_scope() as s:
+        assert (await s.get(Chat, cid)).status == "active"
+    await t.press(f"c:{cid}:confirm_chat_end")
+    async with db.session_scope() as s:
         assert (await s.get(Chat, cid)).status == "ended"
     for p in (t, b):
         assert p.last_reply_kb().get("mode") == "home", p.inbox()
@@ -194,6 +197,7 @@ async def test_keyboard_labels_are_never_relayed_and_stale_buttons_rerender(adap
     assert "سلام خوبی؟" in b.texts()
     # stale chat keyboard after the chat ended: re-renders home, no error
     await b.press_chat("chat_end")
+    await b.press(f"c:{cid}:confirm_chat_end")
     t.mark()
     await t.say(tr("fa", "btn_next"))
     assert t.last_reply_kb().get("mode") == "home"
@@ -273,6 +277,7 @@ async def test_like_rules_strangers_old_chats_and_self(adapters):
     assert tg.toasts[-1][1] == tr("fa", "like_unavailable")
     # an ended chat keeps the card likeable for a day
     await t.press_chat("chat_end")
+    await t.press(f"c:{cid}:confirm_chat_end")
     await t.press(f"lk:{cid}")
     assert tg.toasts[-1][1] == tr("fa", "like_done")
     async with db.session_scope() as s:
@@ -518,3 +523,22 @@ async def test_scoped_drain_waits_only_for_its_own_update():
     assert fast_done.is_set() and not slow_done.is_set() and took < 0.3
     await panels.drain(timeout=5)       # outside a scope: waits for everything
     assert slow_done.is_set()
+
+
+@pytest.mark.asyncio
+async def test_chat_confirmation_cancel_and_stale_confirmation(adapters):
+    t, b = tina(), bardia()
+    cid = await pair(adapters, t, b)
+    await t.press_chat("chat_next")
+    assert f"c:{cid}:confirm_chat_next" in raw_datas(glass_kbs(t)[-1])
+    await t.press(f"c:{cid}:confirm_cancel")
+    assert await active_chat_id() == cid
+    # Bare, unscoped confirmation callbacks must never end a chat.
+    await t.press("confirm_chat_end")
+    assert await active_chat_id() == cid
+    await t.press_chat("chat_end")
+    await t.press(f"c:{cid}:confirm_chat_end")
+    assert await active_chat_id() is None
+    # An old confirmation cannot act on any future conversation.
+    await t.press(f"c:{cid}:confirm_chat_next")
+    assert await active_chat_id() is None

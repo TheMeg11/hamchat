@@ -152,7 +152,7 @@ _ACTIONS = {
     "btn_next": "chat_next", "btn_end": "chat_end", "btn_room_end": "chat_end",
     "btn_rk_fun": "chat_fun", "btn_chat_partner": "chat_partner",
     "btn_chat_safety": "chat_safety", "btn_chat_more": "chat_more",
-    "btn_chat_compat": "chat_compat",
+    "btn_chat_compat": "chat_compat", "btn_add_friend": "chat_addfriend",
 }
 # v2.12: colours of the normal (bottom) keyboard. Only buttons that should
 # stand out: the main action (blue), leaving/stopping (red) and coins (green).
@@ -166,7 +166,7 @@ REPLY_STYLES = {
 HOME_ACTIONS = {"search", "stop_search", "gh:home", "friends_list", "profile", "store",
                 "rewards", "home_more"}
 CHAT_ACTIONS = {"chat_next", "chat_end", "chat_fun", "chat_partner", "chat_safety",
-                "chat_more", "chat_compat"}
+                "chat_more", "chat_compat", "chat_addfriend"}
 
 
 def _label(lang: str, key: str) -> str:
@@ -187,11 +187,12 @@ def chat_keyboard(lang: str, *, friend: bool = False, admin: bool = False) -> di
     if friend:
         rows = [[_label(lang, "btn_rk_fun"), _label(lang, "btn_chat_compat")],
                 [_label(lang, "btn_chat_partner"), _label(lang, "btn_chat_more")],
-                [_label(lang, "btn_room_end")]]
+                [_label(lang, "btn_add_friend"), _label(lang, "btn_room_end")]]
     else:
         rows = [[_label(lang, "btn_next"), _label(lang, "btn_end")],
                 [_label(lang, "btn_rk_fun"), _label(lang, "btn_chat_partner")],
-                [_label(lang, "btn_chat_safety"), _label(lang, "btn_chat_more")]]
+                [_label(lang, "btn_chat_safety"), _label(lang, "btn_chat_more")],
+                [_label(lang, "btn_add_friend")]]
     if admin:
         rows.append([_label(lang, "btn_admin")])
     return {"keyboard": rows, "mode": "room" if friend else "chat",

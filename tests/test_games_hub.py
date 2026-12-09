@@ -158,7 +158,9 @@ async def test_link_is_one_time_self_and_expired(adapters):
     assert any("قبلاً استفاده شده" in t for t in k.texts())
     # expired link
     n.mark()
+    cid = await active_chat_id()
     await n.press("chat_end")
+    await n.press(f"c:{cid}:confirm_chat_end")
     await n.press("gh:pick:compat")
     t2 = link_token(n.texts())
     async with db.session_scope() as s:
@@ -208,6 +210,7 @@ async def test_ttt_free_in_friend_room_and_leave_room(adapters):
     # leave the room
     n.mark(); l.mark()
     await n.press_chat("chat_end")
+    await n.press(f"c:{cid}:confirm_chat_end")
     assert await active_chat_id() is None
     assert any("اتاق بازی" in t for t in l.texts())
     assert all("m:recon" not in str(k) for _, k in l.inbox())
@@ -228,6 +231,7 @@ async def test_next_in_friend_room_closes_instead_of_requeue(adapters):
     cid = await active_chat_id()
     assert cid
     await l.press(f"c:{cid}:chat_next")  # stale/old button
+    await l.press(f"c:{cid}:confirm_chat_next")
     assert await active_chat_id() is None
     async with db.session_scope() as s:
         q = (await s.execute(select(db.QueueEntry))).scalars().all()
@@ -258,6 +262,7 @@ async def test_blocked_and_busy_guests(adapters):
     assert any("گفتگوی دیگه" in t for t in k.texts())
     assert f"gi:join:{token}" in datas(k.last_kb())
     await k.press_chat("chat_end")
+    await k.press(f"c:{cid}:confirm_chat_end")
     await k.press(f"gi:join:{token}")
     async with db.session_scope() as s:
         chat = (await s.execute(select(Chat).where(Chat.status == "active"))).scalars().first()

@@ -1284,7 +1284,7 @@ async def test_web_auth_flow():
 
 
 @pytest.mark.asyncio
-async def test_web_history_permissions():
+async def test_web_history_permissions(adapters):
     """Owner sees all chats; moderator sees reported chats only; every access audited."""
     import httpx
     from app.main import app
@@ -1296,8 +1296,9 @@ async def test_web_history_permissions():
     async with db.session_scope() as s:
         ua = (await s.execute(select(User).where(User.platform_user_id == "971"))).scalar_one()
         ub = (await s.execute(select(User).where(User.platform_user_id == "972"))).scalar_one()
-        s.add(Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60"))
-        s.add(Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60", has_report=True))
+        s.add(Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60", message_count=1))
+        s.add(Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60", has_report=True, message_count=1))
+        s.add(Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60", message_count=0))
     async with db.session_scope() as s:
         s.add(WebAdmin(username="owner1", full_name="Owner", email="",
                        password_hash=security.hash_password("InitialPass123!"),
@@ -1472,6 +1473,11 @@ async def test_recent_pair_cooldown(adapters):
             "message": {"chat": {"id": int(pid)}}, "data": "gf_everyone"}})
     await bot_mod.process_update("telegram", {"update_id": 2710, "callback_query": {
         "id": "ce", "from": {"id": 994}, "message": {"chat": {"id": 994}}, "data": "chat_end"}})
+    async with db.session_scope() as s:
+        cid = (await s.execute(select(Chat.id).where(Chat.status == "active"))).scalar_one()
+    await bot_mod.process_update("telegram", {"update_id": 2711, "callback_query": {
+        "id": "ce_confirm", "from": {"id": 994}, "message": {"chat": {"id": 994}},
+        "data": f"c:{cid}:confirm_chat_end"}})
     # immediately re-search both: cooldown blocks re-pairing
     for pid in ("994", "995"):
         await bot_mod.process_update("telegram", {"update_id": 2720 + int(pid), "callback_query": {
@@ -3214,6 +3220,11 @@ async def test_single_active_keyboard_and_retired_chat_controls(adapters):
     await bot_mod.process_update("telegram", {"update_id": 301020, "callback_query": {
         "id": "pe", "from": {"id": 9401}, "message": {"chat": {"id": 9401}},
         "data": "chat_end"}})
+    async with db.session_scope() as s:
+        cid = (await s.execute(select(Chat.id).where(Chat.status == "active"))).scalar_one()
+    await bot_mod.process_update("telegram", {"update_id": 301021, "callback_query": {
+        "id": "pe_confirm", "from": {"id": 9401}, "message": {"chat": {"id": 9401}},
+        "data": f"c:{cid}:confirm_chat_end"}})
     assert bale.edits, "the partner's stale control panel must be edited away"
     # the newest panel the partner sees must be a fresh search CTA
     last_kb = [t[2] for t in bale.sent if t[2]][-1]
@@ -3823,7 +3834,8 @@ async def test_inchat_talk_panel_layout_and_strict_menu(adapters):
     from app import keyboards
     chat_kb = keyboards.chat_keyboard("fa")
     assert [[keyboards.action_for(lbl) for lbl in row] for row in chat_kb["keyboard"]] == [
-        ["chat_next", "chat_end"], ["chat_fun", "chat_partner"], ["chat_safety", "chat_more"]]
+        ["chat_next", "chat_end"], ["chat_fun", "chat_partner"], ["chat_safety", "chat_more"],
+        ["chat_addfriend"]]
     tg.sent.clear()
     _UPD_SEQ[0] += 1
     await bot_mod.process_update("telegram", {"update_id": _UPD_SEQ[0], "message": {
@@ -3890,6 +3902,7 @@ async def test_inchat_buttons_rejected_after_chat_end(adapters):
     tg, _ = adapters
     cid = await _matched_pair(adapters)
     await _press("telegram", 9701, f"c:{cid}:chat_end")
+    await _press("telegram", 9701, f"c:{cid}:confirm_chat_end")
     for action in ("chat_icebreaker", "chat_wyr", "chat_partner", "chat_safety", "chat_tools"):
         tg.sent.clear()
         await _press("telegram", 9701, action)
@@ -4068,6 +4081,7 @@ async def test_coins_out_starting_at_zero_tells_partner_once_and_end_button(adap
     await _press("bale", 9702, "m:coins")
     assert bale.sent and "back_home" not in _datas(bale.sent[-1][2])
     await _press("bale", 9702, f"c:{cid}:chat_end")
+    await _press("bale", 9702, f"c:{cid}:confirm_chat_end")
     async with db.session_scope() as s:
         assert (await s.get(Chat, cid)).status != "active"
 

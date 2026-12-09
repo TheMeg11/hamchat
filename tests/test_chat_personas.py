@@ -516,6 +516,7 @@ async def test_persona_partner_leaves_then_old_buttons_and_texts(adapters):
     s, o = sara(), omid()
     cid = await pair(adapters, s, o)
     await o.press(f"c:{cid}:chat_end")
+    await o.press(f"c:{cid}:confirm_chat_end")
     s.mark()
     await s.say("کجا رفتی؟")
     assert s.got("not_in_chat")

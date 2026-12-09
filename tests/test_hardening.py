@@ -190,7 +190,7 @@ async def test_restore_web_without_totp_and_real_upload(adapters):
 async def test_chat_history_is_lazy_and_bounded():
     a=await mk_user(pid="911"); b=await mk_user(pid="912")
     async with db.session_scope() as s:
-        chat=db.Chat(user_a_id=a.id,user_b_id=b.id,age_group="18-60")
+        chat=db.Chat(user_a_id=a.id,user_b_id=b.id,age_group="18-60",message_count=350)
         s.add(chat);await s.flush();cid=chat.id
         for i in range(350):s.add(db.ChatMessage(chat_id=cid,sender_id=a.id,msg_type="text",text=str(i)))
     async with client() as c:
