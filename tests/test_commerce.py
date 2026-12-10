@@ -47,36 +47,24 @@ async def buy(uid, sku, target=None):
     return await C.purchase(uid, q.id)
 
 
-async def test_vip_quote_confirmation_idempotency_stacking_and_expiry():
+async def test_removed_subscriptions_cannot_be_bought_or_unlock_products():
     u = await mk_user(coins=2000)
-    q = await C.quote(u.id, "vip30")
+    for sku in ("vip30", "pass60", "links", "starters"):
+        with pytest.raises(C.ShopError, match="NOT_FOUND"):
+            await C.quote(u.id, sku)
+    async with db.session_scope() as session:
+        session.add(db.MemberGrant(user_id=u.id, sku="vip30", purchase_id="legacy",
+                                   expires_at=db.utcnow() + timedelta(days=30)))
+    async with db.session_scope() as session:
+        assert not await C.owns(session, u.id, "games")
+        assert not await C.owns(session, u.id, "theme_ocean")
     assert await balance(u.id) == 2000
-    first, fresh = await C.purchase(u.id, q.id)
-    assert fresh and await balance(u.id) == 1700
-    assert not (await C.purchase(u.id, q.id))[1]
-    async with db.session_scope() as s:
-        assert await C.owns(s, u.id, "games") and await C.owns(s, u.id, "links")
-        assert not await C.pass_active(s, u.id)  # No hidden unlimited-message promise.
-        assert (
-            await s.execute(select(func.count(db.MemberGrant.id)))
-        ).scalar_one() == 1
-    await buy(u.id, "vip30")
-    async with db.session_scope() as s:
-        expiry = (
-            await s.execute(select(func.max(db.MemberGrant.expires_at)))
-        ).scalar_one()
-        assert expiry > db.utcnow() + timedelta(days=59)
-        grants = list((await s.execute(select(db.MemberGrant))).scalars())
-        for grant in grants:
-            grant.expires_at = db.utcnow() - timedelta(seconds=1)
-    async with db.session_scope() as s:
-        assert not await C.owns(s, u.id, "games")
 
 
 async def test_quote_ownership_expiry_price_snapshot_and_no_negative_balance():
     u = await mk_user(coins=1)
     other = await mk_user(pid="200")
-    q = await C.quote(u.id, "vip30")
+    q = await C.quote(u.id, "games")
     with pytest.raises(C.ShopError, match="STALE"):
         await C.purchase(other.id, q.id)
     with pytest.raises(C.ShopError, match="BALANCE"):
@@ -84,11 +72,11 @@ async def test_quote_ownership_expiry_price_snapshot_and_no_negative_balance():
     assert await balance(u.id) == 1
     async with db.session_scope() as s:
         await service.credit(s, await s.get(db.User, u.id), 500, "test")
-        cfg = dict(C.DEFAULTS, vip30=900)
+        cfg = dict(C.DEFAULTS, games=900)
         await service.set_setting(s, "monetization", cfg)
     await C.purchase(u.id, q.id)
-    assert await balance(u.id) == 201  # Honor quoted 300, not new price 900.
-    stale = await C.quote(u.id, "pass60")
+    assert await balance(u.id) == 476  # Honor quoted 25, not new price 900.
+    stale = await C.quote(u.id, "theme_garden")
     async with db.session_scope() as s:
         (await s.get(db.ShopQuote, stale.id)).expires_at = db.utcnow() - timedelta(
             seconds=1
@@ -111,9 +99,9 @@ async def test_discount_real_quota_expiry_and_single_use():
         )
     assert await C.redeem(a.id, "ten") == ("discount", 10)
     await C.redeem(b.id, "TEN")
-    qa = await C.quote(a.id, "vip30")
-    qb = await C.quote(b.id, "vip30")
-    assert qa.coins == 270 and await balance(a.id) == 1000
+    qa = await C.quote(a.id, "games")
+    qb = await C.quote(b.id, "games")
+    assert qa.coins == 23 and await balance(a.id) == 1000
     await C.purchase(a.id, qa.id)
     with pytest.raises(C.ShopError, match="PROMO_INVALID"):
         await C.purchase(b.id, qb.id)
@@ -167,15 +155,15 @@ async def test_first_purchase_invoice_is_single_and_settles_once():
         await C.first_order(a.id)
 
 
-async def test_gift_membership_uses_recipient_and_respects_block_and_opt_out():
+async def test_visual_gift_uses_recipient_and_respects_block():
     a, b, cid = await pair()
-    q, fresh = await buy(a.id, "vip30", b.id)
-    assert fresh and await balance(a.id) == 1700 and await balance(b.id) == 100
-    async with db.session_scope() as s:
-        assert await C.owns(s, b.id, "games") and not await C.owns(s, a.id, "vip30")
-        s.add(db.Block(blocker_id=b.id, blocked_id=a.id))
+    q, fresh = await buy(a.id, "rose", b.id)
+    assert fresh and q.recipient_id == b.id
+    assert await balance(a.id) == 1995 and await balance(b.id) == 100
+    async with db.session_scope() as session:
+        session.add(db.Block(blocker_id=b.id, blocked_id=a.id))
     with pytest.raises(C.ShopError, match="UNAVAILABLE"):
-        await C.quote(a.id, "pass60", b.id)
+        await C.quote(a.id, "rose", b.id)
 
 
 async def test_visual_gift_failure_refunds_once(adapters):
@@ -231,9 +219,12 @@ async def test_card_preview_free_and_theme_applies_only_with_access(adapters):
         await C.quote(a.id, "theme_ocean")
 
 
-async def test_pass_zero_message_cost_only_until_expiry(adapters):
+async def test_removed_pass_never_bypasses_message_cost(adapters):
     a, b, cid = await pair()
-    await buy(a.id, "pass60")
+    # Legacy database rows cannot restore a deleted message-pass bypass.
+    async with db.session_scope() as session:
+        session.add(db.MemberGrant(user_id=a.id, sku="pass60", purchase_id="legacy-pass",
+                                   expires_at=db.utcnow() + timedelta(hours=1)))
     before = await balance(a.id)
     await bot.process_update(
         "telegram",
@@ -247,7 +238,7 @@ async def test_pass_zero_message_cost_only_until_expiry(adapters):
             },
         },
     )
-    assert await balance(a.id) == before
+    assert await balance(a.id) == before - 1
     async with db.session_scope() as s:
         grant = (
             await s.execute(
@@ -267,7 +258,7 @@ async def test_pass_zero_message_cost_only_until_expiry(adapters):
             },
         },
     )
-    assert await balance(a.id) == before - 1
+    assert await balance(a.id) == before - 2
 
 
 async def test_tictactoe_consent_board_turns_replay_and_win():
@@ -546,7 +537,7 @@ async def test_visual_interrupted_delivery_recovers_without_double_credit(adapte
 
 async def test_gift_recipient_optout_rechecked_at_confirmation():
     a, b, cid = await pair()
-    q = await C.quote(a.id, "pass60", b.id)
+    q = await C.quote(a.id, "rose", b.id)
     async with db.session_scope() as s:
         (await C.profile(s, b.id)).allow_gifts = False
     with pytest.raises(C.ShopError, match="UNAVAILABLE"):

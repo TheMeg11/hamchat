@@ -548,6 +548,20 @@ class AnonThread(Base):
     __table_args__ = (UniqueConstraint("owner_id", "sender_id", name="uq_anon_thread"),)
 
 
+class AnonMessage(Base):
+    """Durable per-message anonymous history; identities stay admin-only."""
+    __tablename__ = "anon_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    thread_id: Mapped[int] = mapped_column(ForeignKey("anon_threads.id"), index=True)
+    sender_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    text: Mapped[str] = mapped_column(Text())
+    status: Mapped[str] = mapped_column(String(24), default="stored")
+    is_reply: Mapped[bool] = mapped_column(Boolean, default=False)
+    legacy_snapshot: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow, index=True)
+
+
 class DictionaryWord(Base):
     __tablename__ = "moderation_dictionary"
     id: Mapped[int] = mapped_column(primary_key=True)

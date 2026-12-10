@@ -165,7 +165,9 @@ def datas(kb) -> set:
     out = set()
     if isinstance(kb, dict):    # v2.11 normal keyboard: label -> bot action
         from app import keyboards
-        return {keyboards.action_for(lbl) or lbl for row in kb.get("keyboard") or [] for lbl in row}
+        labels = [button if isinstance(button, str) else button["text"]
+                  for row in kb.get("keyboard") or [] for button in row]
+        return {keyboards.action_for(label) or label for label in labels}
     for row in kb or []:
         for b in row:
             d = b.get("callback_data", "")

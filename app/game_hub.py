@@ -172,10 +172,9 @@ async def create_link(user, kind: str) -> None:
         "👆 Отправьте её другу. Она одноразовая и действует 24 часа; "
         "как только её откроют, начнётся приватная комната и игра.",
     )
-    rows = []
+    from .bot import copy_link_row
+    rows = copy_link_row(user, link)
     if user.platform == "telegram":
-        rows.append([{"text": L(user, "📋 کپی لینک", "📋 Copy link", "📋 Копировать"),
-                      "copy_text": {"text": link}}])
         from urllib.parse import quote
         share = ("https://t.me/share/url?url=" + quote(link, safe="")
                  + "&text=" + quote(L(user, f"بیا با هم «{name}» بازی کنیم 🎮",

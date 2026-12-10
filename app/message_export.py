@@ -96,6 +96,27 @@ async def build(s, user: db.User, actor: str) -> tuple[str, bytes, dict]:
                 content += f"  ⟨فیلتر: {m.flag_reason or 'flagged'}⟩"
             content = content.replace("\n", "\n" + " " * 4)
             body.append(f"[{_ts(m.created_at)}] {who}: {content}")
+    remaining = max(0, MAX_MESSAGES - total)
+    anon = list(await s.scalars(select(db.AnonMessage).where(or_(
+        db.AnonMessage.sender_id == user.id, db.AnonMessage.recipient_id == user.id))
+        .order_by(db.AnonMessage.created_at, db.AnonMessage.id).limit(remaining + 1)))
+    if len(anon) > remaining:
+        truncated = True
+        anon = anon[:remaining]
+    if anon:
+        ids = {m.sender_id for m in anon} | {m.recipient_id for m in anon}
+        people = {p.id: p for p in await s.scalars(select(db.User).where(db.User.id.in_(ids)))}
+        body += ["", "=" * 64, "پیام‌های ناشناس ارسالی و دریافتی", "=" * 64]
+        for m in anon:
+            total += 1
+            if m.sender_id == user.id:
+                mine += 1
+            else:
+                theirs += 1
+            content = m.text.replace("\r", "").replace("\n", "\n    ")
+            legacy = " · آخرین متن قدیمی" if m.legacy_snapshot else ""
+            body.append(f"[{_ts(m.created_at)}] {_who(people.get(m.sender_id))} → "
+                        f"{_who(people.get(m.recipient_id))} ({m.status}{legacy}): {content}")
     header = [
         "HamChat — خروجی کامل پیام‌های کاربر",
         "=" * 64,
@@ -113,6 +134,6 @@ async def build(s, user: db.User, actor: str) -> tuple[str, bytes, dict]:
     stamp = db.utcnow().strftime("%Y%m%d-%H%M")
     filename = f"hamchat-messages-{user.public_id}-{stamp}.txt"
     stats = {"chats": len(chats), "messages": total, "own": mine, "partner": theirs,
-             "truncated": truncated}
+             "truncated": truncated, "anonymous": len(anon)}
     # BOM so Windows Notepad shows Persian correctly
     return filename, ("\ufeff" + text).encode("utf-8"), stats

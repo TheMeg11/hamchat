@@ -12,13 +12,9 @@ from . import db, service
 
 DEFAULTS = {
     "enabled": True,
-    "vip30": 300,
-    "pass60": 20,
-    "starters": 10,
     "games": 25,
     "theme_ocean": 15,
     "theme_garden": 15,
-    "links": 20,
     # Visual gifts (overhaul 2026-12-09): rose is exactly 5 coins and the
     # teddy bear exactly 50 by product decision; the teddy bear must remain the
     # most expensive visual gift (enforced in gifts.check_prices).
@@ -40,12 +36,6 @@ DEFAULTS = {
 }
 # Values are configurable COIN prices, not claims about live exchange rates.
 PRODUCTS = {
-    "vip30": ("⭐ VIP سی‌روزه", "⭐ 30-day VIP", "⭐ VIP на 30 дней"),
-    "pass60": (
-        "🎫 پاس پیام ۶۰ دقیقه‌ای",
-        "🎫 60-minute message pass",
-        "🎫 Пропуск на 60 минут",
-    ),
     "games": (
         "🎮 دوز و چالش همکاری",
         "🎮 Tic-tac-toe + co-op",
@@ -77,7 +67,6 @@ RETIRED = {
         "🔗 Шесть тематических ссылок",
     ),
 }
-TIMED = {"vip30": timedelta(days=30), "pass60": timedelta(minutes=60)}
 VISUAL = {"rose", "candy", "heart", "coffee", "book", "balloon", "cake", "bouquet", "teddy"}
 
 
@@ -95,7 +84,8 @@ def name(user, sku):
 
 
 async def config(s):
-    return {**DEFAULTS, **((await service.get_setting(s, "monetization")) or {})}
+    saved = (await service.get_setting(s, "monetization")) or {}
+    return {**DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS or k == "visualGifts"}}
 
 
 async def lock_users(s, ids):
@@ -143,11 +133,7 @@ async def allowed_pair(s, a, b):
 
 
 async def owns(s, uid, sku):
-    keys = (
-        [sku, "vip30"]
-        if sku in {"starters", "games", "links", "theme_ocean", "theme_garden"}
-        else [sku]
-    )
+    keys = [sku]
     return (
         await s.execute(
             select(db.MemberGrant.id)
@@ -158,21 +144,6 @@ async def owns(s, uid, sku):
                     db.MemberGrant.expires_at.is_(None),
                     db.MemberGrant.expires_at > db.utcnow(),
                 ),
-            )
-            .limit(1)
-        )
-    ).scalar_one_or_none() is not None
-
-
-async def pass_active(s, uid):
-    # VIP does not silently include unlimited messages. Only this explicit pass.
-    return (
-        await s.execute(
-            select(db.MemberGrant.id)
-            .where(
-                db.MemberGrant.user_id == uid,
-                db.MemberGrant.sku == "pass60",
-                db.MemberGrant.expires_at > db.utcnow(),
             )
             .limit(1)
         )
@@ -245,30 +216,13 @@ async def quote(uid, sku, recipient_id=None):
             raise ShopError("UNAVAILABLE")
         detail = {}
         if target.id != uid:
-            if sku not in TIMED and sku not in VISUAL:
+            if sku not in VISUAL:
                 raise ShopError("NOT_GIFTABLE")
-            # Visual gifts work across Telegram/Bale (cross-platform chats);
-            # timed gifts stay same-platform because of their notification UX.
-            if sku in TIMED and target.platform != u.platform:
-                raise ShopError("UNAVAILABLE")
             if not await allowed_pair(s, u, target):
                 raise ShopError("UNAVAILABLE")
             tp = await profile(s, target.id)
             if not tp.allow_gifts:
                 raise ShopError("UNAVAILABLE")
-            if sku in TIMED:
-                chat = await service.active_chat_for(s, uid)
-                friend = (
-                    await s.execute(
-                        select(db.Friend.id).where(
-                            db.Friend.user_id == uid, db.Friend.friend_id == target.id
-                        )
-                    )
-                ).scalar_one_or_none()
-                if not friend and (
-                    not chat or target.id not in (chat.user_a_id, chat.user_b_id)
-                ):
-                    raise ShopError("UNAVAILABLE")
             if sku in VISUAL:
                 # v2.15: a visual (wallet) gift needs an active chat only when
                 # it is sent FROM one (the chat id is then recorded for the
@@ -279,7 +233,7 @@ async def quote(uid, sku, recipient_id=None):
                     detail["chat"] = chat.id
         elif sku in VISUAL:
             raise ShopError("NOT_GIFTABLE")
-        if sku not in TIMED and sku not in VISUAL and await owns(s, target.id, sku):
+        if sku not in VISUAL and await owns(s, target.id, sku):
             raise ShopError("OWNED")
         p = await profile(s, uid)
         cost = int(cfg[sku])
@@ -318,6 +272,8 @@ async def purchase(uid, quote_id):
             raise ShopError("STALE")
         if q.status in {"paid", "delivered"}:
             return q, False
+        if q.sku not in PRODUCTS:
+            raise ShopError("NOT_FOUND")
         if q.status != "quoted" or q.expires_at <= db.utcnow():
             raise ShopError("STALE")
         users = await lock_users(s, [uid, q.recipient_id])
@@ -333,26 +289,13 @@ async def purchase(uid, quote_id):
             or not (await profile(s, target.id)).allow_gifts
         ):
             raise ShopError("UNAVAILABLE")
-        if target.id != uid and q.sku in TIMED:
-            chat = await service.active_chat_for(s, uid)
-            friend = (
-                await s.execute(
-                    select(db.Friend.id).where(
-                        db.Friend.user_id == uid, db.Friend.friend_id == target.id
-                    )
-                )
-            ).scalar_one_or_none()
-            if not friend and (
-                not chat or target.id not in (chat.user_a_id, chat.user_b_id)
-            ):
-                raise ShopError("UNAVAILABLE")
         if q.sku in VISUAL:
             chat_id = (q.detail or {}).get("chat")
             if chat_id:                      # chat-scoped gift: chat must still be on
                 chat = await s.get(db.Chat, chat_id)
                 if not chat or chat.status != "active":
                     raise ShopError("STALE")
-        elif q.sku not in TIMED and await owns(s, target.id, q.sku):
+        elif await owns(s, target.id, q.sku):
             raise ShopError("OWNED")
         promo = None
         if q.detail.get("coupon"):
@@ -378,20 +321,9 @@ async def purchase(uid, quote_id):
             (await profile(s, uid)).active_coupon = None
         q.status = "paid"
         if q.sku not in VISUAL:
-            expiry = None
-            if q.sku in TIMED:
-                latest = (
-                    await s.execute(
-                        select(func.max(db.MemberGrant.expires_at)).where(
-                            db.MemberGrant.user_id == target.id,
-                            db.MemberGrant.sku == q.sku,
-                        )
-                    )
-                ).scalar_one()
-                expiry = max(latest or db.utcnow(), db.utcnow()) + TIMED[q.sku]
             s.add(
                 db.MemberGrant(
-                    user_id=target.id, sku=q.sku, purchase_id=q.id, expires_at=expiry
+                    user_id=target.id, sku=q.sku, purchase_id=q.id, expires_at=None
                 )
             )
             if q.sku.startswith("theme_"):
@@ -422,26 +354,6 @@ async def refund_visual(quote_id):
         q.status = "refunded"
         from . import gifts as _gifts
         await _gifts.mark_refunded(s, quote_id)
-
-
-async def create_topic(uid, label):
-    if label not in {"questions", "feedback", "friends", "work", "ideas", "other"}:
-        raise ShopError("NOT_FOUND")
-    async with db.session_scope() as s:
-        await lock_users(s, [uid])
-        if not await owns(s, uid, "links"):
-            raise ShopError("LOCKED")
-        count = (
-            await s.execute(
-                select(func.count(db.TopicLink.id)).where(db.TopicLink.owner_id == uid)
-            )
-        ).scalar_one()
-        if count >= 6:
-            raise ShopError("LIMIT")
-        item = db.TopicLink(id=secrets.token_urlsafe(12), owner_id=uid, label=label)
-        s.add(item)
-        await s.flush()
-        return item
 
 
 async def first_order(uid):

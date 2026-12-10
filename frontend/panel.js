@@ -1,3 +1,4 @@
+import {createAdminActivity} from "./components/admin-activity.js";
 import {createMonetizationScreen} from "./components/monetization.js";
 import {createPasswordChangeForm} from "./components/password-change.js";
 import {createAccessibility, isTypingTarget} from "./components/accessibility.js";
@@ -16210,7 +16211,7 @@ const Gd = Date.now(),
     {
       id: "pkg-1500",
       coins: 1500,
-      title: "بسته ویژه VIP",
+      title: "بسته ویژه سکه",
       badge: "بیشترین تخفیف",
       telegramStarsPrice: 580,
       baleTomanPrice: 519e3,
@@ -21545,7 +21546,7 @@ const Qu = [
     },
     {
       path: "/monetization",
-      label: "محصولات و اشتراک",
+      label: "محصولات و کدها",
       group: "اقتصاد و فروش",
       icon: ET,
       permission: "store.manage",
@@ -57410,6 +57411,7 @@ function gme() {
           ],
         }),
       }),
+      u.jsx(AnonymousMessages, {}),
       u.jsxs("div", {
         className: "grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3",
         children: [
@@ -57505,7 +57507,7 @@ function gme() {
             toLabel: "اعضای جدید",
           }),
           u.jsx(He, {
-            label: "درآمد ۳۰ روزه (بله + تلگرام)",
+            label: "درآمد ریالی ۳۰ روزه (نمایش به تومان)",
             value: H0(l.revenueToman30d),
             subtext: `تلگرام استارز: ${F0(l.revenueStars30d)}`,
             icon: u.jsx(JT, { className: "size-5" }),
@@ -57514,9 +57516,9 @@ function gme() {
             toLabel: "پرداخت‌ها",
           }),
           u.jsx(He, {
-            label: "گردش سکه (صادرشده / مصرف‌شده)",
-            value: ve(l.coinsIssued30d),
-            subtext: `مصرف‌شده: ${ve(l.coinsSpent30d)} سکه` +
+            label: "سکه موجود در کیف پول تمام کاربران",
+            value: ve(l.walletCoinsTotal),
+            subtext: `۳۰ روز: صادرشده ${ve(l.coinsIssued30d)} · مصرف‌شده ${ve(l.coinsSpent30d)} سکه` +
               (l.coinsIssued30d > 0 ? ` (نرخ مصرف ${ve(Math.round((l.coinsSpent30d / l.coinsIssued30d) * 100))}٪)` : ""),
             icon: u.jsx(Cs, { className: "size-5" }),
             tone: "accent",
@@ -60283,6 +60285,7 @@ function Ame() {
             ],
           }),
       }),
+      u.jsx(WalletSupply, {}),
       u.jsxs("div", {
         className: "grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5",
         children: [
@@ -65636,10 +65639,11 @@ function Vme() {
         })
     : u.jsx(en, {});
 }
+const {AnonymousMessages, WalletSupply, UserRecords} = createAdminActivity({b,u,Te,Bt});
 const MonetizationScreen = createMonetizationScreen({b,u,Te,Ke,Ae,ln,Bt});
 const ReferralEarningsScreen = createReferralEarningsScreen({b,u,Te,Ke,Ae,ln,Bt,fe,xr,Ms,ve});
 const PasswordChangeForm = createPasswordChangeForm({b,u,ln,Te,Ke,Ae});
-const UsersManagerScreen = createUsersManager({b,u,Te,Bt,ln,Ae,fe,Ke,Xt,Ms,xr,sr,ve,tt,JB,Ma,Yl,Sr,isTypingTarget,icons:{open:EL,reset:mT,coins:Cs,ban:lx,check:Xr,copy:cx}});
+const UsersManagerScreen = createUsersManager({b,u,Te,Bt,ln,Ae,fe,Ke,Xt,Ms,xr,sr,ve,tt,JB,Ma,Yl,Sr,isTypingTarget,AnonymousMessages,UserRecords,icons:{open:EL,reset:mT,coins:Cs,ban:lx,check:Xr,copy:cx}});
 const FinanceReportScreen = createFinanceReportScreen({b,u,Te,Ke,Ae,ln,Bt,fe,ve});
 const HealthScreen = createHealthScreen({b,u,Te,Ae,ln,Bt,ve});
 

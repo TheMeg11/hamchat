@@ -213,13 +213,13 @@ def test_normal_keyboard_highlights_only_key_buttons_on_telegram():
     home = styles(keyboards.home_keyboard("fa"))
     # Overhaul §15: «بازی با دوستان» is consolidated into 👥 دوستان.
     assert home == {"search": "primary", "friends_list": None, "profile": None,
-                    "store": "success", "rewards": "success", "home_more": None}
+                    "wallet": "success", "rewards": "success", "settings_help": None}
     assert styles(keyboards.home_keyboard("en", searching=True))["stop_search"] == "danger"
     chat = styles(keyboards.chat_keyboard("fa"))
     # v2.16: the bottom keyboard's end button was replaced by add-to-friends
     assert chat["chat_next"] == "primary" and chat["chat_addfriend"] == "success"
-    assert chat.get("chat_end") is None    # end lives in the glass panel now
-    assert sum(1 for v in chat.values() if v) == 2
+    assert chat.get("chat_end") == "danger"    # end lives in the glass panel now
+    assert sum(1 for v in chat.values() if v) == 3
     room = styles(keyboards.chat_keyboard("ru", friend=True))
     assert room["chat_end"] == "danger" and sum(1 for v in room.values() if v) == 1
     # Bale: no colours at all

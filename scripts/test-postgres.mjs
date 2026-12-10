@@ -9,7 +9,7 @@ const pg = new EmbeddedPostgres({databaseDir:directory, user:'postgres',password
 try {
   await pg.initialise(); await pg.start(); await pg.createDatabase('hamchat_test');
   const result = await new Promise((resolve,reject)=>{
-    const child = spawn('.venv/bin/python',['-m','pytest','tests/test_postgres.py','-q'],{stdio:'inherit',env:{...process.env,TEST_PG_URL:'postgresql+asyncpg://postgres:local-test-only@127.0.0.1:55432/hamchat_test'}});
+    const child = spawn('.venv/bin/python',['-m','pytest','tests/test_postgres.py','-q',...process.argv.slice(2)],{stdio:'inherit',env:{...process.env,TEST_PG_URL:'postgresql+asyncpg://postgres:local-test-only@127.0.0.1:55432/hamchat_test'}});
     child.on('exit',resolve);child.on('error',reject);
   });
   process.exitCode = result;

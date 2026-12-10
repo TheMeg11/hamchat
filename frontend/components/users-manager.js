@@ -11,7 +11,6 @@ const SEGMENTS = [
   { value: "reported", key: "reported", label: "گزارش‌شده", tone: "rose" },
   { value: "violations", key: "violations", label: "دارای تخلف", tone: "amber" },
   { value: "banned_any", key: "banned", label: "مسدود", tone: "rose" },
-  { value: "vip", key: "vip", label: "VIP فعال", tone: "amber" },
   { value: "new24h", key: "new24h", label: "عضو جدید ۲۴ ساعت", tone: "mint" },
   { value: "incomplete", key: "incomplete", label: "ثبت‌نام ناقص", tone: "neutral" },
   { value: "blocked_bot", key: "blockedBot", label: "ربات را بلاک کرده", tone: "neutral" },
@@ -25,7 +24,6 @@ const STATUS_OPTIONS = [
   ["searching", "در صف جستجو"],
   ["reported", "گزارش‌شده"],
   ["violations", "دارای تخلف"],
-  ["vip", "VIP فعال"],
   ["banned_any", "همه مسدودها"],
   ["temp_banned", "مسدود موقت"],
   ["perm_banned", "مسدود دائم"],
@@ -89,7 +87,7 @@ const TX_LABEL = {
 };
 
 export function createUsersManager(deps) {
-  const { b, u, Te, Bt, ln, Ae, fe, Ke, Xt, Ms, xr, sr, ve, tt, JB, Ma, Yl, Sr, isTypingTarget, icons = {} } = deps;
+  const { b, u, Te, Bt, ln, Ae, fe, Ke, Xt, Ms, xr, sr, ve, tt, JB, Ma, Yl, Sr, isTypingTarget, AnonymousMessages, UserRecords, icons = {} } = deps;
   const ico = (name, fallback) => (icons[name] ? u.jsx(icons[name], { className: "um-ico", "aria-hidden": true }) : fallback);
   const el = (type, props, ...children) =>
     u.jsx(type, {
@@ -141,8 +139,6 @@ export function createUsersManager(deps) {
     if (x.inChat) out.push(u.jsx(fe, { tone: "sky", children: "💬 در گفتگو" }, "chat"));
     else if (x.searching) out.push(u.jsx(fe, { tone: "lavender", children: "🔎 در صف" }, "q"));
     else if (x.online) out.push(u.jsx(fe, { tone: "mint", children: "● آنلاین" }, "on"));
-    if (x.vipActive) out.push(u.jsx(fe, { tone: "amber", children: "⭐ VIP" }, "vip"));
-    if (x.passActive && !compact) out.push(u.jsx(fe, { tone: "amber", children: "🎫 پاس" }, "pass"));
     if (x.ageGroup === "incomplete") out.push(u.jsx(fe, { tone: "neutral", children: "ناقص" }, "inc"));
     if (x.botBlocked) out.push(u.jsx(fe, { tone: "neutral", children: "بلاک ربات" }, "bb"));
     if (x.reportsReceived > 0 && !compact)
@@ -286,6 +282,8 @@ export function createUsersManager(deps) {
       { value: "overview", label: "نمای کلی" },
       { value: "actions", label: "اقدامات سریع" },
       { value: "chats", label: "گفتگوها", count: data?.chats?.length },
+      ...(perms.viewAnonymous ? [{ value: "anonymous", label: "پیام‌های ناشناس", count: data?.anonymousTotal }] : []),
+      ...(perms.viewRecords ? [{ value: "records", label: "پرداخت‌ها و هدیه‌ها" }] : []),
       ...(perms.viewTransactions ? [{ value: "wallet", label: "کیف‌پول", count: data?.transactions?.length }] : []),
       {
         value: "safety",
@@ -573,19 +571,7 @@ export function createUsersManager(deps) {
               children: "📩 ارسال پیام",
             }),
           ),
-        perms.coins &&
-          section(
-            "اشتراک VIP و پاس پیام",
-            el(
-              "div",
-              { className: "um-row-actions" },
-              u.jsx(Ae, { size: "sm", variant: "secondary", loading: busy, onClick: () => act(() => Te(`/users/${x.id}/entitlements`, { method: "POST", body: { sku: "vip30", action: "grant", days: 30 } }), "VIP سی‌روزه فعال شد"), children: "⭐ VIP ۳۰ روزه" }),
-              u.jsx(Ae, { size: "sm", variant: "secondary", loading: busy, onClick: () => act(() => Te(`/users/${x.id}/entitlements`, { method: "POST", body: { sku: "vip30", action: "grant", days: 7 } }), "VIP هفت‌روزه فعال شد"), children: "⭐ VIP ۷ روزه" }),
-              u.jsx(Ae, { size: "sm", variant: "secondary", loading: busy, onClick: () => act(() => Te(`/users/${x.id}/entitlements`, { method: "POST", body: { sku: "pass60", action: "grant", minutes: 60 } }), "پاس پیام فعال شد"), children: "🎫 پاس ۶۰ دقیقه" }),
-              x.vipActive && u.jsx(ConfirmButton, { disabled: busy, onConfirm: () => act(() => Te(`/users/${x.id}/entitlements`, { method: "POST", body: { sku: "vip30", action: "revoke" } }), "VIP لغو شد"), children: "لغو VIP" }),
-              x.passActive && u.jsx(ConfirmButton, { disabled: busy, onConfirm: () => act(() => Te(`/users/${x.id}/entitlements`, { method: "POST", body: { sku: "pass60", action: "revoke" } }), "پاس لغو شد"), children: "لغو پاس" }),
-            ),
-          ),
+
         perms.edit &&
           section(
             "بازنشانی وضعیت ربات و نشست",
@@ -740,6 +726,8 @@ export function createUsersManager(deps) {
             ),
       );
 
+      const records = u.jsx(UserRecords, { userId: x.id });
+
       const safety = el(
         "div",
         { className: "um-stack" },
@@ -858,7 +846,7 @@ export function createUsersManager(deps) {
         el(
           "div",
           { role: "tabpanel", id: `um-tab-panel-${tab}`, "aria-labelledby": `um-tab-${tab}`, tabIndex: 0, className: "um-tabpanel" },
-          tab === "overview" ? overview : tab === "actions" ? actions : tab === "chats" ? chats : tab === "wallet" ? wallet : tab === "safety" ? safety : profileForm,
+          tab === "anonymous" ? u.jsx(AnonymousMessages, { userId: x.id }) : tab === "records" ? records : tab === "overview" ? overview : tab === "actions" ? actions : tab === "chats" ? chats : tab === "wallet" ? wallet : tab === "safety" ? safety : profileForm,
         ),
       );
     }
@@ -969,7 +957,7 @@ export function createUsersManager(deps) {
     const [status, setStatus] = b.useState(initial.get("status") || "all");
     const [ageGroup, setAgeGroup] = b.useState("all");
     const [gender, setGender] = b.useState("all");
-    const [sort, setSort] = b.useState("id:desc");
+    const [sort, setSort] = b.useState(SORT_OPTIONS.some(([v]) => v === initial.get("sort")) ? initial.get("sort") : "id:desc");
     const [page, setPage] = b.useState(1);
     const [pageSize, setPageSize] = b.useState(50);
     const [rows, setRows] = b.useState([]);
@@ -1101,7 +1089,7 @@ export function createUsersManager(deps) {
           all.push(...chunk);
           if (chunk.length < 100) break;
         }
-        const cols = ["id", "publicId", "displayName", "username", "platform", "platformUserId", "gender", "age", "status", "coinBalance", "totalChats", "totalMessages", "reportsReceived", "inChat", "vipActive", "registeredAt", "lastSeenAt"];
+        const cols = ["id", "publicId", "displayName", "username", "platform", "platformUserId", "gender", "age", "status", "coinBalance", "totalChats", "totalMessages", "reportsReceived", "inChat", "registeredAt", "lastSeenAt"];
         const esc = (v) => {
           const s = v === null || v === undefined ? "" : String(v);
           const safe = /^[=+\-@\t\r]/.test(s) ? "'" + s : s; // CSV formula-injection guard

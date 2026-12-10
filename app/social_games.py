@@ -55,7 +55,7 @@ KIND_LABELS: dict[str, tuple] = {
 FEE_KINDS = {"ttt", "compat"}
 ENTRY_FEE_COINS = 1
 # Co-op keeps its established entitlement rule (one free hosted trial, then
-# the Games/VIP entitlement) in anonymous chats; friend rooms stay free.
+# the Games entitlement) in anonymous chats; friend rooms stay free.
 PAID_KINDS = {"coop"}
 COMPAT_ROUND = 5
 COMMON_ROUND = 5
@@ -227,6 +227,11 @@ async def invite(uid, kind):
             else:
                 existing.message_b = None
             return existing.id
+        # Validate affordability BEFORE persisting/publishing an invitation.
+        # Do not charge/reserve here; acceptance still performs the atomic
+        # debit because the host may spend their coins in the meantime.
+        if users[uid].coin_balance < entry_fee(chat, kind):
+            raise commerce.ShopError("BALANCE")
         if not is_free(chat, kind):
             p = await commerce.profile(s, uid)
             if p.game_trial_used and not await commerce.owns(s, uid, "games"):

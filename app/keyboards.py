@@ -20,6 +20,7 @@ can be unit-tested and imported from the platform layer.
 """
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import Optional
 
@@ -147,12 +148,12 @@ def build_markup(keyboard, *, colors: bool) -> Optional[dict]:
 # label key -> bot action (callback data handled by bot.handle_callback)
 _ACTIONS = {
     "btn_search": "search", "btn_stop_search": "stop_search", "btn_games_hub": "gh:home",
-    "btn_friends": "friends_list", "btn_profile": "profile", "btn_rk_store": "store",
-    "btn_rewards": "rewards", "btn_home_more": "home_more", "btn_admin": "admin_open",
+    "btn_friends": "friends_list", "btn_profile": "profile", "btn_rk_store": "wallet",
+    "btn_settings_help": "settings_help", "btn_rewards": "rewards", "btn_home_more": "home_more", "btn_admin": "admin_open",
     "btn_next": "chat_next", "btn_end": "chat_end", "btn_room_end": "chat_end",
     "btn_rk_fun": "chat_fun", "btn_chat_partner": "chat_partner",
     "btn_chat_safety": "chat_safety", "btn_chat_more": "chat_more",
-    "btn_chat_compat": "chat_compat",
+    "btn_chat_compat": "chat_compat", "btn_chat_tools": "chat_tools",
     "btn_add_partner_friend": "chat_addfriend",  # v2.16: bottom keyboard
 }
 # v2.12: colours of the normal (bottom) keyboard. Only buttons that should
@@ -160,15 +161,15 @@ _ACTIONS = {
 # Games, friends, profile, «more», partner card… stay plain on purpose.
 REPLY_STYLES = {
     "search": "primary", "stop_search": "danger",
-    "store": "success", "rewards": "success",
+    "store": "success", "wallet": "success", "rewards": "success",
     "chat_next": "primary", "chat_end": "danger",
     "chat_addfriend": "success",  # v2.16: replaces «end» on the bottom row
 }
 
 HOME_ACTIONS = {"search", "stop_search", "gh:home", "friends_list", "profile", "store",
-                "rewards", "home_more"}
+                "rewards", "home_more", "settings_help", "wallet"}
 CHAT_ACTIONS = {"chat_next", "chat_end", "chat_fun", "chat_partner", "chat_safety",
-                "chat_more", "chat_compat", "chat_addfriend"}
+                "chat_more", "chat_compat", "chat_addfriend", "chat_balance", "chat_tools"}
 
 
 def _label(lang: str, key: str) -> str:
@@ -180,25 +181,33 @@ def home_keyboard(lang: str, *, searching: bool = False, admin: bool = False) ->
     # consolidated into 👥 دوستان; friend-room games are reached from the
     # friends menu (and old gh: links keep working).
     rows = [[_label(lang, "btn_stop_search" if searching else "btn_search")],
-            [_label(lang, "btn_friends")],
-            [_label(lang, "btn_profile"), _label(lang, "btn_rk_store")],
-            [_label(lang, "btn_rewards"), _label(lang, "btn_home_more")]]
+            [_label(lang, "btn_friends"), _label(lang, "btn_profile")],
+            [_label(lang, "btn_rk_store"), _label(lang, "btn_rewards")],
+            [_label(lang, "btn_settings_help")]]
     if admin:
         rows.append([_label(lang, "btn_admin")])
     return {"keyboard": rows, "mode": "search" if searching else "home"}
 
 
-def chat_keyboard(lang: str, *, friend: bool = False, admin: bool = False) -> dict:
+def chat_keyboard(lang: str, *, friend: bool = False, admin: bool = False,
+                  own_balance: Optional[int] = None,
+                  partner_balance: Optional[int] = None) -> dict:
     if friend:
-        rows = [[_label(lang, "btn_rk_fun"), _label(lang, "btn_chat_compat")],
-                [_label(lang, "btn_chat_partner"), _label(lang, "btn_chat_more")],
+        rows = [[_label(lang, "btn_rk_fun"), _label(lang, "btn_chat_partner")],
+                [_label(lang, "btn_chat_tools"), _label(lang, "btn_chat_safety")],
                 [_label(lang, "btn_room_end")]]
     else:
-        # v2.16: «پایان گفتگو» moved into the «☰ امکانات بیشتر» glass panel;
-        # its slot now offers adding the partner to the friends list.
-        rows = [[_label(lang, "btn_next"), _label(lang, "btn_add_partner_friend")],
-                [_label(lang, "btn_rk_fun"), _label(lang, "btn_chat_partner")],
-                [_label(lang, "btn_chat_safety"), _label(lang, "btn_chat_more")]]
+        rows = [[_label(lang, "btn_next"), _label(lang, "btn_chat_partner")],
+                [_label(lang, "btn_rk_fun"), _label(lang, "btn_chat_safety")],
+                [_label(lang, "btn_chat_tools"), _label(lang, "btn_add_partner_friend")],
+                [_label(lang, "btn_end")]]
+    if own_balance is not None and partner_balance is not None:
+        rows.insert(0, [
+            {"text": tr(lang, key, n=value),
+             "style": "danger" if value < 10 else None}
+            for key, value in (("btn_balance_self", own_balance),
+                               ("btn_balance_partner", partner_balance))
+        ])
     if admin:
         rows.append([_label(lang, "btn_admin")])
     return {"keyboard": rows, "mode": "room" if friend else "chat",
@@ -218,7 +227,18 @@ def action_for(text: str) -> Optional[str]:
     """Bot action of a normal-keyboard label, or None for ordinary text."""
     if not text or len(text) > 64:
         return None
-    return _label_map().get(text.strip())
+    label = text.strip()
+    action = _label_map().get(label)
+    if action:
+        return action
+    # Reply-button labels include a snapshot of the balance. Recognise old
+    # snapshots in every supported language too; never relay them as chat text.
+    for lang in LANG_NAMES:
+        for key in ("btn_balance_self", "btn_balance_partner"):
+            pattern = re.escape(tr(lang, key, n="{n}")).replace(r"\{n\}", r"\d+")
+            if re.fullmatch(pattern, label):
+                return "chat_balance"
+    return None
 
 
 def all_labels() -> set:

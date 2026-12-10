@@ -111,7 +111,7 @@ async def test_link_has_copy_button_and_opens_private_room_with_compat(adapters)
     # friend-room panel: no «next», has the leave button and compat
     for p in (n, l):
         kb = datas(p.last_kb()) | {d for _, k in p.inbox() if k for d in datas(k)}
-        assert "chat_end" in kb and "chat_next" not in kb and "chat_compat" in kb
+        assert "chat_end" in kb and "chat_next" not in kb and "chat_fun" in kb
     g = await game_of(cid)
     assert g.kind == "compat" and g.status == "playing" and len(g.data["qs"]) == 5
 

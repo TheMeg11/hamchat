@@ -1,9 +1,9 @@
-"""v2.16 — coin toasts, two-column panels, Bale colours, the gift LIST and
+"""v2.16 — balance notices, two-column panels, Bale colours, the gift LIST and
 the add-to-friends confirmation dialog.
 
 Covers:
-* every wallet DEDUCTION pops «سکه هات به n تا رسید» and the message
-  deletes itself after ``COIN_TOAST_TTL`` (Telegram/Bale have no toast API).
+* wallet changes no longer send temporary balance messages (superseded
+  by balance buttons on the reply keyboard).
 * the «سوپر ادمین» root menu and the «بازی و سرگرمی» panel pack TWO buttons
   per row.
 * buttons coloured on Telegram are coloured on Bale too (docs.bale.ai
@@ -16,8 +16,6 @@ Covers:
 """
 from __future__ import annotations
 
-import asyncio
-
 from sqlalchemy import select
 
 from test_all import FakeAdapter, adapters, clean_db, mk_user  # noqa: F401
@@ -27,23 +25,15 @@ from app.db import Friend
 
 
 # ---------------------------------------------------------- coin toast ----
-async def test_every_deduction_toasts_and_self_deletes(adapters, monkeypatch):
-    """«سکه هات به n تا رسید» after EVERY deduction, then gone by itself."""
+async def test_deduction_does_not_send_temporary_balance_message(adapters):
     tg, _ = adapters
-    u = await mk_user(platform="telegram", pid="9951", name="Toasty", coins=10)
+    u = await mk_user(platform="telegram", pid="9951", name="Quiet", coins=10)
     tg.sent.clear()
-    tg.deletes = []
-    monkeypatch.setattr(bot, "COIN_TOAST_TTL", 0.05)
     async with db.session_scope() as s:
         target = await s.get(db.User, u.id)
-        await service.debit(s, target, 3, "test", "v216 toast")
+        await service.debit(s, target, 3, "test", "balance buttons")
     await service.drain_coin_events()
-    toasts = [t for t in tg.sent if str(t[1]).startswith("سکه هات به")]
-    assert toasts, [str(t[1]) for t in tg.sent]
-    assert toasts[0][0] == "9951" and toasts[0][1] == "سکه هات به 7 تا رسید"
-    # …and the toast deletes itself once the TTL passes
-    await asyncio.sleep(0.2)
-    assert tg.deletes and str(tg.deletes[-1][0]) == "9951"
+    assert tg.sent == []
 
 
 async def test_coin_toast_skips_credits(adapters, monkeypatch):
@@ -114,15 +104,13 @@ async def test_gift_counter_opens_a_list_one_row_per_type(adapters):
     tg.sent.clear()
     tg.toasts, tg.toasts_alert = [], []
     await a.press(f"giftlist:{cid}")
-    msgs = [t for t in tg.sent if str(t[0]) == "9954" and "🎁" in str(t[1])]
-    assert msgs, [str(t[1]) for t in tg.sent]
-    text = str(msgs[-1][1])
-    lines = text.split("\n")
-    assert lines[0] == "🎁 کادوهای دریافتی:"
-    # one row per received type: rose ×1, candy ×2 — never a popup alert
-    assert any(l.startswith("🌹") and "۱" in l for l in lines), lines
-    assert any(l.startswith("🍬") and "۲" in l for l in lines), lines
-    assert not (tg.toasts_alert and tg.toasts_alert[-1]), "no alert popup"
+    assert not tg.sent  # no ordinary message for the counter
+    assert len(tg.toasts) == 1 and tg.toasts_alert == [True]
+    text = tg.toasts[0][1]
+    assert len(text) <= 200
+    assert text.split("\n")[0] == "🎁 کادوهای دریافتی:"
+    assert any(line.startswith("🌹") and "۱" in line for line in text.split("\n"))
+    assert any(line.startswith("🍬") and "۲" in line for line in text.split("\n"))
 
 
 # ----------------------------------------------------- add-friend ask ----

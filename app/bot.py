@@ -9,7 +9,7 @@ from typing import Optional
 
 from sqlalchemy import delete, func, select
 
-from . import service, orders
+from . import service, orders, db
 from .config import RUNTIME, settings
 from .db import (AnonThread, Block, Chat, ChatMessage, Friend, MediaType, Payment,
                  QueueEntry, Report, StorePackage, User, session_scope, utcnow)
@@ -185,7 +185,16 @@ async def reply_keyboard(user: User, mode: str, *, retire: bool = False) -> dict
     if mode in ("home", "search"):
         markup = keyboards.home_keyboard(user.language, searching=(mode == "search"), admin=admin)
     else:
-        markup = keyboards.chat_keyboard(user.language, friend=(mode == "room"), admin=admin)
+        # Always read committed balances, not the caller's detached User snapshot.
+        async with session_scope() as s:
+            chat = await service.active_chat_for(s, user.id)
+            me = await s.get(User, user.id)
+            partner = await partner_of(s, chat, me) if chat and me else None
+        if not chat or not me or not partner:
+            return keyboards.home_keyboard(user.language, admin=admin)
+        markup = keyboards.chat_keyboard(
+            user.language, friend=((chat.kind or "anon") == "friend"), admin=admin,
+            own_balance=me.coin_balance, partner_balance=partner.coin_balance)
     if retire:
         markup["retire"] = True
     return markup
@@ -211,6 +220,13 @@ async def send(user: User, key: str, keyboard=None, reply_to=None,
     if keyboard is None and (reply or pending):
         markup = await reply_keyboard(user, reply or pending)
         pending = None
+    if markup is None:
+        # Piggyback on an ordinary bot response. Reply keyboards cannot be
+        # edited silently, so never send a separate balance-refresh message.
+        async with session_scope() as s:
+            chat = await service.active_chat_for(s, user.id)
+        if chat:
+            markup = await reply_keyboard(user, "room" if chat.kind == "friend" else "chat")
     try:
         from . import panels
         await panels.send(adp, user.platform, user.platform_user_id,
@@ -326,19 +342,16 @@ async def main_menu(user: User) -> None:
 
 
 def home_more_rows(lang: str):
-    """«☰ بیشتر» glass panel of the home menu (v2.11)."""
+    """Legacy More buttons now open the explicit settings/help category."""
     return kb(
-        [btn(tr(lang, "btn_coins"), "wallet"), btn(tr(lang, "btn_help"), "help")],
-        [btn(tr(lang, "btn_anon_link"), "anon_link")],
-        [btn(tr(lang, "btn_direct_msg"), "direct_msg")],
-        [btn(tr(lang, "btn_find_hamchat"), "find_hamchat")],
-        [btn(tr(lang, "btn_language"), "language")],
+        [btn(tr(lang, "btn_language"), "language"), btn(tr(lang, "btn_notify_prefs"), "notify")],
+        [btn(tr(lang, "btn_privacy_guide"), "privacy"), btn(tr(lang, "btn_help"), "help")],
         [btn(tr(lang, "btn_back"), "back_home")],
     )
 
 
 async def show_home_more(user: User) -> None:
-    await send(user, "home_more_title", keyboard=home_more_rows(user.language))
+    await send(user, "settings_help_title", keyboard=home_more_rows(user.language))
 
 
 async def show_rewards(user: User) -> None:
@@ -378,7 +391,7 @@ async def show_friends(user: User, page: int = 0, search: str = "") -> None:
     async with session_scope() as s:
         u = await s.get(User, user.id)
         chunk, count, page = await friends_v2.list_friends(s, u, page, search)
-    kb_rows = []
+    kb_rows = [[btn(tr(lang, "btn_find_hamchat"), "find_hamchat")]]
     for i in range(0, len(chunk), 2):
         row = []
         for p in chunk[i:i + 2]:
@@ -489,7 +502,14 @@ def copy_link_row(user: User, link: str) -> list:
     if user.platform == "telegram":
         return [[{"text": tr(user.language, "btn_copy_link"),
                   "copy_text": {"text": link}}]]
-    return []
+    from collections import OrderedDict
+    import time
+    links = RUNTIME.setdefault("copy_links", OrderedDict())
+    token = secrets.token_hex(6)
+    links[token] = (user.id, link, time.monotonic())
+    while len(links) > 10000:
+        links.popitem(last=False)
+    return [[btn(tr(user.language, "btn_copy_link"), "copylink:" + token)]]
 
 
 async def add_friend_flow(user: User) -> None:
@@ -575,70 +595,30 @@ async def deliver_friend_message(user: User, target_id: Optional[int], text: str
 
 
 def chat_controls(lang: str, friend: bool = False):
-    """«☰ امکانات بیشتر» glass panel of an active chat (v2.11).
-
-    The always-needed actions (next / games / partner card / report)
-    moved to the normal keyboard at the bottom of the screen, so this coloured
-    panel only holds the extras:
-    Row 1: Icebreaker topic | Would-you-rather dilemma
-    Row 2: 💞 Compatibility test | Gift to partner
-    Row 3: Add to friends | Coins & quick perks
-    Row 4: 🚪 end the chat (v2.16: moved here — the bottom keyboard now
-          offers «افزودن به لیست دوستان» in its place)
-
-    v2.9 friend rooms have no coin tools (everything is free there) and keep
-    report/block here because their normal keyboard has no safety button.
-    """
-    if friend:
-        return kb(
-            [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
-             btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
-            [btn(tr(lang, "btn_add_partner_friend"), "chat_addfriend"),
-             btn(tr(lang, "btn_gift"), "chat_gift")],
-            [btn(tr(lang, "btn_chat_safety"), "chat_safety")],
-        )
-    return kb(
-        [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
-         btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
-        [btn(tr(lang, "btn_chat_compat"), "chat_compat"),
-         btn(tr(lang, "btn_gift"), "chat_gift")],
-        [btn(tr(lang, "btn_add_partner_friend"), "chat_addfriend"),
-         btn(tr(lang, "btn_chat_tools"), "chat_tools")],
-        [btn(tr(lang, "btn_end"), "chat_end", "danger")],
-    )
+    """Compatibility helper for old cards; new UI has no More button."""
+    return kb([btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker")],
+              [btn(tr(lang, "btn_gift"), "chat_gift"), btn(tr(lang, "btn_rk_fun"), "chat_fun")])
 
 
 def gift_count_button(lang: str, chat_id: int, gifts: int = 0) -> dict:
-    """Per-conversation received-gift counter (§4) — tap opens the LIST
-    (v2.16): one row per gift type instead of the old popup."""
+    """Partner gift counter: tap opens the native confirmation alert."""
     return {"text": f"🎁 {gifts}", "callback_data": f"giftlist:{chat_id}"}
 
 
 def match_card_rows(lang: str, friend: bool, chat_id: int, likes: int, liked: bool,
                     gifts: int = 0):
-    """Spec §4 match-card layout — exactly three rows:
-
-        🤍 like count          · 🎁 received gift count
-        🎁 give gift           · 🎮 play with the partner
-        ⏭ next                 · 🚩 report
-
-    Friend rooms keep room semantics (no next-user action: end-room button)
-    but the same visual layout.  Every chat-scoped button is bound to the
-    exact chat id by the dispatcher (``c:<chat_id>:`` prefix), so a stale
-    card can never end or skip a newer chat.
-    """
-    rows = [
-        [like_button(chat_id, likes, liked, match=True),
-         gift_count_button(lang, chat_id, gifts)],
-        [btn("🎁 " + tr(lang, "btn_give_gift"), "chat_gift"),
-         btn("🎮 " + tr(lang, "btn_play_partner"), "chat_fun")],
-    ]
-    if friend:
-        rows.append([btn(tr(lang, "btn_room_end"), "chat_end", "danger"),
-                     btn(tr(lang, "btn_report"), "chat_report", "danger")])
-    else:
-        rows.append([btn(tr(lang, "btn_next"), "chat_next"),
-                     btn(tr(lang, "btn_report"), "chat_report", "danger")])
+    """Shared match / partner-detail panel; always redraw the whole panel."""
+    rows = [[btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker")]]
+    counters = [like_button(chat_id, likes, liked, match=True),
+                gift_count_button(lang, chat_id, gifts)]
+    if not friend:
+        counters.append(btn("➕", "chat_addfriend"))
+    rows += [counters,
+             [btn("🎁 " + tr(lang, "btn_give_gift"), "chat_gift"),
+              btn("🎮 " + tr(lang, "btn_play_partner"), "chat_fun")],
+             [btn(tr(lang, "btn_room_end" if friend else "btn_next"),
+                  "chat_end" if friend else "chat_next"),
+              btn(tr(lang, "btn_report"), "chat_report", "danger")]]
     return rows
 
 
@@ -936,7 +916,11 @@ async def chat_partner_flow(user: User) -> None:
         # v2.11: like button right under the partner's details
         likes = await service.like_count(s, partner.id)
         liked = await service.has_liked(s, u.id, partner.id)
-    await send_controls(user, cid, text=card, keyboard=[[like_button(cid, likes, liked)]])
+        from . import gifts as _gifts
+        count = await _gifts.received_visual_total(s, partner.id)
+        friend = (chat.kind or "anon") == "friend"
+    await send_controls(user, cid, text=card, keyboard=match_card_rows(
+        lang, friend, cid, likes, liked, gifts=count))
 
 
 async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
@@ -969,7 +953,7 @@ async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
     if liked_now is None:
         return
     if adp and message_id:
-        if on_match_card and active:
+        if active:
             rows = match_card_rows(user.language, friend, chat_id, count, liked_now,
                                    gifts=gift_count)
             rows = [[{**b, "callback_data": f"c:{chat_id}:" + b["callback_data"]}
@@ -1002,41 +986,19 @@ async def chat_safety_flow(user: User) -> None:
 
 
 async def chat_tools_flow(user: User) -> None:
-    """Quick wallet & perks drawer inside an active chat without home-menu clutter."""
-    from .db import MemberGrant
+    """Wallet actions in the active chat; no subscription products."""
     async with session_scope() as s:
         u = await s.get(User, user.id)
         chat = await service.active_chat_for(s, u.id)
         if not chat:
             await send(u, "not_in_chat", keyboard=search_cta(u.language))
             return
-        coins = u.coin_balance
-        vip_until = (await s.execute(select(func.max(MemberGrant.expires_at)).where(
-            MemberGrant.user_id == u.id, MemberGrant.sku == "vip30"))).scalar_one()
-        pass_until = (await s.execute(select(func.max(MemberGrant.expires_at)).where(
-            MemberGrant.user_id == u.id, MemberGrant.sku == "pass60"))).scalar_one()
-        cid = chat.id
+        coins, cid = u.coin_balance, chat.id
     lang = user.language
-    now = utcnow()
-    perk_lines = []
-    if vip_until and vip_until > now:
-        perk_lines.append("⭐ VIP: " + vip_until.strftime("%Y-%m-%d"))
-    if pass_until and pass_until > now:
-        perk_lines.append("🎫 Pass: " + pass_until.strftime("%H:%M UTC"))
-    perks = "\n".join(perk_lines) if perk_lines else (
-        {"fa": "✨ اشتراک فعالی نداری (می‌تونی پاس پیام یا VIP بگیری)",
-         "en": "✨ No active VIP / message pass",
-         "ru": "✨ Нет активного VIP / пропуска"}.get(lang, "")
-    )
-    rows = kb(
-        [btn(tr(lang, "btn_store"), "m:coins"),
-         btn({"fa": "⭐ VIP و پاس پیام", "en": "⭐ VIP & Pass", "ru": "⭐ VIP и пропуск"}.get(lang, "⭐ VIP"), "m:cat:vip")],
-        [btn(tr(lang, "btn_bonus"), "bonus"),
-         btn(tr(lang, "btn_profile"), "profile")],
-        [btn(tr(lang, "btn_chat_back_panel"), "chat_back")],
-    )
-    await send(user, "chat_tools_title", coins=coins, perks=perks,
-               keyboard=rows, kind="chat", chat_id=cid)
+    rows = kb([btn(tr(lang, "btn_store"), "m:coins"), btn(tr(lang, "btn_bonus"), "bonus")],
+              [btn(tr(lang, "btn_wallet_history"), "wallet_hist"), btn(tr(lang, "btn_profile"), "profile")],
+              [btn(tr(lang, "btn_chat_back_panel"), "chat_back")])
+    await send(user, "chat_tools_title", coins=coins, perks="", keyboard=rows, kind="chat", chat_id=cid)
 
 
 async def partner_of(session, chat: Chat, user: User) -> Optional[User]:
@@ -1058,11 +1020,6 @@ def deep_link(user: User, param: str) -> str:
 
 
 # ------------------------------------------------------------ registration ----
-def db_topic_model():
-    from .db import TopicLink
-    return TopicLink
-
-
 def anon_start_payload(code: str) -> str:
     """v2.2 (item 7): anonymous-link start payload WITHOUT '/' or '_' characters.
     Legacy payloads ("msg_<code>") keep working via cmd_start."""
@@ -1111,18 +1068,9 @@ async def cmd_start(user: User, payload: str = "") -> None:
             return
         # --- deep-link payloads work for BOTH new and already-registered users ---
         anon_code = None
-        topic = None
         if payload.startswith("t") and len(payload) > 1:
-            topic = await s.get(db_topic_model(),payload[1:])
-            if not topic or not topic.active:
-                await send(u,"link_expired")
-                return
-            from .commerce import owns
-            if not await owns(s,topic.owner_id,"links"):
-                await send(u,"link_expired")
-                return
-            owner = await s.get(User,topic.owner_id)
-            anon_code = await service.ensure_anon_link(s,owner)
+            await send(u, "link_expired")
+            return
         if payload.startswith("msg_"):
             anon_code = payload[4:]          # legacy v3 links
         elif payload.startswith("m") and len(payload) > 1 and not payload.startswith("msg"):
@@ -1136,7 +1084,7 @@ async def cmd_start(user: User, payload: str = "") -> None:
                 # the pending target is remembered — right after signup the
                 # user lands straight in the anon-message flow.
                 if needs_registration(u):
-                    u.state = _st_with_after(u.state, {"step": "language", "after_reg": {"anon": target.id, **({"topic":topic.id} if topic else {})}})
+                    u.state = _st_with_after(u.state, {"step": "language", "after_reg": {"anon": target.id}})
                     await send(u, "anon_gate_teaser")
                     await send(u, "welcome", keyboard=kb(
                         [btn(LANG_NAMES["fa"], "lang_fa"), btn(LANG_NAMES["en"], "lang_en"),
@@ -1149,7 +1097,7 @@ async def cmd_start(user: User, payload: str = "") -> None:
                     await send(u, "anon_sender_blocked_notice")
                     await main_menu(u)
                     return
-                u.state = _st_with_after(u.state, {"step": "anon_msg", "target": target.id, **({"topic":topic.id} if topic else {})})
+                u.state = _st_with_after(u.state, {"step": "anon_msg", "target": target.id})
                 await send(u, "anon_msg_intro")
                 return
             # invalid/expired code or the owner themself -> normal entry
@@ -1477,19 +1425,26 @@ async def deliver_anon_message(session, sender: User, owner: User, text: str,
     thread.last_text = text[:2000]
     thread.message_count = (thread.message_count or 0) + 1
     thread.updated_at = utcnow()
+    record = db.AnonMessage(thread_id=thread.id, sender_id=sender.id,
+                            recipient_id=owner.id, text=text[:3000], is_reply=is_reply)
+    session.add(record)
     adp = adapter(owner.platform)
     if adp is None:
+        record.status = "failed"
         return False
     # Spec §28: the notification respects the preference, the underlying
     # message is never silently discarded — it stays in its durable thread.
     if not await notify_allowed(session, owner.id, "anon"):
+        record.status = "stored"
         return True
     try:
         key = "anon_reply_received" if is_reply else "anon_msg_received"
         await adp.send_message(owner.platform_user_id, tr(owner.language, key, text=text[:3000]),
                                keyboard=anon_thread_kb(owner.language, thread.id))
+        record.status = "delivered"
         return True
     except PlatformError as exc:
+        record.status = "failed"
         log.info("anon delivery failed: %s", exc)
         return False
 
@@ -1523,12 +1478,17 @@ async def anon_reply_flow(owner: User, text: str, thread_id: Optional[int] = Non
             if not blocked.scalar_one_or_none():
                 adp = adapter(sender.platform)
                 if adp:
+                    record = db.AnonMessage(thread_id=thread.id, sender_id=u.id,
+                                            recipient_id=sender.id, text=text[:3000], is_reply=True)
+                    s.add(record)
                     try:
                         await adp.send_message(
                             sender.platform_user_id,
                             tr(sender.language, "anon_reply_received", text=text[:3000]),
                             keyboard=anon_thread_kb(sender.language, thread.id))
+                        record.status = "delivered"
                     except PlatformError as exc:
+                        record.status = "failed"
                         log.info("anon reply delivery failed: %s", exc)
         # never reveal whether the sender received it
     await send(owner, "anon_reply_sent")
@@ -1640,14 +1600,21 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
                     thread.last_text = text[:2000]
                     thread.message_count = (thread.message_count or 0) + 1
                     thread.updated_at = utcnow()
+                    record = db.AnonMessage(thread_id=thread.id, sender_id=u.id,
+                                            recipient_id=target.id, text=text[:3000], status="failed")
+                    s.add(record)
                     adp = adapter(target.platform)
-                    if adp:
+                    if not await notify_allowed(s, target.id, "anon"):
+                        record.status = "stored"
+                    elif adp:
                         try:
                             await adp.send_message(
                                 target.platform_user_id,
                                 tr(target.language, "anon_msg_received", text=text[:3000]),
                                 keyboard=anon_thread_kb(target.language, thread.id))
+                            record.status = "delivered"
                         except PlatformError as exc:
+                            record.status = "failed"
                             log.info("direct message delivery failed (hidden): %s", exc)
     # neutral response — no delivery status revealed
     await send(sender, "direct_msg_neutral")
@@ -1789,7 +1756,15 @@ async def chat_gift_popup(user: User, chat_id: int, callback_id: str) -> None:
         if chat and user.id in (chat.user_a_id, chat.user_b_id):
             partner = await partner_of(s, chat, user)
             if partner:
-                text = await _gifts.popup_text(s, viewer=user, owner=partner)
+                text = await _gifts.gift_list_text(s, viewer=user, owner=partner)
+                if len(text) > 200:
+                    counts = await _gifts.received_visual_counts(s, partner.id)
+                    text = "\n".join(f"{_gifts.VISUAL_GIFTS[sku][0]} ×{counts[sku]}"
+                                     for sku in _gifts.CATALOG_ORDER if counts.get(sku))
+                    prof = await s.get(db.MemberProfile, partner.id)
+                    if prof is None or prof.show_coin_gifts:
+                        total = await _gifts.received_coin_total(s, partner.id)
+                        text += f"\n🪙 {total}"
     if not text:
         text = tr(user.language, "gift_popup_none")
     if len(text) > 200:
@@ -1802,29 +1777,6 @@ async def chat_gift_popup(user: User, chat_id: int, callback_id: str) -> None:
             await adp.answer_callback(callback_id, text, alert=True)
         except PlatformError:
             pass
-
-
-async def chat_gift_list(user: User, chat_id: int) -> None:
-    """v2.16: the 🎁 counter opens a LIST — every received gift type on its
-    own row («هر نوع کادو در یک سطر») — as a normal message, not a popup."""
-    from . import gifts as _gifts
-    adp = adapter(user.platform)
-    if not adp:
-        return
-    text = None
-    async with session_scope() as s:
-        chat = await s.get(Chat, chat_id)
-        if chat and user.id in (chat.user_a_id, chat.user_b_id):
-            partner = await partner_of(s, chat, user)
-            if partner:
-                text = await _gifts.gift_list_text(s, viewer=user, owner=partner)
-    if not text:
-        text = tr(user.language, "gift_popup_none")
-    try:
-        from . import panels
-        await panels.send(adp, user.platform, user.platform_user_id, text, kind="panel")
-    except PlatformError:
-        log.warning("gift list send failed to %s", user.public_id)
 
 
 # ---- v2.7: coins ran out mid-chat ------------------------------------------
@@ -1856,10 +1808,7 @@ def coins_out_partner_kb(lang: str):
 
 
 async def _message_cost_for(s, user_id: int) -> int:
-    """Coins the user pays per message right now (0 = free: pass / free economy)."""
-    from .commerce import pass_active
-    if await pass_active(s, user_id):
-        return 0
+    """Coins charged per message (0 only when configured free)."""
     eco = await service.get_setting(s, "economy")
     return max(0, int(eco.get("messageCost", 1) or 0))
 
@@ -1909,62 +1858,6 @@ async def on_coin_events(events: dict) -> None:
 
 if on_coin_events not in service.COIN_LISTENERS:
     service.COIN_LISTENERS.append(on_coin_events)
-
-
-# ---- v2.16: «سکه هات به n تا رسید» toast after EVERY deduction --------------
-# Telegram and Bale have no real toast/notification API, so the notice is a
-# plain message that deletes itself COIN_TOAST_TTL seconds later.  It fires on
-# every wallet decrease — including the muted per-message cost (v2.16 request:
-# «نوتیفیکشن برای هر کسر») — via service.DEBIT_LISTENERS, which (unlike
-# COIN_LISTENERS) never cares about chat state or coin_watch_mute.
-COIN_TOAST_TTL = 2.0
-
-
-async def _coin_toast(user_id: int, after: int) -> None:
-    async with session_scope() as s:
-        user = await s.get(User, user_id)
-        if user is None:
-            return
-        lang = user.language
-        platform = user.platform
-        pid = user.platform_user_id
-    adp = adapter(platform)
-    if not adp:
-        return
-    try:
-        res = await adp.send_message(pid, tr(lang, "coin_toast", n=after), keyboard=None)
-    except Exception:  # cosmetic — a toast must never break the wallet path
-        log.debug("coin toast send failed for user %s", user_id, exc_info=True)
-        return
-    mid = (res or {}).get("message_id")
-    if not mid:
-        return
-    loop = asyncio.get_running_loop()
-
-    async def _expire() -> None:
-        try:
-            await adp.delete_message(pid, mid)
-        except Exception:
-            pass  # already gone / blocked bot / loop shutting down
-
-    # call_later (not a tracked task): when the loop closes first — tests,
-    # shutdown — the handle is simply dropped, no pending-task warnings.
-    loop.call_later(COIN_TOAST_TTL, lambda: loop.create_task(_expire()))
-
-
-async def on_coin_debits(events: dict) -> None:
-    """service.DEBIT_LISTENERS hook — the balance toast after each deduction."""
-    for uid, (before, after) in events.items():
-        if after >= before:
-            continue  # credits have their own notifications
-        try:
-            await _coin_toast(uid, after)
-        except Exception:
-            log.exception("coin toast failed for user %s", uid)
-
-
-if on_coin_debits not in service.DEBIT_LISTENERS:
-    service.DEBIT_LISTENERS.append(on_coin_debits)
 
 
 async def send_gift_invoice(user: User, coins: int) -> None:
@@ -2177,6 +2070,12 @@ async def send_match_card(me: User, other: User, chat_id: int, card: str,
         return False
 
 
+def next_wait_seconds(chat: Chat) -> int:
+    import math
+    elapsed = (utcnow() - (chat.started_at or utcnow())).total_seconds()
+    return max(0, math.ceil(30 - elapsed))
+
+
 async def do_next(user: User) -> None:
     async with session_scope() as s:
         u = await s.get(User,user.id)
@@ -2195,6 +2094,11 @@ async def do_next(user: User) -> None:
         if not chat:
             partner,ended_id = None,None
         else:
+            remaining = next_wait_seconds(chat)
+            if remaining:
+                await s.commit()
+                await send(user, "next_wait", seconds=remaining)
+                return
             partner = await partner_of(s,chat,u)
             ended_id = chat.id
             await service.end_chat(s,chat,"next",u.id)
@@ -2353,19 +2257,9 @@ async def show_profile(user: User) -> None:
         f"✨ 🤍 {likes} · 🎁 {gift_n}"
     )
     rows = [
-        [btn(tr(lang, "btn_edit_name"), "edit_name"),
-         btn(tr(lang, "btn_edit_age"), "edit_age")],
-        [btn(tr(lang, "btn_edit_bio"), "edit_bio"),
-         btn(tr(lang, "btn_edit_photo"), "edit_photo")],
-        [btn(tr(lang, "btn_anon_link"), "anon_link"),
-         btn(tr(lang, "btn_direct_msg"), "direct_msg")],
-        [btn(tr(lang, "btn_profile_template"), "pftpl"),
-         btn(tr(lang, "btn_emoji_sets"), "emset")],
-        [btn(tr(lang, "btn_gift_history"), "gifthist")],
-        [btn(tr(lang, "btn_privacy_guide"), "privacy"),
-         btn(tr(lang, "btn_notify_prefs"), "notify")],
-        # v2.2 (item 7): language switch lives in the profile submenu now
-        [btn(tr(lang, "btn_language"), "language")],
+        [btn(tr(lang, "btn_profile_edit"), "profile_edit")],
+        [btn(tr(lang, "btn_edit_photo"), "edit_photo"), btn(tr(lang, "btn_profile_appearance"), "profile_appearance")],
+        [btn(tr(lang, "btn_anon_link"), "anon_link"), btn(tr(lang, "btn_gift_history"), "gifthist")],
     ]
     await send(user, "profile_card_v3", header=header, birthday=bday,
                keyboard=back_kb(lang, rows))
@@ -2913,8 +2807,11 @@ async def show_referral(user: User) -> None:
     share_url = (f"https://t.me/share/url?url={tg_l}&text=" if user.platform == "telegram"
                  else f"https://ble.ir/{RUNTIME.get('bale_username', 'kchatbot')}?start=ref_{code}")
     kb_rows = [[{"text": tr(lang, "btn_share_ref"), "url": share_url}]]
-    own = tg_l if user.platform == "telegram" else bale_l
-    kb_rows.extend(copy_link_row(user, own))
+    kb_rows.extend(copy_link_row(user, tg_l))
+    if user.platform == "telegram":
+        kb_rows.append([{"text": tr(lang, "btn_copy_link_bale"), "copy_text": {"text": bale_l}}])
+    else:
+        kb_rows.append([btn(tr(lang, "btn_copy_link_bale"), "copyref:bale")])
     await send(user, "referral_info", tg_link=tg_l, bale_link=bale_l,
                coins=eco["referralRewardPerParty"], top=top_txt, keyboard=kb(*kb_rows))
     # v2.10: link counter (everyone who came / completed signup / rewarded)
@@ -2925,7 +2822,7 @@ async def show_referral(user: User) -> None:
     if adp:
         try:
             await adp.send_message(user.platform_user_id, stats,
-                                   keyboard=stats_rows + back_kb(lang))
+                                   keyboard=stats_rows + kb_rows + back_kb(lang))
         except PlatformError as exc:
             log.warning("referral stats send failed: %s", exc)
 
@@ -2939,7 +2836,7 @@ async def show_wallet(user: User) -> None:
         coins = u.coin_balance
         toman = int(u.ref_balance or 0)
     rows = [
-        [btn(tr(lang, "btn_store"), "m:coins")],
+        [btn(tr(lang, "btn_store"), "m:coins"), btn("🎟 کد هدیه", "m:promo")],
         [btn("🪙 " + tr(lang, "btn_wallet_history"), "wallet_hist")],
         [btn("💵 " + tr(lang, "btn_ref_toman"), "rw:balance"),
          btn("📈 " + tr(lang, "btn_myref"), "referral")],
@@ -3099,7 +2996,7 @@ async def send_xpay_link(user: User, *, package_id: Optional[str] = None,
         return
     url = bale_link("xp" + token)
     await send(user, "xpay_link_ready", coins=coins, toman=f"{toman:,}",
-               keyboard=[[{"text": tr(user.language, "btn_xpay_open"), "url": url}],
+               keyboard=[[{"text": tr(user.language, "btn_xpay_open"), "url": url}]] + copy_link_row(user, url) + [
                          [btn(tr(user.language, "btn_xpay_new"), "xpay_menu", style=None)]])
 
 
@@ -3473,16 +3370,6 @@ async def handle_message(platform: str, msg: dict) -> None:
             target = await s.get(User, state.get("target", 0))
             # keep the anon_msg state so the sender can continue the thread
             if target and target.status == "active":
-                if state.get("topic"):
-                    from .db import TopicLink
-                    from .shop_bot import TOPICS, L
-                    from .commerce import owns
-                    topic = await s.get(TopicLink,state["topic"])
-                    if not topic or topic.owner_id != target.id or not topic.active or not await owns(s,target.id,"links"):
-                        user.state = None
-                        await send(user,"link_expired")
-                        return
-                    text = "["+L(target,*TOPICS[topic.label])+"] " + text
                 delivered = await deliver_anon_message(s, user, target, text)
                 if not delivered:
                     user.state = None
@@ -3692,8 +3579,7 @@ async def handle_message(platform: str, msg: dict) -> None:
 
         # charge sender BEFORE delivery; refund if delivery fails
         eco = await service.get_setting(s, "economy")
-        from .commerce import pass_active
-        cost = 0 if (friend_room or await pass_active(s,user.id)) else eco.get("messageCost", 1)
+        cost = 0 if friend_room else eco.get("messageCost", 1)
         depleted = False
         if cost > 0:
             # the message path reports its own transition AFTER delivery, so the
@@ -3802,6 +3688,19 @@ async def dispatch_keyboard_action(platform: str, user: User, from_u: dict, acti
     if (action in keyboards.CHAT_ACTIONS and not in_chat) or \
             (action in keyboards.HOME_ACTIONS and in_chat):
         await main_menu(user)
+        return
+    if action == "chat_balance":
+        async with session_scope() as s:
+            chat = await service.active_chat_for(s, user.id)
+            me = await s.get(User, user.id)
+            partner = await partner_of(s, chat, me) if chat and me else None
+        if not partner:
+            await main_menu(user)
+            return
+        # A reply-keyboard tap is text, not a callback: answer only the
+        # requester and refresh both labels with the current balances.
+        await send(user, "chat_balances", mine=me.coin_balance,
+                   partner=partner.coin_balance, reply="room" if chat.kind == "friend" else "chat")
         return
     await handle_callback(platform, {"id": None, "from": from_u,
                                      "message": {"chat": {"id": from_u.get("id")}},
@@ -3936,7 +3835,7 @@ async def handle_callback(platform: str, query: dict) -> None:
     # answer with their own text/alert (likes, the gift popup, the template
     # notice) must not be pre-answered here, or their alert would be dropped.
     if query.get("id") and not data.startswith("lk:") \
-            and not data.startswith("giftinfo:") and data != "noop":
+            and not data.startswith(("giftinfo:", "giftlist:")) and data != "noop":
         try:
             await adp.answer_callback(query["id"])
         except PlatformError:
@@ -4088,7 +3987,7 @@ async def handle_callback(platform: str, query: dict) -> None:
                     blocked = await s.execute(select(Block).where(
                         Block.blocker_id == target.id, Block.blocked_id == user.id))
                     if not blocked.scalar_one_or_none():
-                        user.state = _st_with_after(user.state, {"step": "anon_msg", "target": target.id, **({"topic":after["topic"]} if after.get("topic") else {})})
+                        user.state = _st_with_after(user.state, {"step": "anon_msg", "target": target.id})
                         await send(user, "anon_msg_intro")
                         return
             await main_menu(user)
@@ -4280,6 +4179,35 @@ async def handle_callback(platform: str, query: dict) -> None:
             await s.commit()
             await start_search(user)
             return
+        if data.startswith("copylink:"):
+            import time
+            rec = RUNTIME.get("copy_links", {}).get(data.split(":", 1)[1])
+            await s.commit()
+            if rec and rec[0] == user.id and time.monotonic() - rec[2] <= 86400:
+                await adapter(user.platform).send_message(
+                    user.platform_user_id, "📋 برای کپی، لینک را لمس طولانی کن:\n" + rec[1])
+            else:
+                await main_menu(user)
+            return
+        if data.startswith("copyref:"):
+            code = user.referral_code
+            platform_link = bale_link(f"ref_{code}") if data.endswith("bale") else tg_link(f"ref_{code}")
+            await s.commit()
+            await adapter(user.platform).send_message(user.platform_user_id, "📋 " + platform_link)
+            return
+        if data == "profile_edit":
+            await s.commit()
+            rows = [[btn(tr(user.language, "btn_edit_name"), "edit_name"), btn(tr(user.language, "btn_edit_age"), "edit_age")],
+                    [btn(tr(user.language, "btn_edit_bio"), "edit_bio")], [btn(tr(user.language, "btn_back"), "back_profile")]]
+            await send(user, "btn_profile_edit", keyboard=rows)
+            return
+        if data == "profile_appearance":
+            await s.commit()
+            rows = [[btn(tr(user.language, "btn_profile_template"), "m:cat:identity"),
+                     btn(tr(user.language, "btn_emoji_sets"), "emset")],
+                    [btn(tr(user.language, "btn_back"), "back_profile")]]
+            await send(user, "btn_profile_appearance", keyboard=rows)
+            return
         if data == "profile":
             await s.commit()
             await show_profile(user)
@@ -4345,7 +4273,7 @@ async def handle_callback(platform: str, query: dict) -> None:
         if data == "help":
             await send(user, "help_body", keyboard=back_kb(user.language))
             return
-        if data == "home_more":
+        if data in ("home_more", "settings_help"):
             await s.commit()
             await show_home_more(user)
             return
@@ -4409,7 +4337,7 @@ async def handle_callback(platform: str, query: dict) -> None:
             parts = data.split(":")
             if parts[1].isdigit():
                 await s.commit()
-                await chat_gift_list(user, int(parts[1]))
+                await chat_gift_popup(user, int(parts[1]), query.get("id"))
             return
         if data in ("chat_next", "chat_end", "chat_block", "chat_report", "chat_gift",
                     "chat_addfriend", "chat_icebreaker", "chat_wyr", "chat_compat",
@@ -4442,12 +4370,8 @@ async def handle_callback(platform: str, query: dict) -> None:
             await chat_tools_flow(user)
             return
         if data == "chat_more":
-            # v2.11: «☰ امکانات بیشتر» — coloured glass extras of the chat
-            chat_now = await service.active_chat_for(s, user.id)
             await s.commit()
-            await send_controls(user, chat_now.id, key="chat_more_title",
-                                keyboard=chat_controls(user.language,
-                                                       friend=(chat_now.kind or "anon") == "friend"))
+            await chat_partner_flow(user)
             return
         if data == "chat_next":
             # Spec §5: confirm first, bound to the exact chat id.  Friend
@@ -4459,7 +4383,11 @@ async def handle_callback(platform: str, query: dict) -> None:
             if friend_room:
                 await confirm_end(user, chat_now.id)
             else:
-                await confirm_next(user, chat_now.id)
+                remaining = next_wait_seconds(chat_now)
+                if remaining:
+                    await send(user, "next_wait", seconds=remaining)
+                else:
+                    await confirm_next(user, chat_now.id)
             return
         if data == "chat_end":
             # Spec §5: confirm first, bound to the exact chat id.

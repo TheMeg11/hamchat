@@ -83,15 +83,15 @@ def test_home_keyboard_layout_matches_the_approved_design():
     acts = [[keyboards.action_for(lbl) for lbl in row] for row in home["keyboard"]]
     # Overhaul §15: the top-level «game with friends» entry is consolidated
     # into 👥 دوستان; the friends button owns that space alone.
-    assert acts == [["search"], ["friends_list"], ["profile", "store"],
-                    ["rewards", "home_more"]]
+    assert acts == [["search"], ["friends_list", "profile"], ["wallet", "rewards"],
+                    ["settings_help"]]
     searching = keyboards.home_keyboard("fa", searching=True)
     assert keyboards.action_for(searching["keyboard"][0][0]) == "stop_search"
     admin = keyboards.home_keyboard("fa", admin=True)
     assert keyboards.action_for(admin["keyboard"][-1][0]) == "admin_open"
     room = keyboards.chat_keyboard("fa", friend=True)
     room_acts = {keyboards.action_for(lbl) for row in room["keyboard"] for lbl in row}
-    assert "chat_next" not in room_acts and {"chat_end", "chat_compat", "chat_more"} <= room_acts
+    assert "chat_next" not in room_acts and {"chat_end", "chat_fun", "chat_tools"} <= room_acts
 
 
 def test_labels_are_unambiguous_in_every_language():
@@ -166,7 +166,8 @@ async def test_keyboard_follows_the_user_home_search_chat_home(adapters):
         # Spec §4: [🤍 likes · 🎁 gifts] / [🎁 gift · 🎮 play] / [⏭ next · 🚩 report]
         assert raw_datas(card[-1]) == {f"lk:{cid}:m", f"giftlist:{cid}",
                                        f"c:{cid}:chat_gift", f"c:{cid}:chat_fun",
-                                       f"c:{cid}:chat_next", f"c:{cid}:chat_report"}
+                                       f"c:{cid}:chat_next", f"c:{cid}:chat_report",
+                                       f"c:{cid}:chat_icebreaker", f"c:{cid}:chat_addfriend"}
         assert "🤍 0" in [btn["text"] for row in card[-1] for btn in row]
         assert any(btn["text"].startswith("🎁") for row in card[-1] for btn in row)
     # ending the chat: 🚪 asks for confirmation first (§5), ✅ ends it
@@ -239,7 +240,7 @@ async def test_home_more_panel_has_link_direct_help_language(adapters):
     t.mark()
     await t.say(tr("fa", "btn_home_more"))
     d = raw_datas(glass_kbs(t)[-1])
-    assert {"anon_link", "direct_msg", "help", "language", "back_home"} <= d
+    assert {"help", "language", "notify", "privacy", "back_home"} == d
 
 
 # ----------------------------------------------------------------- likes --
@@ -252,17 +253,17 @@ async def test_like_toggle_notifies_once_and_shows_on_profile(adapters):
     await t.press(f"lk:{cid}:m")
     assert tg.toasts[-1][1] == tr("fa", "like_done")
     edited = tg.edits[-1][2]
-    assert edited[0][0]["text"] == "❤️ 1" and f"c:{cid}:chat_next" in raw_datas(edited)
+    assert edited[1][0]["text"] == "❤️ 1" and f"c:{cid}:chat_next" in raw_datas(edited)
     assert b.texts().count(tr("fa", "like_received", count=1)) == 1
     assert tr("fa", "like_received", count=1).split("\n")[0] not in t.texts()
     # withdraw → 🤍 0, no notice
     b.mark()
     await t.press(f"lk:{cid}:m")
-    assert tg.toasts[-1][1] == tr("fa", "like_undone") and tg.edits[-1][2][0][0]["text"] == "🤍 0"
+    assert tg.toasts[-1][1] == tr("fa", "like_undone") and tg.edits[-1][2][1][0]["text"] == "🤍 0"
     assert not b.texts()
     # like again → counted, but the liked user is not spammed again
     await t.press(f"lk:{cid}:m")
-    assert tg.edits[-1][2][0][0]["text"] == "❤️ 1"
+    assert tg.edits[-1][2][1][0]["text"] == "❤️ 1"
     assert not any("لایک" in x for x in b.texts())
     async with db.session_scope() as s:
         assert await service.like_count(s, (await b.user()).id) == 1
@@ -270,7 +271,7 @@ async def test_like_toggle_notifies_once_and_shows_on_profile(adapters):
     # the partner card also carries the like button, with the live state
     t.mark()
     await t.press_chat("chat_partner")
-    assert any(b_["text"] == "❤️ 1" and b_["callback_data"] == f"lk:{cid}"
+    assert any(b_["text"] == "❤️ 1" and b_["callback_data"] == f"lk:{cid}:m"
                for k in glass_kbs(t) for row in k for b_ in row)
     # Bardia sees his like count on his own profile (spec §24 header line)
     b.mark()
