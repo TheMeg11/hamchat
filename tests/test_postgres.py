@@ -87,9 +87,17 @@ async def test_concurrent_wallet_operations_and_idempotency():
         assert (
             await s.execute(select(func.count(db.CoinTransaction.id)))
         ).scalar_one() == 26
-        assert (
-            await s.execute(select(func.count()).select_from(text("schema_migrations")))
-        ).scalar_one() == 2
+        rows = (
+            await s.execute(text("SELECT version FROM schema_migrations"))
+        ).scalars().all()
+        # every migration is recorded exactly once — no duplicates, none missing
+        assert len(rows) == len(set(rows))
+        assert {
+            "20261128_hardening_v1",
+            "20261128_commerce_v2",
+            "20261209_overhaul_v1",
+            "20261209_overhaul_v2",
+        } <= set(rows)
 
 
 async def test_matching_concurrency_and_cross_position_constraint():
@@ -403,10 +411,18 @@ async def test_commerce_upgrade_from_existing_hardening_schema():
     q = await C.quote(a.id, "vip30")
     assert (await C.purchase(a.id, q.id))[1]
     async with db.session_scope() as s:
-        versions = (
-            await s.execute(text("SELECT count(*) FROM schema_migrations"))
-        ).scalar_one()
-        assert versions == 2
+        rows = (
+            await s.execute(text("SELECT version FROM schema_migrations"))
+        ).scalars().all()
+        # re-running migrate() restores the deleted marker exactly once and
+        # never duplicates any other migration row
+        assert len(rows) == len(set(rows))
+        assert "20261128_commerce_v2" in rows
+        assert {
+            "20261128_hardening_v1",
+            "20261209_overhaul_v1",
+            "20261209_overhaul_v2",
+        } <= set(rows)
 
 
 async def test_v211_shared_lane_claims_are_exclusive_and_ordered_per_actor(monkeypatch):
