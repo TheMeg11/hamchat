@@ -3169,4 +3169,14 @@ async def health_dashboard(request: Request):
     except OSError:
         out["unknown"].append("activeLogSize")
     out["logSuperadminConfigured"] = _le.superadmin_id() is not None
+    # Reported so operators can see the effective storage path (Fix #4:
+    # persistence depends on LOG_DIR pointing at a mounted Railway Volume).
+    out["logDir"] = str(_le.LOG_DIR)
+    try:
+        import os as _os
+        st_log = _os.stat(_le.LOG_DIR)
+        st_root = _os.stat(_le.LOG_DIR.parent)
+        out["logDirOnSeparateMount"] = st_log.st_dev != st_root.st_dev
+    except (OSError, AttributeError):
+        out["logDirOnSeparateMount"] = None
     return out

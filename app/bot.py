@@ -911,7 +911,9 @@ async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
             if target is not None and target.status == "active" and fresh:
                 liked_now, count, first = await service.toggle_like(s, user.id, target.id)
         friend = bool(chat and (chat.kind or "anon") == "friend")
-        gift_count = await _gifts.received_from_count(s, user.id, target.id) if target else 0
+        # The match card displays the partner (target): show the partner's
+        # lifetime visual-gift total, not gifts the viewer received from them.
+        gift_count = await _gifts.received_visual_total(s, target.id) if target else 0
     if adp and callback_id:
         note = ("like_unavailable" if liked_now is None
                 else "like_done" if liked_now else "like_undone")
@@ -1963,7 +1965,9 @@ async def send_match_card(me: User, other: User, chat_id: int, card: str,
     async with session_scope() as s:
         likes = await service.like_count(s, other.id)
         liked = await service.has_liked(s, me.id, other.id)
-        gift_count = await _gifts.received_from_count(s, me.id, other.id)
+        # The card displays the partner (other): show the partner's lifetime
+        # visual-gift total from all senders (delivered visual gifts only).
+        gift_count = await _gifts.received_visual_total(s, other.id)
     rows = match_card_rows(me.language, friend, chat_id, likes, liked, gifts=gift_count)
     scoped = [[{**b, "callback_data": f"c:{chat_id}:" + b["callback_data"]}
                if b["callback_data"].startswith("chat_") else b for b in row] for row in rows]

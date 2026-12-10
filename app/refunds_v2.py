@@ -1,24 +1,29 @@
-"""Safe, auditable, resumable refunds for retired products (spec §23).
+"""Historical refund reporting for retired products — DRY RUN ONLY.
 
 Retired SKUs: the conversation-starter pack (``starters``) and topic links
-(``links``).  Policy — conservative and idempotent:
+(``links``).  Owner policy: historical retired-product purchases are
+*classified and reported*, never refunded automatically.  No wallet balance,
+entitlement or purchase status may be changed by this module, and no
+refund transaction may be created.
 
-1. Only purchases with verifiable evidence (the immutable ``shop:<quote>``
-   coin debit that actually charged the wallet) are refunded.
-2. The refund is exactly the amount originally charged, in HamChat coins.
-3. Pending/failed/unverified records are NEVER refunded automatically.
-4. At most once per purchase — durable ``retired_refunds`` rows with unique
-   quote ids and idempotency keys survive restarts, retries and crashes.
-5. The retired entitlement is revoked with the refund (no refund + access).
-6. Anything unreliable is left untouched and exposed as ``status=review``.
+Classification rules (conservative):
 
-``plan()`` is the dry-run/report; ``execute()`` processes only verified rows.
+1. A purchase is ``refundable`` only with verifiable evidence — the immutable
+   ``shop:<quote>`` coin debit that actually charged the wallet — and only
+   when the charged amount equals the quoted price.
+2. Pending/failed/unverified records, amount mismatches and purchases whose
+   user is unavailable are reported as ``review`` (manual handling).
+3. Purchases that already have a ``retired_refunds`` row are reported as
+   ``already`` and left untouched.
+
+``plan()`` is the only entry point; it is a pure read and creates no rows.
+There is intentionally no execution function in this module.
 """
 from __future__ import annotations
 
 from sqlalchemy import select
 
-from . import commerce, db, service
+from . import db
 
 RETIRED_SKUS = ("starters", "links")
 
@@ -73,62 +78,12 @@ async def plan(session) -> RefundPlan:
                                "reason": "amount_mismatch",
                                "charged": charged, "quoted": q.coins})
             continue
+        user = await session.get(db.User, q.payer_id)
+        if user is None or user.status != "active":
+            out.review.append({"quote": q.id, "sku": q.sku, "user": q.payer_id,
+                               "reason": "user_unavailable"})
+            continue
         out.refundable.append({"quote": q.id, "sku": q.sku, "user": q.payer_id,
                                "coins": charged})
         out.total_coins += charged
     return out
-
-
-async def execute(session, actor: str = "system") -> dict:
-    """Refund every verified purchase exactly once; resumable at any point."""
-    result = {"refunded": 0, "coins": 0, "review": 0, "skipped": 0}
-    plan_rows = await plan(session)
-    for row in plan_rows.review:
-        exists = (await session.execute(select(db.RetiredRefund).where(
-            db.RetiredRefund.quote_id == row["quote"]))).scalar_one_or_none()
-        if not exists and row.get("user"):
-            session.add(db.RetiredRefund(
-                user_id=row["user"], sku=row["sku"], quote_id=row["quote"],
-                coins=0, status="review", reason=row["reason"],
-                idempotency_key=f"retired-refund:{row['quote']}"))
-        result["review"] += 1
-    for row in plan_rows.refundable:
-        quote_id = row["quote"]
-        exists = (await session.execute(select(db.RetiredRefund).where(
-            db.RetiredRefund.quote_id == quote_id))).scalar_one_or_none()
-        if exists:
-            result["skipped"] += 1
-            continue
-        user = await session.get(db.User, row["user"])
-        if user is None or user.status != "active":
-            session.add(db.RetiredRefund(
-                user_id=row["user"], sku=row["sku"], quote_id=quote_id,
-                coins=row["coins"], status="review", reason="user_unavailable",
-                idempotency_key=f"retired-refund:{quote_id}"))
-            result["review"] += 1
-            continue
-        users = await commerce.lock_users(session, [user.id])
-        txn = await service.credit(
-            session, users[user.id], row["coins"], "retired_refund",
-            f"بازپرداخت محصول بازنشسته {row['sku']}",
-            reference_id=quote_id,
-            idempotency_key=f"retired-refund:{quote_id}")
-        if txn is None:                       # impossible for a credit, but safe
-            result["skipped"] += 1
-            continue
-        # Revoke the retired entitlement with the refund (§23.7/§23.8).
-        grants = list((await session.execute(select(db.MemberGrant).where(
-            db.MemberGrant.purchase_id == quote_id,
-            db.MemberGrant.sku.in_(RETIRED_SKUS)))).scalars())
-        for grant in grants:
-            await session.delete(grant)
-        q = await session.get(db.ShopQuote, quote_id)
-        if q and q.status in ("paid", "delivered"):
-            q.status = "refunded"
-        session.add(db.RetiredRefund(
-            user_id=user.id, sku=row["sku"], quote_id=quote_id,
-            coins=row["coins"], status="refunded", reason=actor,
-            idempotency_key=f"retired-refund:{quote_id}"))
-        result["refunded"] += 1
-        result["coins"] += row["coins"]
-    return result

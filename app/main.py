@@ -101,22 +101,47 @@ async def init_app() -> None:
     await log_database_summary()
 
 
-async def _one_shot_boot_restore() -> None:
-    """v2.4.3 one-shot data-recovery gate (incident 2026-11-14).
+BOOT_RESTORE_CONFIRM = "RESTORE ALL HAMCHAT DATA"
 
-    The runtime database was reset during a deploy; the owner supplied the
-    backup taken minutes earlier (BKP-20261114_225200-02dd). Ship the archive
-    with the deploy and set RESTORE_ON_BOOT_FILE=<path inside the container>
-    (plus RESTORE_ON_BOOT_PASSWORD=<key> for legacy encrypted archives). At
-    boot — before any traffic is served and before seeding — the archive is
-    restored via the regular execute_restore flow (emergency snapshot, full
-    replace, verify, auto-rollback on failure) and the file is renamed to
-    *.done so it can never run twice. Remove the env + file after recovery."""
-    path = os.getenv("RESTORE_ON_BOOT_FILE", "")
+
+async def _one_shot_boot_restore() -> None:
+    """Armed one-shot data-recovery gate (incident 2026-11-14).
+
+    DISARMED BY DEFAULT.  A full database replacement at boot is a
+    data-loss-class action, so a single stray/stale environment variable must
+    never be able to trigger it.  All three conditions are required:
+
+    1. ``RESTORE_ON_BOOT_FILE`` names an existing archive inside the container;
+    2. ``RESTORE_ON_BOOT_CONFIRM`` is exactly ``RESTORE ALL HAMCHAT DATA``
+       (an intentional, typed acknowledgement);
+    3. the archive has not already been consumed (``*.done`` marker / the
+       file is renamed after the attempt).
+
+    Missing or wrong confirmation → hard abort, logged loudly, NO writes.
+    The archive is still renamed to ``*.done`` after a *successful* restore so
+    it can never run twice.  Remove all three variables + the file afterwards.
+    Flag state is logged on every boot so operators can see it is not armed.
+    """
+    path = os.getenv("RESTORE_ON_BOOT_FILE", "").strip()
+    confirm = os.getenv("RESTORE_ON_BOOT_CONFIRM", "").strip()
     if not path:
+        log.info("boot restore: disarmed (RESTORE_ON_BOOT_FILE is empty)")
+        return
+    if confirm != BOOT_RESTORE_CONFIRM:
+        log.error("SECURITY: RESTORE_ON_BOOT_FILE is set (%s) but "
+                  "RESTORE_ON_BOOT_CONFIRM does not match the required "
+                  "acknowledgement — boot restore REFUSED; no data was "
+                  "touched. Unset RESTORE_ON_BOOT_FILE or set "
+                  "RESTORE_ON_BOOT_CONFIRM explicitly to arm a recovery.",
+                  path)
         return
     if not os.path.exists(path):
         log.warning("RESTORE_ON_BOOT_FILE=%s not found — boot restore skipped", path)
+        return
+    done_marker = path + ".done"
+    if os.path.exists(done_marker):
+        log.error("boot restore: %s was already applied (%s exists) — REFUSED",
+                  path, done_marker)
         return
     password = os.getenv("RESTORE_ON_BOOT_PASSWORD", "")
     blob = Path(path).read_bytes()
@@ -129,8 +154,12 @@ async def _one_shot_boot_restore() -> None:
         return
     log.warning("BOOT RESTORE result: %s — %s", result.get("status"),
                 result.get("message"))
+    if result.get("status") != "succeeded":
+        log.error("BOOT RESTORE did not succeed — archive left in place for "
+                  "operator review, nothing renamed")
+        return
     try:
-        Path(path).rename(path + ".done")
+        Path(path).rename(done_marker)
     except OSError:
         pass
 
@@ -378,14 +407,17 @@ async def daily_maintenance_jobs() -> None:
                     log.error("birthday greet failed for %s: %s", public_id, exc)
             except Exception:
                 log.exception("birthday greet failed for %s", public_id)
-        # Overhaul 2026-12-09: retired-product refunds (idempotent, resumable)
-        # run every day against verified historical records only.
+        # Retired-product refunds are DRY-RUN ONLY (owner policy): historical
+        # purchases are classified and reported, but no wallet balance,
+        # entitlement or purchase status is ever changed automatically.
         from . import refunds_v2, log_export
         async with session_scope() as s:
-            result = await refunds_v2.execute(s, actor="scheduler")
-            RUNTIME["retired_refunds"] = result
-        if result.get("refunded"):
-            log.info("retired-product refunds: %s", result)
+            plan = await refunds_v2.plan(s)
+            RUNTIME["retired_refund_plan"] = plan.as_dict()
+        log.info("retired-product refund dry-run: refundable=%d coins=%d "
+                 "review=%d already=%d",
+                 len(plan.refundable), plan.total_coins, len(plan.review),
+                 plan.already)
         await log_export.maintenance()
     except Exception:
         log.exception("daily maintenance jobs failed")

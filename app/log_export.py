@@ -8,11 +8,13 @@ a separate persistent local JSON log file with an atomic snapshot/export flow:
 * When the ACTIVE file grows past 100 KiB it is atomically renamed to a
   snapshot and a fresh active file is opened — log lines written during the
   export are never lost and the active file is never deleted by an export.
-* The snapshot is delivered as a document to the configured Telegram
-  superadmin ONLY (``LOG_SUPERADMIN_TELEGRAM_ID``, falling back to the backup
-  owner id).  The snapshot is deleted only after Telegram confirms delivery;
-  failures keep the file and retry with bounded attempts, and a
-  ``log_exports`` row records status/timestamps for the health dashboard.
+* The snapshot is delivered as a document ONLY to an explicitly configured,
+  validated ``LOG_SUPERADMIN_TELEGRAM_ID``.  There is no fallback recipient:
+  when it is unset or invalid, nothing is sent and the snapshot is retained
+  for a later attempt (the health dashboard reports the unconfigured state).
+  The snapshot is deleted only after Telegram confirms delivery; failures
+  keep the file and retry with bounded attempts, and a ``log_exports`` row
+  records status/timestamps for the health dashboard.
 * Files older than 30 days are pruned at maintenance time.
 """
 from __future__ import annotations
@@ -83,13 +85,20 @@ def install() -> None:
 
 
 def superadmin_id() -> int | None:
-    """Validated destination — never silently guessed."""
-    explicit = int(getattr(settings, "log_superadmin_telegram_id", 0) or 0)
-    if explicit > 0:
-        return explicit
-    if settings.backup_owner_telegram_id > 0:
-        return int(settings.backup_owner_telegram_id)
-    return None
+    """Validated destination — only an explicit LOG_SUPERADMIN_TELEGRAM_ID.
+
+    There is deliberately NO fallback: an unset, invalid or non-positive value
+    means "no destination", so pending snapshots are retained (never sent to
+    the backup owner, a normal admin, or any other assumed recipient).
+    """
+    try:
+        explicit = int(getattr(settings, "log_superadmin_telegram_id", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    # Telegram user ids are positive integers; group/channel ids are negative.
+    if explicit <= 0:
+        return None
+    return explicit
 
 
 def _snapshot_name() -> str:
@@ -112,6 +121,10 @@ async def maybe_rotate() -> bool:
     os.rename(path, snap)                       # atomic on the same filesystem
     if handler is not None:
         handler.stream = open(path, "a", encoding="utf-8")
+    else:
+        # Rotation must always leave an ACTIVE file behind, so later log
+        # lines are never written into a rotated snapshot.
+        path.touch()
     data = snap.read_bytes()
     row = db.LogExport(filename=snap.name, size_bytes=len(data),
                        sha256=hashlib.sha256(data).hexdigest(), status="pending")

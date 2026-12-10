@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from app import db, service, orders, backup
 from app.config import settings, RUNTIME
-from app.migrations import migrate
+from app.migrations import MIGRATION_VERSIONS, migrate
 
 URL = os.getenv("TEST_PG_URL", "")
 pytestmark = [
@@ -21,13 +21,31 @@ pytestmark = [
 ]
 
 
+def _assert_isolated_test_database(url: str) -> None:
+    """Refuse to run against anything that is not a disposable test database.
+
+    The fixture drops the ``public`` schema, so the target MUST be a database
+    whose name ends in ``_test``.  Managed/production hosts (Railway, RDS, …)
+    are additionally rejected outright — they can never host these tests,
+    even if someone pointed TEST_PG_URL there.
+    """
+    from sqlalchemy.engine import make_url
+
+    if not url.rsplit("/", 1)[-1].split("?")[0].endswith("_test"):
+        raise RuntimeError("Postgres tests require a database name ending in _test")
+    host = (make_url(url).host or "").lower()
+    banned = (".railway.internal", ".railway.app", ".rlwy.net", ".amazonaws.com",
+              ".cloud.google.com", ".azure.com", ".render.com")
+    if any(host.endswith(suffix) for suffix in banned):
+        raise RuntimeError(f"refusing to run destructive tests against host {host!r}")
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def isolated(monkeypatch):
     if not URL:
         yield
         return
-    if not URL.rsplit("/", 1)[-1].endswith("_test"):
-        raise RuntimeError("Postgres tests require a database name ending in _test")
+    _assert_isolated_test_database(URL)
     engine = create_async_engine(URL)
     async with engine.begin() as conn:
         await conn.execute(text("DROP SCHEMA public CASCADE"))
@@ -44,6 +62,21 @@ async def isolated(monkeypatch):
     RUNTIME.pop("backup_in_progress", None)
     yield
     await db.dispose_engine()
+
+
+async def assert_migration_state(session) -> None:
+    """Every canonical migration is recorded exactly once — no more, no less.
+
+    The old tests hard-coded "2 rows"; that encoded a stale migration history
+    and broke as soon as newer versions were added.  Assert the actual
+    required versions instead, and prove none is duplicated (the primary key
+    makes duplicates impossible, but repeated runs must not re-insert).
+    """
+    versions = list(
+        (await session.execute(text("SELECT version FROM schema_migrations"))).scalars()
+    )
+    assert sorted(versions) == sorted(MIGRATION_VERSIONS), versions
+    assert len(versions) == len(set(versions)), "a version was recorded twice"
 
 
 async def person(pid="1", coins=100):
@@ -87,17 +120,7 @@ async def test_concurrent_wallet_operations_and_idempotency():
         assert (
             await s.execute(select(func.count(db.CoinTransaction.id)))
         ).scalar_one() == 26
-        rows = (
-            await s.execute(text("SELECT version FROM schema_migrations"))
-        ).scalars().all()
-        # every migration is recorded exactly once — no duplicates, none missing
-        assert len(rows) == len(set(rows))
-        assert {
-            "20261128_hardening_v1",
-            "20261128_commerce_v2",
-            "20261209_overhaul_v1",
-            "20261209_overhaul_v2",
-        } <= set(rows)
+        await assert_migration_state(s)
 
 
 async def test_matching_concurrency_and_cross_position_constraint():
@@ -411,18 +434,12 @@ async def test_commerce_upgrade_from_existing_hardening_schema():
     q = await C.quote(a.id, "vip30")
     assert (await C.purchase(a.id, q.id))[1]
     async with db.session_scope() as s:
-        rows = (
-            await s.execute(text("SELECT version FROM schema_migrations"))
-        ).scalars().all()
-        # re-running migrate() restores the deleted marker exactly once and
-        # never duplicates any other migration row
-        assert len(rows) == len(set(rows))
-        assert "20261128_commerce_v2" in rows
-        assert {
-            "20261128_hardening_v1",
-            "20261209_overhaul_v1",
-            "20261209_overhaul_v2",
-        } <= set(rows)
+        # The upgrade re-records exactly ONE version; the other three rows
+        # (overhaul v1/v2 and hardening) are untouched by the commerce step.
+        versions = list(
+            (await s.execute(text("SELECT version FROM schema_migrations"))).scalars()
+        )
+        assert sorted(versions) == sorted(MIGRATION_VERSIONS)
 
 
 async def test_v211_shared_lane_claims_are_exclusive_and_ordered_per_actor(monkeypatch):
@@ -501,3 +518,29 @@ async def test_v214_report_columns_added_and_trusted_auto_ban():
         rep = (await s.execute(select(db.Report).order_by(db.Report.id))).scalars().first()
         assert rep.evidence[0]["text"] == "bad" and rep.trusted is True
         assert await service.report_block_reason(s, await s.get(db.User, reporters[0].id)) is None
+
+
+async def test_migrations_record_exactly_the_required_versions_and_are_idempotent():
+    """Repeated migrate() runs are safe and record each version exactly once.
+
+    Also proves migrations are additive: pre-existing business rows survive.
+    """
+    async with db.session_scope() as s:
+        await assert_migration_state(s)
+        assert len(
+            list((await s.execute(text("SELECT version FROM schema_migrations"))).scalars())
+        ) == len(MIGRATION_VERSIONS)
+
+    user = await person(pid="migr-keep", coins=123)
+    before_balance = user.coin_balance
+
+    # Re-running migrations twice more must be a complete no-op.
+    await migrate(db.get_engine())
+    await migrate(db.get_engine())
+
+    async with db.session_scope() as s:
+        await assert_migration_state(s)
+        kept = await s.get(db.User, user.id)
+        assert kept is not None, "migration must never remove existing rows"
+        assert kept.coin_balance == before_balance
+        assert kept.platform_user_id == "migr-keep"
