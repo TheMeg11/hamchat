@@ -169,32 +169,112 @@ async def test_notes_tags_pins_rbac_audit_and_persistence():
         assert {"user.note_added", "user.tag_added", "user.pinned", "user.unpinned"} <= actions
 
 
-# ================================================= refunds_v2 §23 ==========
-async def test_refunds_plan_execute_exactly_once_and_revokes_entitlement():
-    u = await mk_user(pid="8140", coins=0)
+# ======================================= refunds_v2 — dry run only =========
+async def _seed_retired(pid, quote_id, *, sku="starters", coins=30,
+                        status="delivered", debit=-30, grant=True):
+    u = await mk_user(pid=pid, coins=0)
     async with db.session_scope() as s:
-        q = db.ShopQuote(id="rq1", payer_id=u.id, recipient_id=u.id, sku="starters",
-                         coins=30, detail="{}", status="delivered",
-                         expires_at=utcnow() + timedelta(hours=1))
-        s.add(q)
-        s.add(db.CoinTransaction(user_id=u.id, amount=-30, balance_after=0,
-                                type="shop_purchase", idempotency_key="shop:rq1"))
-        s.add(db.MemberGrant(user_id=u.id, sku="starters", purchase_id="rq1"))
+        s.add(db.ShopQuote(id=quote_id, payer_id=u.id, recipient_id=u.id, sku=sku,
+                           coins=coins, detail="{}", status=status,
+                           expires_at=utcnow() + timedelta(hours=1)))
+        if debit is not None:
+            s.add(db.CoinTransaction(user_id=u.id, amount=debit, balance_after=0,
+                                     type="shop_purchase",
+                                     idempotency_key=f"shop:{quote_id}"))
+        if grant:
+            s.add(db.MemberGrant(user_id=u.id, sku=sku, purchase_id=quote_id))
+    return u
+
+
+async def _financial_state(user_id, quote_id):
+    """Everything an execution would have touched — for no-mutation checks."""
+    async with db.session_scope() as s:
+        user = await s.get(db.User, user_id)
+        quote = await s.get(db.ShopQuote, quote_id)
+        grants = (await s.execute(select(db.MemberGrant).where(
+            db.MemberGrant.user_id == user_id))).scalars().all()
+        refunds = (await s.execute(select(db.RetiredRefund).where(
+            db.RetiredRefund.quote_id == quote_id))).scalars().all()
+        txns = (await s.execute(select(db.CoinTransaction).where(
+            db.CoinTransaction.user_id == user_id))).scalars().all()
+        return {
+            "balance": user.coin_balance,
+            "quote_status": quote.status,
+            "grants": sorted(g.sku for g in grants),
+            "retired_refunds": len(refunds),
+            "txn_keys": sorted(t.idempotency_key or "" for t in txns),
+        }
+
+
+async def test_refund_plan_is_dry_run_and_reports_verified_rows():
+    u = await _seed_retired("8140", "rq1")
+    before = await _financial_state(u.id, "rq1")
     async with db.session_scope() as s:
         plan = await refunds_v2.plan(s)
-        assert plan.as_dict()["refundable_count"] == 1
-        assert plan.as_dict()["refundable_coins"] == 30
+    d = plan.as_dict()
+    assert d["refundable_count"] == 1
+    assert d["refundable_coins"] == 30
+    assert d["review_count"] == 0
+    # dry run: nothing was written, credited, revoked or re-statused
+    assert await _financial_state(u.id, "rq1") == before
+    assert before["balance"] == 0
+    assert before["quote_status"] == "delivered"
+    assert before["grants"] == ["starters"]
+    assert before["retired_refunds"] == 0
+
+
+async def test_refund_plan_repeated_runs_are_consistent_and_mutation_free():
+    u = await _seed_retired("8142", "rq3")
+    before = await _financial_state(u.id, "rq3")
+    first = second = None
+    for _ in range(3):
+        async with db.session_scope() as s:
+            d = (await refunds_v2.plan(s)).as_dict()
+        first = first or d
+        second = d
+    assert first == second, "repeated dry runs must be stable"
+    assert first["refundable_count"] == 1
+    assert await _financial_state(u.id, "rq3") == before
+
+
+async def test_refund_plan_marks_already_processed_rows_without_touching_them():
+    u = await _seed_retired("8143", "rq4")
     async with db.session_scope() as s:
-        res = await refunds_v2.execute(s, actor="test")
-        assert res["refunded"] == 1 and res["coins"] == 30
-    # exactly once — a second run refunds nothing
+        s.add(db.RetiredRefund(user_id=u.id, sku="starters", quote_id="rq4",
+                               coins=30, status="refunded", reason="historical",
+                               idempotency_key="retired-refund:rq4"))
+    before = await _financial_state(u.id, "rq4")
     async with db.session_scope() as s:
-        res2 = await refunds_v2.execute(s, actor="test")
-        assert res2["refunded"] == 0 and res2["coins"] == 0
-        assert (await s.get(db.User, u.id)).coin_balance == 30
-        grants = (await s.execute(select(db.MemberGrant).where(
-            db.MemberGrant.user_id == u.id))).scalars().all()
-        assert not grants, "retired entitlement is revoked with the refund"
+        d = (await refunds_v2.plan(s)).as_dict()
+    assert d["already_refunded"] == 1
+    assert d["refundable_count"] == 0
+    assert await _financial_state(u.id, "rq4") == before
+
+
+async def test_refund_plan_reports_amount_mismatch_and_user_unavailable():
+    mism = await _seed_retired("8144", "rq5", coins=30, debit=-25)
+    banned = await _seed_retired("8145", "rq6", coins=10, debit=-10, sku="links")
+    async with db.session_scope() as s:
+        (await s.get(db.User, banned.id)).status = "banned"
+    before_mism = await _financial_state(mism.id, "rq5")
+    before_banned = await _financial_state(banned.id, "rq6")
+    async with db.session_scope() as s:
+        d = (await refunds_v2.plan(s)).as_dict()
+    reasons = {r["quote"]: r["reason"] for r in d["review_rows"]}
+    assert reasons.get("rq5") == "amount_mismatch"
+    assert reasons.get("rq6") == "user_unavailable"
+    assert d["refundable_count"] == 0
+    assert await _financial_state(mism.id, "rq5") == before_mism
+    assert await _financial_state(banned.id, "rq6") == before_banned
+
+
+async def test_refunds_v2_has_no_execution_path():
+    """Owner policy: no module-level function may execute historical refunds."""
+    import inspect
+    public = {n for n, f in inspect.getmembers(refunds_v2, inspect.isfunction)
+              if not n.startswith("_") and f.__module__ == refunds_v2.__name__}
+    assert public == {"plan"}, public
+    assert not hasattr(refunds_v2, "execute")
 
 
 async def test_refunds_leave_unverified_rows_in_review():
@@ -325,3 +405,160 @@ async def test_copy_link_is_the_real_deep_link_not_a_fake_wallet_url():
     assert link.startswith("https://t.me/") and "start=profile" in link
     # never a fabricated wallet URL
     assert "wallet" not in link.lower()
+
+
+# ============================ daily scheduler must never refund ===========
+async def test_daily_maintenance_scheduler_is_dry_run_only(monkeypatch):
+    """The daily job reports the plan and never changes financial state."""
+    from app import main as app_main
+    u = await _seed_retired("8154", "rq_sched")
+    before = await _financial_state(u.id, "rq_sched")
+    plans = []
+    real_plan = refunds_v2.plan
+
+    async def spy_plan(session):
+        p = await real_plan(session)
+        plans.append(p.as_dict())
+        return p
+
+    monkeypatch.setattr(refunds_v2, "plan", spy_plan)
+    # keep the unrelated birthday/age work inert
+    async def no_changes(*a, **k):
+        return 0
+    async def no_users(*a, **k):
+        return []
+    monkeypatch.setattr(app_main.service, "update_dynamic_ages", no_changes)
+    monkeypatch.setattr(app_main.service, "today_birthdays", no_users)
+    from app import log_export as _le
+    async def no_export_maint(*a, **k):
+        return None
+    monkeypatch.setattr(_le, "maintenance", no_export_maint)
+
+    await app_main.daily_maintenance_jobs()
+
+    assert plans, "the scheduler must run the dry-run plan"
+    assert plans[0]["refundable_count"] == 1
+    stored = app_main.RUNTIME.get("retired_refund_plan")
+    assert stored and stored["refundable_count"] == 1
+    assert "retired_refunds" not in app_main.RUNTIME or not app_main.RUNTIME.get("retired_refunds")
+    assert await _financial_state(u.id, "rq_sched") == before
+
+
+# ===================== log export destination (real config path) ==========
+async def test_log_destination_requires_explicit_positive_superadmin_id(monkeypatch):
+    """Only a real, positive LOG_SUPERADMIN_TELEGRAM_ID is a destination."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "backup_owner_telegram_id", 860835914, raising=False)
+    for value, expected in [(0, None), (None, None), ("", None), (-100123, None),
+                            ("abc", None), (424242, 424242)]:
+        monkeypatch.setattr(settings, "log_superadmin_telegram_id", value,
+                            raising=False)
+        assert log_export.superadmin_id() == expected, value
+
+
+async def test_log_export_never_falls_back_to_backup_owner(tmp_path, monkeypatch):
+    """Unset superadmin + configured backup owner → nothing is sent at all."""
+    from app.config import settings
+    active = tmp_path / "app.log"
+    active.write_bytes(b"x" * (log_export.EXPORT_THRESHOLD + 10))
+    monkeypatch.setattr(log_export, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(log_export, "active_path", lambda: active)
+    monkeypatch.setattr(settings, "log_superadmin_telegram_id", 0, raising=False)
+    monkeypatch.setattr(settings, "backup_owner_telegram_id", 860835914, raising=False)
+    await log_export.maybe_rotate()
+    bot = _BotStub()
+    assert await log_export.deliver_pending(bot) == 0
+    assert not bot.calls, "must never fall back to the backup owner"
+    # pending snapshot retained for a later, correctly-configured attempt
+    async with db.session_scope() as s:
+        row = (await s.execute(select(db.LogExport))).scalars().one()
+        assert row.status == "pending" and row.attempts == 0
+    assert (tmp_path / row.filename).exists()
+
+
+async def test_log_export_active_file_is_never_deleted(tmp_path, monkeypatch):
+    active = tmp_path / "app-current.log"
+    active.write_bytes(b"y" * (log_export.EXPORT_THRESHOLD + 5))
+    monkeypatch.setattr(log_export, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(log_export, "active_path", lambda: active)
+    monkeypatch.setattr(log_export, "superadmin_id", lambda: 424242)
+    await log_export.maybe_rotate()
+    async with db.session_scope() as s:
+        row = (await s.execute(select(db.LogExport))).scalars().one()
+    assert active.exists(), "a fresh ACTIVE file replaces the rotated one"
+    assert (tmp_path / row.filename).exists()
+    assert await log_export.deliver_pending(_BotStub()) == 1
+    assert active.exists(), "delivery must never delete the active log file"
+    assert not (tmp_path / row.filename).exists()
+    # pruning never removes the active file either
+    import os as _os, time as _t
+    _os.utime(active, (_t.time() - 400 * 86400,) * 2)
+    log_export.prune_old()
+    assert active.exists()
+
+
+# ==================== boot restore must be disarmed by default ============
+async def test_boot_restore_refuses_without_explicit_confirmation(tmp_path, monkeypatch):
+    """A stale/incidental RESTORE_ON_BOOT_FILE alone must never restore."""
+    from app import main as app_main
+    archive = tmp_path / "backup.bin"
+    archive.write_bytes(b"not-a-real-archive")
+    calls = []
+
+    async def spy_restore(blob, password):
+        calls.append((len(blob), password))
+        return {"status": "succeeded", "message": "should never be reached"}
+
+    monkeypatch.setattr(app_main.backup_mod, "execute_restore", spy_restore)
+    monkeypatch.setenv("RESTORE_ON_BOOT_FILE", str(archive))
+    monkeypatch.delenv("RESTORE_ON_BOOT_CONFIRM", raising=False)
+    await app_main._one_shot_boot_restore()
+    assert calls == [], "execute_restore must NOT run without confirmation"
+    assert archive.exists(), "the archive is left untouched when refused"
+    assert not (tmp_path / "backup.bin.done").exists()
+
+
+async def test_boot_restore_refuses_wrong_confirmation_and_empty_path(tmp_path, monkeypatch):
+    from app import main as app_main
+    calls = []
+
+    async def spy_restore(blob, password):
+        calls.append(1)
+        return {"status": "succeeded"}
+
+    monkeypatch.setattr(app_main.backup_mod, "execute_restore", spy_restore)
+    archive = tmp_path / "b.bin"
+    archive.write_bytes(b"x")
+    for wrong in ("", "restore all hamchat data", "YES", "RESTORE HAMCHAT DB"):
+        monkeypatch.setenv("RESTORE_ON_BOOT_FILE", str(archive))
+        monkeypatch.setenv("RESTORE_ON_BOOT_CONFIRM", wrong)
+        await app_main._one_shot_boot_restore()
+    # empty path: nothing at all
+    monkeypatch.setenv("RESTORE_ON_BOOT_FILE", "")
+    monkeypatch.setenv("RESTORE_ON_BOOT_CONFIRM", app_main.BOOT_RESTORE_CONFIRM)
+    await app_main._one_shot_boot_restore()
+    assert calls == []
+
+
+async def test_boot_restore_is_one_shot_when_fully_armed(tmp_path, monkeypatch):
+    """Even when correctly armed it runs once and leaves a .done marker."""
+    from app import main as app_main
+    archive = tmp_path / "armed.bin"
+    archive.write_bytes(b"payload")
+    calls = []
+
+    async def spy_restore(blob, password):
+        calls.append(blob)
+        return {"status": "succeeded", "message": "ok"}
+
+    monkeypatch.setattr(app_main.backup_mod, "execute_restore", spy_restore)
+    monkeypatch.setenv("RESTORE_ON_BOOT_FILE", str(archive))
+    monkeypatch.setenv("RESTORE_ON_BOOT_CONFIRM", app_main.BOOT_RESTORE_CONFIRM)
+    monkeypatch.setenv("RESTORE_ON_BOOT_PASSWORD", "x" * 24)
+    await app_main._one_shot_boot_restore()
+    assert calls == [b"payload"]
+    assert (tmp_path / "armed.bin.done").exists()
+    assert not archive.exists()
+    # a second boot must refuse (marker present) and never re-run
+    await app_main._one_shot_boot_restore()
+    assert calls == [b"payload"], "boot restore must never run twice"

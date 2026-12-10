@@ -301,3 +301,89 @@ async def test_emoji_sets_ownership_is_permanent_and_selection_is_separate():
         grants = (await s.execute(select(db.MemberGrant).where(
             db.MemberGrant.user_id == u.id))).scalars().all()
         assert len(grants) == 1
+
+
+# ============================================ match-card gift counter ======
+async def _seed_partner_gifts(viewer, partner, other_sender):
+    """Active chat + gift rows around the partner.
+
+    Only the two *delivered visual* gifts (from two different senders) may be
+    counted by the match-card counter.  Pending, refunded and gifted-coin
+    rows — and gifts the viewer received — must never leak into it.
+    """
+    async with db.session_scope() as s:
+        chat = db.Chat(user_a_id=viewer.id, user_b_id=partner.id,
+                       age_group="20-30", status="active", kind="anon")
+        s.add(chat)
+        await s.flush()
+        s.add_all([
+            db.GiftEvent(kind="visual", sku="rose", sender_id=viewer.id,
+                         recipient_id=partner.id, chat_id=chat.id, coins=5,
+                         status="delivered", idempotency_key="mc-g1"),
+            db.GiftEvent(kind="visual", sku="heart", sender_id=other_sender.id,
+                         recipient_id=partner.id, chat_id=chat.id, coins=7,
+                         status="delivered", idempotency_key="mc-g2"),
+            db.GiftEvent(kind="visual", sku="candy", sender_id=viewer.id,
+                         recipient_id=partner.id, chat_id=chat.id, coins=6,
+                         status="pending", idempotency_key="mc-g3"),
+            db.GiftEvent(kind="visual", sku="coffee", sender_id=viewer.id,
+                         recipient_id=partner.id, chat_id=chat.id, coins=8,
+                         status="refunded", idempotency_key="mc-g4"),
+            db.GiftEvent(kind="coins", sku="gift_coins", sender_id=viewer.id,
+                         recipient_id=partner.id, chat_id=chat.id, coins=100,
+                         status="delivered", idempotency_key="mc-g5"),
+            db.GiftEvent(kind="visual", sku="rose", sender_id=partner.id,
+                         recipient_id=viewer.id, chat_id=chat.id, coins=5,
+                         status="delivered", idempotency_key="mc-g6"),
+        ])
+        return chat.id
+
+
+async def test_match_card_counter_is_partner_total_visual_delivered_only():
+    """The counter belongs to the displayed partner: delivered visual gifts
+    from ALL senders; pending/refunded/coin rows and the viewer's own
+    received gifts are excluded."""
+    viewer = await mk_user(pid="2201", coins=100)
+    partner = await mk_user(pid="2202", coins=0)
+    other = await mk_user(pid="2203", coins=100)
+    await _seed_partner_gifts(viewer, partner, other)
+    async with db.session_scope() as s:
+        assert await gifts.received_visual_total(s, partner.id) == 2
+        assert await gifts.received_visual_total(s, viewer.id) == 1
+        # the old per-sender counter (pending included) differs — the match
+        # card must not use it
+        assert await gifts.received_from_count(s, partner.id, viewer.id) == 3
+
+
+async def test_match_card_shows_partner_counter_on_send(adapters):
+    from app import bot
+    tg, _ = adapters
+    viewer = await mk_user(pid="2211", coins=100)
+    partner = await mk_user(pid="2212", coins=0)
+    other = await mk_user(pid="2213", coins=100)
+    chat_id = await _seed_partner_gifts(viewer, partner, other)
+    assert await bot.send_match_card(viewer, partner, chat_id, "card text")
+    card_kb = None
+    for chat_id_sent, text, kb in tg.sent:
+        if str(chat_id_sent) == str(viewer.platform_user_id) and text == "card text":
+            card_kb = kb
+    assert card_kb, "match card must be sent to the viewer"
+    texts = [b.get("text", "") for row in card_kb for b in row]
+    assert "🎁 2" in texts, texts
+
+
+async def test_match_card_counter_survives_like_refresh(adapters):
+    """After a Like refreshes the card in place, the gift button still shows
+    the partner's delivered-visual total."""
+    from app import bot
+    tg, _ = adapters
+    viewer = await mk_user(pid="2221", coins=100)
+    partner = await mk_user(pid="2222", coins=0)
+    other = await mk_user(pid="2223", coins=100)
+    chat_id = await _seed_partner_gifts(viewer, partner, other)
+    await bot.toggle_like_flow(viewer, chat_id, message_id=99,
+                               callback_id="cb1", on_match_card=True)
+    assert tg.edits, "like refresh must edit the match card keyboard"
+    rows = tg.edits[-1][2]
+    texts = [b.get("text", "") for row in rows for b in row]
+    assert "🎁 2" in texts, texts

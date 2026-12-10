@@ -4,6 +4,17 @@ Existing legacy additive migrations run first. Never drop business tables.
 """
 from sqlalchemy import text
 
+# Canonical, ordered list of every version this codebase records in
+# ``schema_migrations``.  Forward-only: versions are never removed, because a
+# deployed database keeps its row forever and older application images must
+# keep working against the schema they already migrated.
+MIGRATION_VERSIONS: tuple[str, ...] = (
+    "20261128_commerce_v2",
+    "20261209_overhaul_v1",
+    "20261209_overhaul_v2",
+    "20261128_hardening_v1",
+)
+
 INDEXES = [
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_message_source ON chat_messages (source_key) WHERE source_key IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS ix_queue_fifo ON queue_entries (created_at, id)",
