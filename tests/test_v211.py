@@ -81,7 +81,9 @@ def test_reply_markup_minimal_on_bale_and_persistent_on_telegram():
 def test_home_keyboard_layout_matches_the_approved_design():
     home = keyboards.home_keyboard("fa")
     acts = [[keyboards.action_for(lbl) for lbl in row] for row in home["keyboard"]]
-    assert acts == [["search"], ["gh:home", "friends_list"], ["profile", "store"],
+    # Overhaul §15: the top-level «game with friends» entry is consolidated
+    # into 👥 دوستان; the friends button owns that space alone.
+    assert acts == [["search"], ["friends_list"], ["profile", "store"],
                     ["rewards", "home_more"]]
     searching = keyboards.home_keyboard("fa", searching=True)
     assert keyboards.action_for(searching["keyboard"][0][0]) == "stop_search"
@@ -151,12 +153,19 @@ async def test_keyboard_follows_the_user_home_search_chat_home(adapters):
         assert p.last_reply_kb()["mode"] == "chat"
         card = [k for k in glass_kbs(p) if any(str(d).startswith("lk:") for d in raw_datas(k))]
         assert card, p.inbox()
-        assert raw_datas(card[-1]) == {f"lk:{cid}:m", f"c:{cid}:chat_next",
-                                       f"c:{cid}:chat_end", f"c:{cid}:chat_report"}
+        # Spec §4: [🤍 likes · 🎁 gifts] / [🎁 gift · 🎮 play] / [⏭ next · 🚩 report]
+        assert raw_datas(card[-1]) == {f"lk:{cid}:m", f"giftinfo:{cid}",
+                                       f"c:{cid}:chat_gift", f"c:{cid}:chat_fun",
+                                       f"c:{cid}:chat_next", f"c:{cid}:chat_report"}
         assert "🤍 0" in [btn["text"] for row in card[-1] for btn in row]
-    # ending the chat: the end message itself brings back the home keyboard
+        assert any(btn["text"].startswith("🎁") for row in card[-1] for btn in row)
+    # ending the chat: 🚪 asks for confirmation first (§5), ✅ ends it
     t.mark(); b.mark()
     await t.say(tr("fa", "btn_end"))
+    async with db.session_scope() as s:
+        assert (await s.get(Chat, cid)).status == "active"   # confirm shown only
+    assert tr("fa", "confirm_end_ask") in t.texts()
+    await t.press_chat("endok")
     async with db.session_scope() as s:
         assert (await s.get(Chat, cid)).status == "ended"
     for p in (t, b):
@@ -193,7 +202,7 @@ async def test_keyboard_labels_are_never_relayed_and_stale_buttons_rerender(adap
     await t.say("سلام خوبی؟")
     assert "سلام خوبی؟" in b.texts()
     # stale chat keyboard after the chat ended: re-renders home, no error
-    await b.press_chat("chat_end")
+    await b.end_chat()
     t.mark()
     await t.say(tr("fa", "btn_next"))
     assert t.last_reply_kb().get("mode") == "home"
@@ -253,12 +262,12 @@ async def test_like_toggle_notifies_once_and_shows_on_profile(adapters):
     await t.press_chat("chat_partner")
     assert any(b_["text"] == "❤️ 1" and b_["callback_data"] == f"lk:{cid}"
                for k in glass_kbs(t) for row in k for b_ in row)
-    # Bardia sees his like count on his own profile
+    # Bardia sees his like count on his own profile (spec §24 header line)
     b.mark()
-    await b.press_chat("chat_end")
+    await b.end_chat()
     b.mark()
     await b.press("profile")
-    assert any(tr("fa", "profile_likes_line", count=1) in x for x in b.texts())
+    assert any("✨ 🤍 1 · 🎁 0" in x for x in b.texts())
     t.assert_clean(); b.assert_clean()
 
 
@@ -272,7 +281,7 @@ async def test_like_rules_strangers_old_chats_and_self(adapters):
     await stranger.press(f"lk:{cid}")
     assert tg.toasts[-1][1] == tr("fa", "like_unavailable")
     # an ended chat keeps the card likeable for a day
-    await t.press_chat("chat_end")
+    await t.end_chat()
     await t.press(f"lk:{cid}")
     assert tg.toasts[-1][1] == tr("fa", "like_done")
     async with db.session_scope() as s:

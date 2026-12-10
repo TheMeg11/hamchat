@@ -43,6 +43,10 @@ const STATUS_OPTIONS = [
 const SORT_OPTIONS = [
   ["id:desc", "جدیدترین ثبت‌نام"],
   ["id:asc", "قدیمی‌ترین ثبت‌نام"],
+  ["newest:desc", "جدیدترین عضویت"],
+  ["oldest:asc", "قدیمی‌ترین عضویت"],
+  ["mostActive:desc", "فعال‌ترین کاربر"],
+  ["pinned:desc", "📌 سنجاق‌شده‌ها اول"],
   ["lastSeen:desc", "آخرین فعالیت"],
   ["coins:desc", "بیشترین سکه"],
   ["coins:asc", "کمترین سکه"],
@@ -145,6 +149,67 @@ export function createUsersManager(deps) {
       out.push(u.jsx(fe, { tone: "rose", children: `⚑ ${num(x.reportsReceived)}` }, "rep"));
     if (!out.length) out.push(u.jsx(fe, { tone: "neutral", children: "آفلاین" }, "off"));
     return el("span", { className: "um-badges" }, ...out);
+  }
+
+  // -------------------------------------------------- notes / tags / pin ----
+  function NotesTags({ userId }) {
+    const notice = ln();
+    const [notes, setNotes] = b.useState([]);
+    const [tags, setTags] = b.useState([]);
+    const [text, setText] = b.useState("");
+    const [tag, setTag] = b.useState("");
+    async function load() {
+      try {
+        const [n, t] = await Promise.all([Te(`/users/${userId}/notes`), Te(`/users/${userId}/tags`)]);
+        setNotes(n);
+        setTags(t);
+      } catch (e) {
+        /* keep the section quiet — permissions may exclude it */
+      }
+    }
+    b.useEffect(() => { load(); }, [userId]);
+    async function addNote() {
+      if (!text.trim()) return;
+      try {
+        await Te(`/users/${userId}/notes`, { method: "POST", body: { reason: text.trim() } });
+        setText("");
+        load();
+        notice.success("یادداشت داخلی ثبت شد");
+      } catch (e) { notice.error("ثبت یادداشت ناموفق بود", e.message); }
+    }
+    async function delNote(id) {
+      try { await Te(`/users/${userId}/notes/${id}`, { method: "DELETE" }); load(); } catch (e) { notice.error("حذف ناموفق", e.message); }
+    }
+    async function addTag() {
+      if (!tag.trim()) return;
+      try {
+        await Te(`/users/${userId}/tags`, { method: "POST", body: { reason: tag.trim() } });
+        setTag("");
+        load();
+      } catch (e) { notice.error("ثبت برچسب ناموفق", e.message); }
+    }
+    async function delTag(id) {
+      try { await Te(`/users/${userId}/tags/${id}`, { method: "DELETE" }); load(); } catch (e) { notice.error("حذف ناموفق", e.message); }
+    }
+    return el(
+      "div",
+      { className: "um-stack" },
+      el("h4", { className: "um-section-title" }, "یادداشت‌ها، برچسب‌ها و سنجاق (فقط داخلی)"),
+      tags.length > 0 &&
+        el("div", { className: "um-chip-row" }, ...tags.map((t) =>
+          el("button", { key: t.id, type: "button", className: "um-chip is-on", onClick: () => delTag(t.id), title: "برداشتن برچшиб" }, `#${t.tag} ✕`))),
+      el("div", { className: "um-inline-form" },
+        u.jsx(Ke, { label: "برچسب جدید", value: tag, maxLength: 48, onChange: (e) => setTag(e.target.value) }),
+        u.jsx(Ae, { size: "sm", variant: "outline", onClick: addTag, children: "افزودن برچسب" })),
+      notes.length === 0
+        ? el("p", { className: "um-muted" }, "یادداشتی ثبت نشده است.")
+        : el("ul", { className: "um-list" }, ...notes.map((n) =>
+            el("li", { key: n.id }, el("strong", null, n.author), " · ", when(n.createdAt), " — ", n.text, " ",
+              el("button", { type: "button", className: "um-link", onClick: () => delNote(n.id) }, "حذف")))),
+      el("div", { className: "um-inline-form" },
+        u.jsx(Ms, { label: "یادداشت داخلی جدید (برای کاربر قابل مشاهده نیست)", rows: 2, maxLength: 2000, value: text, onChange: (e) => setText(e.target.value) }),
+        u.jsx(Ae, { size: "sm", variant: "primary", onClick: addNote, children: "ثبت یادداشت" })),
+    );
   }
 
   // ------------------------------------------------------------ dossier ----
@@ -697,6 +762,7 @@ export function createUsersManager(deps) {
         ),
         data.appeals.length > 0 &&
           section("اعتراض‌ها", el("ul", { className: "um-list" }, ...data.appeals.map((a) => el("li", { key: a.id }, u.jsx(fe, { tone: a.status === "pending" ? "amber" : "neutral", children: a.status }), " ", a.message, " · ", when(a.submittedAt))))),
+        u.jsx(NotesTags, { userId: x.id }),
         perms.viewReports &&
           section(
             "گزارش‌ها",
@@ -776,6 +842,13 @@ export function createUsersManager(deps) {
           el(
             "div",
             { className: "um-row-actions" },
+            u.jsx(Ae, {
+              size: "xs", variant: "outline",
+              onClick: () => Te(`/users/${x.id}/pin`, { method: "POST", body: { reason: "" } })
+                .then((r) => { notice.success(r.pinned ? "کاربر سنجاق شد" : "سنجاق برداشته شد"); onChanged && onChanged(); })
+                .catch((e) => notice.error("تغییر سنجاق ناموفق", e.message)),
+              children: "📌 سنجاق",
+            }),
             exportBtn(),
             u.jsx(Ae, { size: "xs", variant: "outline", disabled: !hasPrev, onClick: onPrev, "aria-keyshortcuts": "Alt+ArrowUp", children: "→ کاربر قبلی" }),
             u.jsx(Ae, { size: "xs", variant: "outline", disabled: !hasNext, onClick: onNext, "aria-keyshortcuts": "Alt+ArrowDown", children: "کاربر بعدی ←" }),

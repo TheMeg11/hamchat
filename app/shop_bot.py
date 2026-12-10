@@ -7,6 +7,11 @@ from .config import RUNTIME, settings
 from .platform import PlatformError
 
 
+class _AnnouncementSkipped(Exception):
+    """Gift announcement suppressed by the recipient's notification preference
+    (spec §28) — delivery continues as if notified, with no refund path."""
+
+
 def L(user, fa, en=None, ru=None):
     return C.local(user, fa, en, ru)
 
@@ -638,11 +643,24 @@ async def deliver_purchase(user, q, fresh):
             ),
         )
         return
+    # Overhaul 2026-12-09: the gift becomes history only after successful
+    # delivery — record the pending event now, flip it below (spec §6).
+    if q.sku in C.VISUAL:
+        from . import gifts as _gifts
+        async with db.session_scope() as s:
+            await _gifts.record_purchase(s, q)
     if q.sku in C.VISUAL or q.recipient_id != user.id:
         async with db.session_scope() as s:
             target = await s.get(db.User, q.recipient_id)
+            # Spec §28: a disabled gift notification must not discard the gift
+            # — it stays delivered (history/counter), only the announcement is
+            # skipped, and nothing is refunded.
+            from .bot import notify_allowed
+            announce = await notify_allowed(s, target.id, "gifts")
         adp = RUNTIME.get(f"adapter_{target.platform}")
         try:
+            if not announce:
+                raise _AnnouncementSkipped()
             if not adp:
                 raise PlatformError("sendMessage", 503, "unavailable")
             await adp.send_message(
@@ -667,6 +685,23 @@ async def deliver_purchase(user, q, fresh):
                 ).scalar_one()
                 if current.status == "paid":
                     current.status = "delivered"
+                if q.sku in C.VISUAL:
+                    from . import gifts as _gifts
+                    await _gifts.mark_delivered(s, q.id)
+        except _AnnouncementSkipped:
+            async with db.session_scope() as s:
+                current = (
+                    await s.execute(
+                        select(db.ShopQuote)
+                        .where(db.ShopQuote.id == q.id)
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                if current.status == "paid":
+                    current.status = "delivered"
+                if q.sku in C.VISUAL:
+                    from . import gifts as _gifts
+                    await _gifts.mark_delivered(s, q.id)
         except PlatformError:
             if q.sku in C.VISUAL:
                 await C.refund_visual(q.id)
@@ -703,56 +738,30 @@ async def deliver_purchase(user, q, fresh):
 
 
 async def fun(user):
+    """The in-chat activity menu (spec §9): exactly the eight activities,
+    each with its emoji, plus a per-conversation request-pause toggle."""
+    from . import social_games
     async with db.session_scope() as s:
         chatting = await service.active_chat_for(s, user.id)
+        paused = False
+        if chatting:
+            paused = await social_games.requests_paused(s, chatting.id, user.id)
     friend_room = bool(chatting and (chatting.kind or "anon") == "friend")
     rows = [
-        [
-            button(
-                L(user, "💞 تست تفاهم", "💞 Compatibility test", "💞 Тест совместимости"),
-                "m:game:compat",
-            )
-        ],
-        [
-            button(
-                L(
-                    user,
-                    "❌⭕ دعوت به دوز",
-                    "❌⭕ Invite to tic-tac-toe",
-                    "❌⭕ Пригласить в игру",
-                ),
-                "m:game:ttt",
-            )
-        ],
-        [
-            button(
-                L(
-                    user,
-                    "🧩 چالش همکاری",
-                    "🧩 Co-op challenge",
-                    "🧩 Совместная загадка",
-                ),
-                "m:game:coop",
-            )
-        ],
-        [
-            button(
-                L(user, "💡 سؤال رایگان", "💡 Free starter", "💡 Бесплатный вопрос"),
-                "m:prompt:0",
-            ),
-            button(
-                L(user, "💬 سؤال‌های بیشتر", "💬 More starters", "💬 Больше вопросов"),
-                "m:prompts",
-            ),
-        ],
-        [
-            button(
-                L(user, "🌹 هدیه نمایشی", "🌹 Visual gifts", "🌹 Виртуальные подарки"),
-                "m:visual",
-            )
-        ],
-        back(user),
+        [button(social_games.kind_name(user, kind), f"m:game:{kind}")]
+        for kind in social_games.GAME_KINDS
     ]
+    if not friend_room:
+        rows.append([
+            button(
+                (L(user, "▶️ فعال‌سازی درخواست‌ها", "▶️ Enable requests",
+                   "▶️ Включить запросы") if paused else
+                 L(user, "⏸ توقف درخواست‌ها برای این گفتگو", "⏸ Pause requests in this chat",
+                   "⏸ Пауза запросов в этом чате")),
+                "m:game:pause",
+            )
+        ])
+    rows.append(back(user))
     if friend_room:
         text = L(
             user,
@@ -761,11 +770,21 @@ async def fun(user):
             "🎮 Игры комнаты друзей. Здесь всё бесплатно; игра начнётся после согласия друга.",
         )
     else:
-        text = L(
-            user,
-            "🎮 سرگرمی داخل گفتگو\nبازی فقط با پذیرش طرف مقابل شروع می‌شود. تست تفاهم رایگان است؛ مهمان هزینه‌ای ندارد و یک بازی میزبانی رایگان است.",
-            "🎮 Chat activities. Games start with consent. The compatibility test is free; guests free; one free hosted trial.",
-            "🎮 Развлечения. Игра только после согласия. Тест совместимости бесплатный; гостю бесплатно; одна пробная игра.",
+        state = (L(user, "⏸ درخواست‌های بازی برای تو در این گفتگو متوقف است.",
+                   "⏸ Game requests are paused for you in this chat.",
+                   "⏸ Запросы игр для вас в этом чате приостановлены.")
+                 if paused else
+                 L(user, "▶️ درخواست‌های بازی برای تو فعال است.",
+                   "▶️ Game requests are enabled for you.",
+                   "▶️ Запросы игр для вас включены."))
+        text = (
+            L(
+                user,
+                "🎮 سرگرمی داخل گفتگو\nبازی فقط با پذیرش طرف مقابل شروع می‌شود. دوز و تست تفاهم هرکدام ۱ سکه از دعوت‌کننده؛ مهمان رایگان.",
+                "🎮 Chat activities. Games start with partner consent. Tic-tac-toe and the compatibility test cost the inviter 1 coin each; guests are free.",
+                "🎮 Развлечения. Игра начинается после согласия. Дуз и тест совместимости — 1 монета с приглашающего; гость бесплатно.",
+            )
+            + "\n" + state
         )
     await say(user, text, rows)
 
@@ -841,7 +860,7 @@ async def links(user):
 
 
 async def handle(user, data):
-    from . import bot, reconnect, social_games
+    from . import bot, gifts, reconnect, social_games
 
     try:
         if data.startswith("g:"):
@@ -894,52 +913,39 @@ async def handle(user, data):
                 ),
                 [
                     [button(C.name(user, sku), f"m:item:{sku}")]
-                    for sku in ("rose", "coffee", "book")
+                    for sku in gifts.CATALOG_ORDER
                 ]
                 + [back(user)],
             )
         elif action == "fun":
             await fun(user)
         elif action == "game":
+            if arg == "askq":
+                # Spec §12: every tap immediately sends one fresh shared question.
+                await social_games.send_shared_question(user)
+                return
+            if arg == "pause":
+                async with db.session_scope() as s:
+                    chat = await service.active_chat_for(s, user.id)
+                    if not chat:
+                        raise C.ShopError("STALE")
+                    current = await social_games.requests_paused(s, chat.id, user.id)
+                    await social_games.set_requests_paused(
+                        s, chat.id, user.id, not current)
+                await fun(user)
+                return
             gid = await social_games.invite(user.id, arg)
             await social_games.publish(gid)
         elif action == "prompts":
-            await say(
-                user,
-                L(
-                    user,
-                    "سؤال را انتخاب کن؛ برای هر دو نفر ارسال می‌شود.",
-                    "Choose a starter to send to both players.",
-                    "Выберите вопрос для обоих.",
-                ),
-                [[button(f"💡 {i+1}", f"m:prompt:{i}")] for i in range(len(PROMPTS))]
-                + [back(user)],
-            )
+            # Retired 2026-12-09 (spec §22): the conversation-starter product.
+            await say(user, L(user, "این قابلیت بازنشسته شده است.",
+                              "This feature has been retired.",
+                              "Эта функция больше недоступна."), [back(user)])
         elif action == "prompt":
-            idx = int(arg)
-            if not 0 <= idx < len(PROMPTS):
-                raise C.ShopError("NOT_FOUND")
-            from .limits import message_limiter
-
-            if not message_limiter.allow(f"starter:{user.id}", 6, 60):
-                raise C.ShopError("LIMIT")
-            async with db.session_scope() as s:
-                chat = await service.active_chat_for(s, user.id)
-                if not chat:
-                    raise C.ShopError("STALE")
-                if (idx and (chat.kind or "anon") != "friend"
-                        and not await C.owns(s, user.id, "starters")):
-                    raise C.ShopError("LOCKED")
-                people = [
-                    await s.get(db.User, uid)
-                    for uid in (chat.user_a_id, chat.user_b_id)
-                ]
-            for person in people:
-                adp = bot.adapter(person.platform)
-                if adp:
-                    await adp.send_message(
-                        person.platform_user_id, "💡 " + L(person, *PROMPTS[idx])
-                    )
+            # Retired 2026-12-09 (spec §22): the conversation-starter product.
+            await say(user, L(user, "این قابلیت بازنشسته شده است.",
+                              "This feature has been retired.",
+                              "Эта функция больше недоступна."), [back(user)])
         elif action == "theme":
             async with db.session_scope() as s:
                 await C.lock_users(s, [user.id])
@@ -957,19 +963,14 @@ async def handle(user, data):
                     "✅ Шаблон сохранён.",
                 ),
             )
-        elif action == "links":
-            await links(user)
-        elif action == "newlink":
-            await C.create_topic(user.id, arg)
-            await links(user)
-        elif action == "unlink":
-            async with db.session_scope() as s:
-                await s.execute(
-                    delete(db.TopicLink).where(
-                        db.TopicLink.id == arg, db.TopicLink.owner_id == user.id
-                    )
-                )
-            await links(user)
+        elif action in ("links", "newlink", "unlink"):
+            # Retired 2026-12-09 (spec §19): topic links are no longer sold,
+            # created or managed.  Historical rows stay untouched for refunds
+            # and audit; ordinary anonymous links remain fully available.
+            await say(user, L(user, "لینک‌های موضوعی بازنشسته شده‌اند؛ لینک ناشناس معمولی همچنان فعال است.",
+                              "Topic links are retired; the ordinary anonymous link still works.",
+                              "Тематические ссылки больше недоступны; обычная анонимная ссылка работает."),
+                      [back(user)])
         elif action == "promo":
             async with db.session_scope() as s:
                 (await s.get(db.User, user.id)).state = {"step": "m_promo"}

@@ -3,6 +3,7 @@ import {createPasswordChangeForm} from "./components/password-change.js";
 import {createAccessibility, isTypingTarget} from "./components/accessibility.js";
 import {createUsersManager} from "./components/users-manager.js";
 import {createReferralEarningsScreen} from "./components/referral-earnings.js";
+import {createFinanceReportScreen, createHealthScreen} from "./components/finance-health.js";
 function E9(e, t) {
   for (var n = 0; n < t.length; n++) {
     const r = t[n];
@@ -21672,6 +21673,20 @@ const Qu = [
     {
       path: "/monitoring",
       label: "مانیتورینگ Railway",
+      group: "زیرساخت و امنیت",
+      icon: Tp,
+      permission: "monitoring.view",
+    },
+    {
+      path: "/finance-report",
+      label: "گزارش مالی (استارز / تومان)",
+      group: "اقتصاد و فروش",
+      icon: wm,
+      permission: "payments.view",
+    },
+    {
+      path: "/health",
+      label: "سلامت سامانه",
       group: "زیرساخت و امنیت",
       icon: Tp,
       permission: "monitoring.view",
@@ -65625,6 +65640,8 @@ const MonetizationScreen = createMonetizationScreen({b,u,Te,Ke,Ae,ln,Bt});
 const ReferralEarningsScreen = createReferralEarningsScreen({b,u,Te,Ke,Ae,ln,Bt,fe,xr,Ms,ve});
 const PasswordChangeForm = createPasswordChangeForm({b,u,ln,Te,Ke,Ae});
 const UsersManagerScreen = createUsersManager({b,u,Te,Bt,ln,Ae,fe,Ke,Xt,Ms,xr,sr,ve,tt,JB,Ma,Yl,Sr,isTypingTarget,icons:{open:EL,reset:mT,coins:Cs,ban:lx,check:Xr,copy:cx}});
+const FinanceReportScreen = createFinanceReportScreen({b,u,Te,Ke,Ae,ln,Bt,fe,ve});
+const HealthScreen = createHealthScreen({b,u,Te,Ae,ln,Bt,ve});
 
 function Hme() {
   const { hasPermission: e, admin: t } = Bt(),
@@ -66276,6 +66293,8 @@ function qme() {
                 u.jsx(zt, { path: "/privacy", element: u.jsx(Vme, {}) }),
                 u.jsx(zt, { path: "/security", element: u.jsx(Hme, {}) }),
                 u.jsx(zt, { path: "/monitoring", element: u.jsx(Fme, {}) }),
+                u.jsx(zt, { path: "/finance-report", element: u.jsx(FinanceReportScreen, {}) }),
+                u.jsx(zt, { path: "/health", element: u.jsx(HealthScreen, {}) }),
               ],
             }),
             u.jsx(zt, {

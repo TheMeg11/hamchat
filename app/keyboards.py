@@ -174,8 +174,11 @@ def _label(lang: str, key: str) -> str:
 
 
 def home_keyboard(lang: str, *, searching: bool = False, admin: bool = False) -> dict:
+    # Overhaul 2026-12-09 (§15): the top-level «game with friends» entry is
+    # consolidated into 👥 دوستان; friend-room games are reached from the
+    # friends menu (and old gh: links keep working).
     rows = [[_label(lang, "btn_stop_search" if searching else "btn_search")],
-            [_label(lang, "btn_games_hub"), _label(lang, "btn_friends")],
+            [_label(lang, "btn_friends")],
             [_label(lang, "btn_profile"), _label(lang, "btn_rk_store")],
             [_label(lang, "btn_rewards"), _label(lang, "btn_home_more")]]
     if admin:

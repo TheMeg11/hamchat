@@ -19,12 +19,24 @@ DEFAULTS = {
     "theme_ocean": 15,
     "theme_garden": 15,
     "links": 20,
-    "rose": 3,
-    "coffee": 5,
-    "book": 8,
+    # Visual gifts (overhaul 2026-12-09): rose is exactly 5 coins and the
+    # teddy bear exactly 50 by product decision; the teddy bear must remain the
+    # most expensive visual gift (enforced in gifts.check_prices).
+    "rose": 5,
+    "candy": 6,
+    "heart": 7,
+    "coffee": 8,
+    "book": 10,
+    "balloon": 12,
+    "cake": 15,
+    "bouquet": 25,
+    "teddy": 50,
     "reconnectToman": 1000,
     "firstBaseCoins": 100,
     "firstBonusPct": 50,
+    # Name-emoji set prices (real money): 1 Star / 1,000 Toman defaults.
+    "emojiStars": 1,
+    "emojiToman": 1000,
 }
 # Values are configurable COIN prices, not claims about live exchange rates.
 PRODUCTS = {
@@ -34,11 +46,6 @@ PRODUCTS = {
         "🎫 60-minute message pass",
         "🎫 Пропуск на 60 минут",
     ),
-    "starters": (
-        "💡 بسته شروع مکالمه",
-        "💡 Conversation starters",
-        "💡 Темы для разговора",
-    ),
     "games": (
         "🎮 دوز و چالش همکاری",
         "🎮 Tic-tac-toe + co-op",
@@ -46,17 +53,32 @@ PRODUCTS = {
     ),
     "theme_ocean": ("🌊 قالب اقیانوس", "🌊 Ocean card", "🌊 Карточка Океан"),
     "theme_garden": ("🌿 قالب باغ", "🌿 Garden card", "🌿 Карточка Сад"),
+    "rose": ("🌹 گل برای هم‌چت", "🌹 Rose for partner", "🌹 Роза собеседнику"),
+    "candy": ("🍬 شیرینی برای هم‌چت", "🍬 Candy for partner", "🍬 Конфета собеседнику"),
+    "heart": ("❤️ قلب برای هم‌چت", "❤️ Heart for partner", "❤️ Сердечко собеседнику"),
+    "coffee": ("☕ قهوه برای هم‌چت", "☕ Coffee for partner", "☕ Кофе собеседнику"),
+    "book": ("📚 کتاب برای هم‌چت", "📚 Book for partner", "📚 Книга собеседнику"),
+    "balloon": ("🎈 بادکنک برای هم‌چت", "🎈 Balloon for partner", "🎈 Шар собеседнику"),
+    "cake": ("🍰 کیک برای هم‌چت", "🍰 Cake for partner", "🍰 Торт собеседнику"),
+    "bouquet": ("💐 دسته‌گل برای هم‌چت", "💐 Bouquet for partner", "💐 Букет собеседнику"),
+    "teddy": ("🧸 عروسک خرسی برای هم‌چت", "🧸 Teddy bear for partner", "🧸 Мишка собеседнику"),
+}
+# Retired 2026-12-09 (spec §19/§22): no NEW sales of the conversation-starter
+# pack or topic links.  Names remain for history/refund displays only.
+RETIRED = {
+    "starters": (
+        "💡 بسته شروع مکالمه",
+        "💡 Conversation starters",
+        "💡 Темы для разговора",
+    ),
     "links": (
         "🔗 شش لینک موضوعی",
         "🔗 Six topic links",
         "🔗 Шесть тематических ссылок",
     ),
-    "rose": ("🌹 گل برای هم‌چت", "🌹 Rose for partner", "🌹 Роза собеседнику"),
-    "coffee": ("☕ قهوه برای هم‌چت", "☕ Coffee for partner", "☕ Кофе собеседнику"),
-    "book": ("📚 کتاب برای هم‌چت", "📚 Book for partner", "📚 Книга собеседнику"),
 }
 TIMED = {"vip30": timedelta(days=30), "pass60": timedelta(minutes=60)}
-VISUAL = {"rose", "coffee", "book"}
+VISUAL = {"rose", "candy", "heart", "coffee", "book", "balloon", "cake", "bouquet", "teddy"}
 
 
 class ShopError(ValueError):
@@ -68,7 +90,7 @@ def local(user, fa, en=None, ru=None):
 
 
 def name(user, sku):
-    values = PRODUCTS[sku]
+    values = PRODUCTS.get(sku) or RETIRED[sku]
     return values[{"fa": 0, "en": 1, "ru": 2}.get(user.language, 0)]
 
 
@@ -225,7 +247,11 @@ async def quote(uid, sku, recipient_id=None):
         if target.id != uid:
             if sku not in TIMED and sku not in VISUAL:
                 raise ShopError("NOT_GIFTABLE")
-            if target.platform != u.platform or not await allowed_pair(s, u, target):
+            # Visual gifts work across Telegram/Bale (cross-platform chats);
+            # timed gifts stay same-platform because of their notification UX.
+            if sku in TIMED and target.platform != u.platform:
+                raise ShopError("UNAVAILABLE")
+            if not await allowed_pair(s, u, target):
                 raise ShopError("UNAVAILABLE")
             tp = await profile(s, target.id)
             if not tp.allow_gifts:
@@ -389,6 +415,8 @@ async def refund_visual(quote_id):
             idempotency_key=f"shop-refund:{q.id}",
         )
         q.status = "refunded"
+        from . import gifts as _gifts
+        await _gifts.mark_refunded(s, quote_id)
 
 
 async def create_topic(uid, label):

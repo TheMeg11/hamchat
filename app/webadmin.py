@@ -587,6 +587,9 @@ USER_SORTS = {
     "id": User.id, "registered": User.registered_at, "lastSeen": User.last_seen_at,
     "coins": User.coin_balance, "chats": User.total_chats, "messages": User.total_messages,
     "reports": User.reports_received, "name": User.display_name, "age": User.age,
+    # overhaul §35: explicit sort names of the spec
+    "oldest": User.registered_at, "newest": User.registered_at,
+    "mostActive": User.total_messages,
 }
 
 
@@ -688,12 +691,24 @@ async def list_users(request: Request, response: Response, platform: str = "", s
                      pageSize: int = Query(50, ge=1, le=100), ageGroup: str = "", gender: str = "",
                      sortBy: str = "id", sortDir: str = "desc"):
     from .search import normalize_query, contains_literal, normalized_column
+    from sqlalchemy import exists as _exists
     q = normalize_query(q)
     await require(request, "users.view")
     async with db.session_scope() as s:
-        col = USER_SORTS.get(sortBy, User.id)
-        order = col.asc() if sortDir == "asc" else col.desc()
-        query = select(User).order_by(order, User.id.desc())
+        from .db import UserPin as _UP
+        if sortBy == "pinned":
+            # §35: pinned users first, then newest within each group.
+            pinned_first = _exists().where(_UP.user_id == User.id).desc()
+            order = User.id.desc()
+            query = select(User).order_by(pinned_first, order)
+        else:
+            col = USER_SORTS.get(sortBy, User.id)
+            if sortBy == "oldest":
+                sortDir = "asc"
+            elif sortBy == "newest":
+                sortDir = "desc"
+            order = col.asc() if sortDir == "asc" else col.desc()
+            query = select(User).order_by(order, User.id.desc())
         if platform and platform != "all":
             query = query.where(User.platform == platform)
         # v2.3.3 incomplete / v2.4 blocked_bot / v2.6 live segments
@@ -1257,7 +1272,11 @@ async def list_chats(request: Request, userId: int | None = None, page: int = Qu
         if not any(service.has_perm(admin.role, perms, p) for p in ("chats.view_all", "chats.view_reported")):
             raise ApiErr(403, "مجوز مشاهده گفتگو را ندارید.", "FORBIDDEN")
         can_all = admin.role == "owner" and service.has_perm(admin.role, perms, "chats.view_all")
-        query = select(Chat).order_by(Chat.id.desc()).offset((page-1)*50).limit(50)
+        from sqlalchemy import exists as _exists
+        from .db import ChatMessage as _CM
+        # Overhaul §34: empty chats are excluded at the DATABASE level.
+        query = (select(Chat).where(_exists().where(_CM.chat_id == Chat.id))
+                 .order_by(Chat.id.desc()).offset((page-1)*50).limit(50))
         if userId is not None:
             query = query.where(or_(Chat.user_a_id == userId, Chat.user_b_id == userId))
         if not can_all:
@@ -1891,11 +1910,17 @@ async def list_payments(request: Request):
         out = []
         for p in rows:
             u = people.get(p.user_id)
+            # Overhaul §33: stored amounts are Rial for Bale; the panel shows
+            # Toman (amount / 10) for display only — nothing is rewritten.
+            if p.currency == "XTR":
+                display = f"⭐ {p.amount:,} Stars".replace(",", "٬")
+            else:
+                display = f"{p.amount // 10:,} Toman".replace(",", "٬")
             out.append({"id": str(p.id), "referenceCode": (p.telegram_payment_charge_id or "?")[:24],
                         "gateway": "telegram_stars" if p.platform == "telegram" else "bale_pay",
                         "userId": str(p.user_id), "userDisplayName": u.display_name if u else "?",
                         "packageCoins": p.coins,
-                        "amountDisplay": f"{p.amount:,} {'⭐' if p.currency == 'XTR' else 'ریال'}",
+                        "amountDisplay": display,
                         "amountNumeric": p.amount, "currency": p.currency, "status": p.status,
                         "failureReason": p.failure_reason or "",
                         "createdAt": iso(p.created_at), "refundedAt": iso(p.refunded_at),
@@ -2885,3 +2910,263 @@ async def monitoring(request: Request):
         "networkInMbps":None, "networkOutMbps":None, "apiErrors24h":None,
         "apiErrorRatePct":None, "estimatedMonthlyCostUsd":None, "costBreakdown":[],
         "restartHistory":[], "limitations":["No Railway billing API integration", "Samples since process start only"]}
+
+
+# ==================== overhaul 2026-12-09 (spec §33–§36) ======================
+
+def _toman_display(rials: int) -> str:
+    """§33: display-only Rial→Toman conversion (stored amounts untouched)."""
+    return f"{int(rials) // 10:,} Toman".replace(",", "٬")
+
+
+@router.get("/users/{user_id}/notes")
+async def list_user_notes(user_id: str, request: Request):
+    """Internal admin notes on a user (§35) — RBAC + never shown to users."""
+    from .db import AdminNote
+    await require(request, "users.view")
+    async with db.session_scope() as s:
+        rows = list((await s.execute(select(AdminNote).where(
+            AdminNote.user_id == int(user_id)).order_by(AdminNote.id.desc()))).scalars())
+        return [{"id": n.id, "author": n.admin_name, "text": n.body,
+                 "createdAt": iso(n.created_at)} for n in rows]
+
+
+@router.post("/users/{user_id}/notes")
+async def add_user_note(user_id: str, body: ReasonBody, request: Request):
+    from .db import AdminNote
+    admin, _ = await require(request, "users.edit")
+    async with db.session_scope() as s:
+        s.add(AdminNote(user_id=int(user_id), admin_id=str(admin.id),
+                        admin_name=admin.username, body=body.reason[:2000]))
+        await service.audit(s, admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action="user.note_added",
+                            module="users", target_type="user", target_id=int(user_id),
+                            ip=_ip(request), details=body.reason[:200])
+    return {"ok": True}
+
+
+@router.delete("/users/{user_id}/notes/{note_id}")
+async def delete_user_note(user_id: str, note_id: int, request: Request):
+    from .db import AdminNote
+    admin, _ = await require(request, "users.edit")
+    async with db.session_scope() as s:
+        note = await s.get(AdminNote, note_id)
+        if note and note.user_id == int(user_id):
+            await s.delete(note)
+            await service.audit(s, admin_id=admin.id, admin_name=admin.username,
+                                admin_role=admin.role, action="user.note_deleted",
+                                module="users", target_type="user", target_id=int(user_id),
+                                ip=_ip(request), details=str(note_id))
+    return {"ok": True}
+
+
+@router.get("/users/{user_id}/tags")
+async def list_user_tags(user_id: str, request: Request):
+    from .db import AdminTag
+    await require(request, "users.view")
+    async with db.session_scope() as s:
+        rows = list((await s.execute(select(AdminTag).where(
+            AdminTag.user_id == int(user_id)))).scalars())
+        return [{"id": t.id, "tag": t.tag, "createdAt": iso(t.created_at)} for t in rows]
+
+
+@router.post("/users/{user_id}/tags")
+async def add_user_tag(user_id: str, body: ReasonBody, request: Request):
+    from .db import AdminTag
+    admin, _ = await require(request, "users.edit")
+    tag = (body.reason or "").strip()[:48]
+    if not tag:
+        raise ApiErr(400, "برچسب خالی است.", "EMPTY_TAG")
+    async with db.session_scope() as s:
+        exists = (await s.execute(select(AdminTag).where(
+            AdminTag.user_id == int(user_id), AdminTag.tag == tag))).scalar_one_or_none()
+        if not exists:
+            s.add(AdminTag(user_id=int(user_id), tag=tag))
+            await service.audit(s, admin_id=admin.id, admin_name=admin.username,
+                                admin_role=admin.role, action="user.tag_added",
+                                module="users", target_type="user", target_id=int(user_id),
+                                ip=_ip(request), details=tag)
+    return {"ok": True}
+
+
+@router.delete("/users/{user_id}/tags/{tag_id}")
+async def delete_user_tag(user_id: str, tag_id: int, request: Request):
+    from .db import AdminTag
+    admin, _ = await require(request, "users.edit")
+    async with db.session_scope() as s:
+        tag = await s.get(AdminTag, tag_id)
+        if tag and tag.user_id == int(user_id):
+            await s.delete(tag)
+            await service.audit(s, admin_id=admin.id, admin_name=admin.username,
+                                admin_role=admin.role, action="user.tag_removed",
+                                module="users", target_type="user", target_id=int(user_id),
+                                ip=_ip(request), details=tag.tag)
+    return {"ok": True}
+
+
+@router.get("/pins")
+async def list_pins(request: Request):
+    from .db import UserPin
+    await require(request, "users.view")
+    async with db.session_scope() as s:
+        rows = list((await s.execute(select(UserPin))).scalars())
+        return [{"userId": str(p.user_id), "adminId": p.admin_id,
+                 "note": p.note or "", "createdAt": iso(p.created_at)} for p in rows]
+
+
+@router.post("/users/{user_id}/pin")
+async def toggle_user_pin(user_id: str, body: ReasonBody, request: Request):
+    """§35: pin a user (per admin) — auditable, persistent, sort-relevant."""
+    from .db import UserPin
+    admin, _ = await require(request, "users.edit")
+    uid = int(user_id)
+    async with db.session_scope() as s:
+        row = await s.get(UserPin, uid)          # one pin row per user
+        if row:
+            await s.delete(row)
+            action, state = "user.unpinned", False
+        else:
+            s.add(UserPin(user_id=uid, admin_id=admin.id,
+                          admin_name=admin.username, note=(body.reason or "")[:200]))
+            action, state = "user.pinned", True
+        await service.audit(s, admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action=action, module="users",
+                            target_type="user", target_id=uid, ip=_ip(request),
+                            details=(body.reason or "")[:200])
+    return {"ok": True, "pinned": state}
+
+
+@router.get("/finance/report")
+async def finance_report(request: Request, dateFrom: str = "", dateTo: str = "",
+                         category: str = ""):
+    """§36: financial reporting — Stars vs Toman/IRR kept SEPARATE per
+    category and date range.  Only settled (succeeded) payments count;
+    pending/failed rows are excluded entirely; virtual coin rates are never
+    treated as FX.  Stored amounts are Rial; Toman figures are display-only.
+    """
+    from datetime import datetime as _dt
+    from .db import Payment
+    await require(request, "payments.view")
+
+    def parse_day(value: str, end: bool = False):
+        if not value:
+            return None
+        try:
+            d = _dt.fromisoformat(value)
+            return d
+        except ValueError:
+            raise ApiErr(400, "تاریخ نامعتبر است.", "BAD_DATE")
+
+    start = parse_day(dateFrom)
+    end = parse_day(dateTo)
+    async with db.session_scope() as s:
+        query = select(Payment).where(Payment.status == "succeeded")
+        if start:
+            query = query.where(Payment.created_at >= start)
+        if end:
+            query = query.where(Payment.created_at <= end)
+        rows = list((await s.execute(query.order_by(Payment.id))).scalars())
+        groups: dict[tuple[str, str], dict] = {}
+        for p in rows:
+            pkg = p.package_id or "unknown"
+            cat = category_of_package(pkg)
+            if category and cat != category:
+                continue
+            key = (cat, p.currency)
+            g = groups.setdefault(key, {"category": cat, "currency": p.currency,
+                                        "paidAmount": 0, "refundedAmount": 0,
+                                        "count": 0, "refundedCount": 0})
+            g["paidAmount"] += int(p.amount)
+            g["count"] += 1
+            if p.refunded_at is not None:
+                g["refundedAmount"] += int(p.amount)
+                g["refundedCount"] += 1
+        out = []
+        for g in sorted(groups.values(), key=lambda x: (x["category"], x["currency"])):
+            g["netAmount"] = g["paidAmount"] - g["refundedAmount"]
+            if g["currency"] == "XTR":
+                g["display"] = {"unit": "Stars", "paid": f"⭐ {g['paidAmount']}",
+                                "net": f"⭐ {g['netAmount']}"}
+            else:
+                g["display"] = {"unit": "Toman", "paid": _toman_display(g["paidAmount"]),
+                                "net": _toman_display(g["netAmount"]),
+                                "storedUnit": "Rial"}
+            out.append(g)
+        return {"groups": out,
+                "currencies": ["XTR", "IRR"],
+                "excludedStatuses": ["pending", "failed"],
+                "note": "Currencies are never combined; coin rates are not FX."}
+
+
+def category_of_package(pkg: str) -> str:
+    """Product category of a payment package id (prefix-based, stable)."""
+    if pkg.startswith("gift_coins:"):
+        return "gifted_coins"
+    if pkg.startswith("emoji:"):
+        return "emoji_sets"
+    if pkg.startswith("coins"):
+        return "coin_packs"
+    if pkg in ("starters", "links"):
+        return f"retired_{pkg}"
+    if pkg.startswith("vip") or pkg.startswith("pass"):
+        return "memberships_passes"
+    return pkg.split(":", 1)[0] or "other"
+
+
+@router.get("/health")
+async def health_dashboard(request: Request):
+    """§36: operational health — REAL values only; unknown fields are null
+    (never zero-filled guesses).  Includes log-export metadata."""
+    from .db import QueueEntry, BackupRecord, LogExport, ChatMessage
+    from sqlalchemy import func as _f, exists as _exists
+    admin, _ = await require(request, "monitoring.view")
+    out: dict = {
+        "checkedAt": iso(utcnow()),
+        "dbReachable": None, "usersTotal": None, "activeChats": None,
+        "queueDepth": None, "oldestQueueEntryAgeSec": None,
+        "lastBackupAt": None, "lastBackupStatus": None,
+        "logRetentionDays": None, "logExports": [], "activeLogSizeBytes": None,
+        "unknown": [],
+    }
+    try:
+        async with db.session_scope() as s:
+            out["dbReachable"] = True
+            out["usersTotal"] = int((await s.execute(
+                select(_f.count(User.id)).where(User.status != "deleted"))).scalar_one())
+            out["activeChats"] = int((await s.execute(
+                select(_f.count(Chat.id)).where(Chat.status == "active"))).scalar_one())
+            out["queueDepth"] = int((await s.execute(
+                select(_f.count(QueueEntry.id)))).scalar_one())
+            oldest = (await s.execute(select(QueueEntry.created_at).order_by(
+                QueueEntry.created_at).limit(1))).scalar_one_or_none()
+            if oldest:
+                out["oldestQueueEntryAgeSec"] = int((utcnow() - oldest).total_seconds())
+            backup = (await s.execute(select(BackupRecord).order_by(
+                BackupRecord.id.desc()).limit(1))).scalar_one_or_none()
+            if backup:
+                out["lastBackupAt"] = iso(backup.created_at)
+                out["lastBackupStatus"] = backup.delivery_status
+            else:
+                out["unknown"] += ["lastBackup"]
+            exports = list((await s.execute(select(LogExport).order_by(
+                LogExport.id.desc()).limit(20))).scalars())
+            out["logExports"] = [{
+                "id": e.id, "filename": e.filename, "status": e.status,
+                "attempts": e.attempts, "sizeBytes": e.size_bytes,
+                "sha256": (e.sha256 or "")[:16],
+                "createdAt": iso(e.created_at), "deliveredAt": iso(e.delivered_at),
+                "error": e.error,
+            } for e in exports]
+    except Exception as exc:  # noqa: BLE001
+        out["dbReachable"] = False
+        out["unknown"] += ["db metrics unavailable"]
+        out["dbError"] = str(exc)[:200]
+    from . import log_export as _le
+    out["logRetentionDays"] = _le.RETENTION_DAYS
+    try:
+        ap = _le.active_path()
+        out["activeLogSizeBytes"] = ap.stat().st_size if ap.exists() else 0
+    except OSError:
+        out["unknown"].append("activeLogSize")
+    out["logSuperadminConfigured"] = _le.superadmin_id() is not None
+    return out

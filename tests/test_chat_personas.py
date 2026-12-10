@@ -124,6 +124,16 @@ class Persona:
         cid = await active_chat_id()
         await self.press(f"c:{cid}:{action}" if cid else action)
 
+    async def end_chat(self) -> None:
+        """🚪 + ✅ confirmation (spec §5: end always confirms first)."""
+        await self.press_chat("chat_end")
+        await self.press_chat("endok")
+
+    async def next_chat(self) -> None:
+        """⏭ + ✅ confirmation (spec §5: skip always confirms first)."""
+        await self.press_chat("chat_next")
+        await self.press_chat("nextok")
+
     async def register(self, adapters_) -> None:
         await register_via_bot(adapters_, self.platform, str(self.pid), self.name, self.age, self.gender)
 
@@ -515,7 +525,9 @@ async def test_persona_out_of_coins_never_sees_invalid_input(adapters):
 async def test_persona_partner_leaves_then_old_buttons_and_texts(adapters):
     s, o = sara(), omid()
     cid = await pair(adapters, s, o)
+    # 🚪 asks for confirmation first (spec §5); ✅ actually ends the chat
     await o.press(f"c:{cid}:chat_end")
+    await o.press(f"c:{cid}:endok")
     s.mark()
     await s.say("کجا رفتی؟")
     assert s.got("not_in_chat")

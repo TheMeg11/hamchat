@@ -312,6 +312,16 @@ async def send_friend_invite(user, kind: str, friend_id: int) -> None:
         host_name = user.display_name
         fname = friend.display_name
     gname = game_name(friend, kind)
+    # Spec §28: game notifications honour the preference — the invite row is
+    # already created and stays valid (visible in the hub) regardless.
+    async with db.session_scope() as _pref_s:
+        from .bot import notify_allowed
+        if not await notify_allowed(_pref_s, friend.id, "games"):
+            await _say(user, L(user,
+                "📨 دعوت ثبت شد؛ دوستت اعلان‌های بازی را خاموش کرده و دعوت در منوی بازی‌ها منتظر او می‌ماند.",
+                "📨 Invite saved; your friend has game notifications off — it waits in their games menu.",
+                "📨 Приглашение сохранено; у друга уведомления выключены — оно ждёт в меню игр."), back)
+            return
     await _say(friend, L(
         friend,
         f"🎮 «{host_name}» از دوستانت تو رو به «{gname}» دعوت کرده!\n"

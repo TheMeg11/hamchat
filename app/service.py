@@ -325,8 +325,21 @@ async def grant_daily_bonus(session, user: User) -> int:
 
 
 async def on_first_chat_completed(session, user: User) -> None:
-    """Referral reward to both parties fires once, after the referred user's first valid chat."""
+    """Referral reward to both parties fires once — only after the referred
+    user's first QUALIFYING anonymous conversation (spec §18): an anonymous
+    chat with at least one successfully delivered user message.  A bare match,
+    signup, game room or empty conversation must not trigger the reward."""
     if user.first_chat_completed_at is not None or not user.referred_by_id:
+        return
+    # Qualification check: ≥1 delivered message by the user in an anon chat.
+    from sqlalchemy import exists as _exists
+    from .db import Chat as _Chat, ChatMessage as _CM
+    qualifying = await session.execute(select(_exists().where(
+        _CM.sender_id == user.id,
+        _CM.chat_id == _Chat.id,
+        _Chat.kind == "anon",
+    ).select_from(_CM)))
+    if not qualifying.scalar_one():
         return
     user.first_chat_completed_at = utcnow()
     referrer = await session.get(User, user.referred_by_id)
@@ -347,6 +360,13 @@ async def on_first_chat_completed(session, user: User) -> None:
     # Anti-farming: same-platform only, referrer must be active, code used once per pair (unique).
     ref.status = "rewarded"
     referrer.referral_count += 1
+    # Durable idempotent reward record (unique per referred user).
+    from . import friends_v2
+    await friends_v2.record_reward(session, user.id, referrer.id,
+                                   coins=int(reward),
+                                   source="friend_link" if getattr(
+                                       user, "pending_friend_invite", None)
+                                   else "referral_link")
     await credit(session, referrer, reward, "referral_reward",
                  f"دعوت کاربر {user.public_id}", idempotency_key=f"ref:ref:{user.id}")
     await credit(session, user, reward, "referral_reward",

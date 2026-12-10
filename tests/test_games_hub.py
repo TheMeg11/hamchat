@@ -70,7 +70,9 @@ async def test_main_menu_has_games_hub_listing_every_game(adapters):
     await n.register(adapters)
     n.mark()
     await n.press("back_home")
-    assert "gh:home" in datas(n.last_kb())
+    # Spec §15: the top-level games entry is consolidated into 👥 دوستان —
+    # the hub itself remains fully reachable (deep links / friends menu).
+    assert "gh:home" not in datas(n.last_kb()) and "friends_list" in datas(n.last_kb())
     n.mark()
     await n.press("gh:home")
     kb = datas(n.last_kb())
@@ -159,6 +161,7 @@ async def test_link_is_one_time_self_and_expired(adapters):
     # expired link
     n.mark()
     await n.press("chat_end")
+    await n.press("endok")
     await n.press("gh:pick:compat")
     t2 = link_token(n.texts())
     async with db.session_scope() as s:
@@ -205,9 +208,10 @@ async def test_ttt_free_in_friend_room_and_leave_room(adapters):
     n.mark()
     await n.press("m:game:coop")
     assert not any("VIP" in t for t in n.texts())
-    # leave the room
+    # leave the room (🚪 confirms first, §5)
     n.mark(); l.mark()
     await n.press_chat("chat_end")
+    await n.press_chat("endok")
     assert await active_chat_id() is None
     assert any("اتاق بازی" in t for t in l.texts())
     assert all("m:recon" not in str(k) for _, k in l.inbox())
@@ -227,7 +231,9 @@ async def test_next_in_friend_room_closes_instead_of_requeue(adapters):
     await open_link(l, link_token(n.texts()))
     cid = await active_chat_id()
     assert cid
-    await l.press(f"c:{cid}:chat_next")  # stale/old button
+    await l.press(f"c:{cid}:chat_next")  # stale/old button — friend rooms
+    # never offer next-user; it routes to the room-end confirmation (§13)
+    await l.press(f"c:{cid}:endok")
     assert await active_chat_id() is None
     async with db.session_scope() as s:
         q = (await s.execute(select(db.QueueEntry))).scalars().all()
@@ -258,6 +264,7 @@ async def test_blocked_and_busy_guests(adapters):
     assert any("گفتگوی دیگه" in t for t in k.texts())
     assert f"gi:join:{token}" in datas(k.last_kb())
     await k.press_chat("chat_end")
+    await k.press_chat("endok")
     await k.press(f"gi:join:{token}")
     async with db.session_scope() as s:
         chat = (await s.execute(select(Chat).where(Chat.status == "active"))).scalars().first()
@@ -386,7 +393,9 @@ async def test_compat_in_anonymous_chat_needs_consent_and_is_free(adapters):
     from app import commerce
     async with db.session_scope() as s:
         assert not (await commerce.profile(s, (await s_.user()).id)).game_trial_used
-    assert await s_.coins() == before  # the compatibility test is free
+    # Spec §13: in an anonymous chat the compatibility test costs the INVITER
+    # exactly 1 coin, charged once when the guest accepts.
+    assert await s_.coins() == before - 1
     s_.assert_clean(); o.assert_clean()
 
 
