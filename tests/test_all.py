@@ -76,6 +76,11 @@ class FakeAdapter:
         self.edits.append((chat_id, message_id, keyboard, text))
         return {"message_id": message_id, "ok": True}
 
+    async def delete_message(self, chat_id, message_id):
+        self.deletes = getattr(self, "deletes", [])
+        self.deletes.append((chat_id, message_id))
+        return {"message_id": message_id, "ok": True}
+
     async def send_message(self, chat_id, text, keyboard=None, reply_to=None, bulk=False):
         self.sent.append((chat_id, text, keyboard))
         self.replies = getattr(self, "replies", {})
@@ -122,9 +127,14 @@ class FakeAdapter:
         self.sent.append((chat_id, "invoice", payload, prices))
         return {"message_id": 1}
 
-    async def answer_callback(self, cid, text="", alert=False):
+    async def answer_callback(self, cid, text="", alert=False, show_alert=None):
+        # mirrors BaseAdapter: `show_alert` is a tolerated alias of `alert`
+        if show_alert is not None:
+            alert = bool(show_alert)
         self.toasts = getattr(self, "toasts", [])
         self.toasts.append((cid, text))
+        self.toasts_alert = getattr(self, "toasts_alert", [])
+        self.toasts_alert.append(bool(alert))
         return True
 
     async def send_chat_action(self, chat_id, action):
@@ -1672,7 +1682,10 @@ async def test_dynamic_main_menu(adapters):
         "id": "dm2", "from": {"id": 993}, "message": {"chat": {"id": 993}}, "data": "back_home"}})
     kb1 = [t_[2] for t_ in tg.sent if t_[2]][0]
     datas1 = kb_datas(kb1)
-    assert {"chat_next", "chat_end"} <= {d.split(":")[-1] for d in datas1} and "search" not in datas1
+    # v2.16: the chat keyboard offers next + add-to-friends (end moved to
+    # the glass «☰ امکانات بیشتر» panel)
+    assert {"chat_next", "chat_addfriend"} <= {d.split(":")[-1] for d in datas1} \
+        and "search" not in datas1
 
 
 @pytest.mark.asyncio
@@ -2764,18 +2777,24 @@ async def test_friends_flow(adapters):
         await bot_mod.process_update("telegram", {"update_id": 3300 + int(pid), "callback_query": {
             "id": f"f{pid}", "from": {"id": int(pid)},
             "message": {"chat": {"id": int(pid)}}, "data": "gf_everyone"}})
-    # A adds B via the chat-options button
+    # A adds B via the chat-options button — v2.16: the button ASKS first,
+    # «بله» is what actually saves the friendship
     await bot_mod.process_update("telegram", {"update_id": 3310, "callback_query": {
         "id": "fa1", "from": {"id": 980}, "message": {"chat": {"id": 980}}, "data": "chat_addfriend"}})
+    tg, _ = adapters
+    assert any("آیا مطمئنی میخوای" in str(t[1]) for t in tg.sent if t[0] == "980")
+    await bot_mod.process_update("telegram", {"update_id": 33101, "callback_query": {
+        "id": "fa1y", "from": {"id": 980}, "message": {"chat": {"id": 980}}, "data": "addfriend_yes"}})
     async with db.session_scope() as s:
         a = (await s.execute(select(User).where(User.platform_user_id == "980"))).scalar_one()
         b = (await s.execute(select(User).where(User.platform_user_id == "981"))).scalar_one()
         fr = (await s.execute(select(Friend).where(Friend.user_id == a.id))).scalar_one()
         assert fr.friend_id == b.id
-    # duplicate add is rejected politely
+    # duplicate add is rejected politely (confirm → بله → friend_exists)
     await bot_mod.process_update("telegram", {"update_id": 3311, "callback_query": {
         "id": "fa2", "from": {"id": 980}, "message": {"chat": {"id": 980}}, "data": "chat_addfriend"}})
-    tg, _ = adapters
+    await bot_mod.process_update("telegram", {"update_id": 33111, "callback_query": {
+        "id": "fa2y", "from": {"id": 980}, "message": {"chat": {"id": 980}}, "data": "addfriend_yes"}})
     joined = "".join(str(t[1]) for t in tg.sent if t[0] == "980")
     assert "از قبل توی لیست دوستانته" in joined
     tg.sent.clear()
@@ -3218,7 +3237,7 @@ async def test_single_active_keyboard_and_retired_chat_controls(adapters):
             "data": "gf_everyone"}})
     # the match card is the ONE message carrying chat controls
     tg_controls = [t for t in tg.sent if t[2] and any(
-        b.get("callback_data", "").split(":")[-1] == "chat_end" for r in _rows(t[2]) for b in r)]
+        b.get("callback_data", "").split(":")[-1] == "chat_next" for r in _rows(t[2]) for b in r)]
     assert tg_controls, "match card must carry the chat control panel"
     # a relayed message must NOT carry any keyboard
     await bot_mod.process_update("telegram", {"update_id": 301010, "message": {
@@ -3838,13 +3857,16 @@ async def test_inchat_talk_panel_layout_and_strict_menu(adapters):
     # v2.11: the glass panel only holds the extras («☰ امکانات بیشتر»)…
     kb_rows = bot_mod.chat_controls("fa")
     flat = [b["callback_data"] for r in kb_rows for b in r]
+    # v2.16: 🚪 end moved INTO the glass panel (row 4)
     assert flat == ["chat_icebreaker", "chat_wyr", "chat_compat", "chat_gift",
-                    "chat_addfriend", "chat_tools"]
-    # …while the always-needed actions sit on the normal keyboard
+                    "chat_addfriend", "chat_tools", "chat_end"]
+    # …while the always-needed actions sit on the normal keyboard; its old
+    # «end» slot now offers adding the partner to the friends list
     from app import keyboards
     chat_kb = keyboards.chat_keyboard("fa")
     assert [[keyboards.action_for(lbl) for lbl in row] for row in chat_kb["keyboard"]] == [
-        ["chat_next", "chat_end"], ["chat_fun", "chat_partner"], ["chat_safety", "chat_more"]]
+        ["chat_next", "chat_addfriend"], ["chat_fun", "chat_partner"],
+        ["chat_safety", "chat_more"]]
     tg.sent.clear()
     _UPD_SEQ[0] += 1
     await bot_mod.process_update("telegram", {"update_id": _UPD_SEQ[0], "message": {
@@ -4035,7 +4057,10 @@ async def test_coins_run_out_mid_chat_notifies_both(adapters):
     tg.sent.clear(); bale.sent.clear()
     await _say("telegram", 9701, "سلام اول")
     assert "سلام اول" in _texts(bale)
-    assert not any("سکه" in t for t in _texts(tg) + _texts(bale))
+    # v2.16: the every-deduction toast is fine — the «coins ran out» notices
+    # must NOT appear yet (the wallet is not empty after one message)
+    assert not any("سکه" in t and "سکه هات به" not in t
+                   for t in _texts(tg) + _texts(bale))
 
     await _say("telegram", 9701, "پیام آخر")
     await svc.drain_coin_events()
@@ -4111,11 +4136,14 @@ async def test_coin_watch_ignores_rollbacks_free_pass_and_idle_users(adapters):
     await register_via_bot(adapters, "telegram", "9711", "Idle", 25, "male")
     idle = await _user("telegram", 9711)
     tg.sent.clear()
-    async with db.session_scope() as s:  # not in a chat -> silent
+    async with db.session_scope() as s:  # not in a chat -> only the v2.16 toast
         u = await s.get(User, idle.id)
         await svc.debit(s, u, u.coin_balance, "test", "drain")
     await svc.drain_coin_events()
-    assert not any("سکه" in t for t in _texts(tg))
+    # v2.16: the every-deduction toast fires even outside a chat…
+    assert any("سکه هات به" in t for t in _texts(tg))
+    # …while the chat-scoped «coins ran out» notices stay silent
+    assert not any("سکه شما تمام شد" in t for t in _texts(tg))
 
     cid = await _matched_pair(adapters)
     a = await _user("telegram", 9701)

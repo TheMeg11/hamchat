@@ -48,7 +48,12 @@ class Persona:
         return [(str(m[1]), m[2] if len(m) > 2 else None) for m in self._mine()[self._mark:]]
 
     def texts(self):
-        return [t for t, _ in self.inbox()]
+        # v2.16: every coin deduction pops a brief auto-deleting balance
+        # toast; persona assertions care about what the bot actually SAYS,
+        # so those pings are filtered here (raw inbox stays in inbox()).
+        return [t for t, _ in self.inbox()
+                if "سکه هات به" not in t and "Your coins are now" not in t
+                and "Ваш баланс:" not in t]
 
     def last_kb(self):
         """Last keyboard of either kind (v2.11: glass list or normal-keyboard dict)."""

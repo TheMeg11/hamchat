@@ -270,10 +270,13 @@ async def quote(uid, sku, recipient_id=None):
                 ):
                     raise ShopError("UNAVAILABLE")
             if sku in VISUAL:
+                # v2.15: a visual (wallet) gift needs an active chat only when
+                # it is sent FROM one (the chat id is then recorded for the
+                # history/counter). A gift addressed through «پیدا کردن همچت»
+                # may go to ANY active member — no chat required.
                 chat = await service.active_chat_for(s, uid)
-                if not chat or target.id not in (chat.user_a_id, chat.user_b_id):
-                    raise ShopError("STALE")
-                detail["chat"] = chat.id
+                if chat and target.id in (chat.user_a_id, chat.user_b_id):
+                    detail["chat"] = chat.id
         elif sku in VISUAL:
             raise ShopError("NOT_GIFTABLE")
         if sku not in TIMED and sku not in VISUAL and await owns(s, target.id, sku):
@@ -344,9 +347,11 @@ async def purchase(uid, quote_id):
             ):
                 raise ShopError("UNAVAILABLE")
         if q.sku in VISUAL:
-            chat = await s.get(db.Chat, q.detail["chat"])
-            if not chat or chat.status != "active":
-                raise ShopError("STALE")
+            chat_id = (q.detail or {}).get("chat")
+            if chat_id:                      # chat-scoped gift: chat must still be on
+                chat = await s.get(db.Chat, chat_id)
+                if not chat or chat.status != "active":
+                    raise ShopError("STALE")
         elif q.sku not in TIMED and await owns(s, target.id, q.sku):
             raise ShopError("OWNED")
         promo = None

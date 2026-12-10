@@ -192,13 +192,22 @@ async def notify(session, title: str, body: str, severity="info", route="/") -> 
 # never inside the transaction and never for rolled-back changes. bot.py uses it
 # to tell both sides of an active chat when someone's coins are recharged.
 COIN_LISTENERS: list = []
+# v2.16: DEBIT_LISTENERS hear EVERY wallet decrease — including the
+# coin_watch_muted ones (the per-message cost, which the chat flow handles
+# itself). bot.py shows the brief «سکه هات به n تا رسید» toast from here.
+DEBIT_LISTENERS: list = []
 _COIN_TASKS: set = set()
 
 
 def _record_coin_event(session, user_id: int, before: int, after: int) -> None:
     info = session.info
+    # The full (unmuted) batch feeds DEBIT_LISTENERS…
+    all_events = info.setdefault("coin_events_all", {})
+    first = all_events.get(user_id, (before, after))[0]
+    all_events[user_id] = (first, after)
     if info.get("coin_watch_mute"):
         return
+    # …while COIN_LISTENERS only see changes the caller didn't claim itself.
     events = info.setdefault("coin_events", {})
     first = events.get(user_id, (before, after))[0]
     events[user_id] = (first, after)
@@ -206,17 +215,21 @@ def _record_coin_event(session, user_id: int, before: int, after: int) -> None:
 
 def _coin_after_commit(sync_session) -> None:
     events = sync_session.info.pop("coin_events", None)
-    if not events or not COIN_LISTENERS:
+    all_events = sync_session.info.pop("coin_events_all", None)
+    if (not events or not COIN_LISTENERS) and (not all_events or not DEBIT_LISTENERS):
         return
     try:
         import asyncio
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    for listener in list(COIN_LISTENERS):
-        task = loop.create_task(listener(dict(events)))
-        _COIN_TASKS.add(task)
-        task.add_done_callback(_COIN_TASKS.discard)
+    for listeners, batch in ((COIN_LISTENERS, events), (DEBIT_LISTENERS, all_events)):
+        if not batch or not listeners:
+            continue
+        for listener in list(listeners):
+            task = loop.create_task(listener(dict(batch)))
+            _COIN_TASKS.add(task)
+            task.add_done_callback(_COIN_TASKS.discard)
 
 
 def _coin_after_rollback(sync_session, previous_transaction=None) -> None:
@@ -226,6 +239,7 @@ def _coin_after_rollback(sync_session, previous_transaction=None) -> None:
     if previous_transaction is not None and getattr(previous_transaction, "nested", False):
         return
     sync_session.info.pop("coin_events", None)
+    sync_session.info.pop("coin_events_all", None)
 
 
 def _install_coin_watch() -> None:

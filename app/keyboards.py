@@ -153,6 +153,7 @@ _ACTIONS = {
     "btn_rk_fun": "chat_fun", "btn_chat_partner": "chat_partner",
     "btn_chat_safety": "chat_safety", "btn_chat_more": "chat_more",
     "btn_chat_compat": "chat_compat",
+    "btn_add_partner_friend": "chat_addfriend",  # v2.16: bottom keyboard
 }
 # v2.12: colours of the normal (bottom) keyboard. Only buttons that should
 # stand out: the main action (blue), leaving/stopping (red) and coins (green).
@@ -161,12 +162,13 @@ REPLY_STYLES = {
     "search": "primary", "stop_search": "danger",
     "store": "success", "rewards": "success",
     "chat_next": "primary", "chat_end": "danger",
+    "chat_addfriend": "success",  # v2.16: replaces «end» on the bottom row
 }
 
 HOME_ACTIONS = {"search", "stop_search", "gh:home", "friends_list", "profile", "store",
                 "rewards", "home_more"}
 CHAT_ACTIONS = {"chat_next", "chat_end", "chat_fun", "chat_partner", "chat_safety",
-                "chat_more", "chat_compat"}
+                "chat_more", "chat_compat", "chat_addfriend"}
 
 
 def _label(lang: str, key: str) -> str:
@@ -192,7 +194,9 @@ def chat_keyboard(lang: str, *, friend: bool = False, admin: bool = False) -> di
                 [_label(lang, "btn_chat_partner"), _label(lang, "btn_chat_more")],
                 [_label(lang, "btn_room_end")]]
     else:
-        rows = [[_label(lang, "btn_next"), _label(lang, "btn_end")],
+        # v2.16: «پایان گفتگو» moved into the «☰ امکانات بیشتر» glass panel;
+        # its slot now offers adding the partner to the friends list.
+        rows = [[_label(lang, "btn_next"), _label(lang, "btn_add_partner_friend")],
                 [_label(lang, "btn_rk_fun"), _label(lang, "btn_chat_partner")],
                 [_label(lang, "btn_chat_safety"), _label(lang, "btn_chat_more")]]
     if admin:

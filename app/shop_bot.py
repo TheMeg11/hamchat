@@ -1,9 +1,11 @@
 """Small, contextual storefront. No automatic spend, renewal or message upsells."""
 
+from datetime import timedelta
 from html import escape
 from sqlalchemy import select, func, delete
 from . import db, service, commerce as C
 from .config import RUNTIME, settings
+from .i18n import tr
 from .platform import PlatformError
 
 
@@ -571,25 +573,48 @@ async def confirm_quote(user, q):
         )
     if q.detail.get("coupon"):
         text += f"\n🎟 {q.detail['percent']}%"
-    await say(
-        user,
-        text,
-        [
+    note = (q.detail or {}).get("note")
+    if note:
+        text += "\n\n" + tr(user.language, "gift_note_line") + f"\n«{note}»"
+    rows = []
+    if note:
+        rows.append(
             [
                 button(
-                    L(
-                        user,
-                        "✅ تأیید و پرداخت",
-                        "✅ Confirm & pay",
-                        "✅ Подтвердить оплату",
-                    )
-                    + f" {q.coins} 🪙",
-                    f"m:pay:{q.id}",
+                    tr(user.language, "btn_gift_note_edit"),
+                    f"m:giftnote:{q.id}",
+                ),
+                button(
+                    tr(user.language, "btn_gift_note_remove"),
+                    f"m:giftnoterem:{q.id}",
+                ),
+            ]
+        )
+    else:
+        rows.append(
+            [
+                button(
+                    tr(user.language, "btn_gift_note"),
+                    f"m:giftnote:{q.id}",
                 )
-            ],
-            back(user),
-        ],
+            ]
+        )
+    rows.append(
+        [
+            button(
+                L(
+                    user,
+                    "✅ تأیید و پرداخت",
+                    "✅ Confirm & pay",
+                    "✅ Подтвердить оплату",
+                )
+                + f" {q.coins} 🪙",
+                f"m:pay:{q.id}",
+            )
+        ]
     )
+    rows.append(back(user))
+    await say(user, text, rows)
 
 
 async def recipients(user, sku):
@@ -631,6 +656,116 @@ async def recipients(user, sku):
     )
 
 
+def gift_announcement(target, q) -> str:
+    """🎉 The delivered-gift message — emoji-rich, trilingual, and it carries
+    the optional note the sender attached (v2.15 rewrite of the old dry text)."""
+    gift = C.name(target, q.sku)
+    note = (q.detail or {}).get("note")
+    note_block = ""
+    if note:
+        note_block = (
+            tr(target.language, "gift_note_line")
+            + f"\n«{str(note)[:300]}»\n\n"
+        )
+    return L(
+        target,
+        "🎉🎁🍬 یه سورپرایز شیرین از هم‌چت! 🍭💝\n\n"
+        "🥳 چه خبر خوبی! یه هدیه‌ی خوشمزه از طرف هم‌چت یا یکی از دوستات به دستت رسیده! 🎀✨\n"
+        f"🎁 {gift}\n\n"
+        + note_block
+        + "🎊 این هدیه یه یادگاری شیرینه تا لبخندت رو بیشتر کنه! 🧸💖\n"
+        "⚙️ هدیهٔ نمایشی ارزش نقدی نداره؛ اشتراک و پاس از همین لحظه فعال‌اند ⚡",
+        "🎉🎁 A sweet surprise from HamChat! 🍭💝\n\n"
+        "🥳 Great news! A lovely gift just reached you from your partner or a friend! 🎀✨\n"
+        f"🎁 {gift}\n\n"
+        + note_block
+        + "🎊 This gift is a sweet keepsake to keep you smiling! 🧸💖\n"
+        "⚙️ Visual gifts have no cash value; memberships and passes activate right now ⚡",
+        "🎉🎁 Сладкий сюрприз от HamChat! 🍭💝\n\n"
+        "🥳 Отличная новость! Вам пришёл подарок от собеседника или друга! 🎀✨\n"
+        f"🎁 {gift}\n\n"
+        + note_block
+        + "🎊 Это сладкая память, чтобы улыбка не сходила с лица! 🧸💖\n"
+        "⚙️ У подарка нет денежной стоимости; подписки и пропуска активируются сразу ⚡",
+    )
+
+
+async def gift_catalog(user, target_id):
+    """🎁 Visual-gift catalog for ANY member found via «پیدا کردن همچت».
+
+    v2.15: visual (wallet) gifts no longer require an active chat — the
+    recipient is pinned by ``target_id`` and re-checked at confirmation.
+    """
+    from . import gifts as _gifts
+    gone = False
+    async with db.session_scope() as s:
+        target = await s.get(db.User, int(target_id))
+        if not target or target.status != "active":
+            gone = True
+        else:
+            cfg = await C.config(s)
+            prices = _gifts.prices(cfg)
+            coins = (await s.get(db.User, user.id)).coin_balance
+            name = target.display_name[:30]
+            target_id = target.id
+    if gone:
+        await say(
+            user,
+            L(
+                user,
+                "😕 این همچت دیگه در دسترس نیست؛ یوزرنیم رو دوباره بررسی کن.",
+                "😕 This member is no longer available; check the username again.",
+                "😕 Участник недоступен; проверьте username.",
+            ),
+            [back(user)],
+        )
+        return
+    rows = []
+    cat = list(_gifts.CATALOG_ORDER)
+    for i in range(0, len(cat), 3):
+        rows.append(
+            [
+                button(
+                    f"{_gifts.VISUAL_GIFTS[sku][0]} {prices.get(sku, 0)}",
+                    f"m:gift:{sku}:{target_id}",
+                )
+                for sku in cat[i : i + 3]
+            ]
+        )
+    await say(user, tr(user.language, "gift_catalog_title", name=name, coins=coins),
+              rows + [back(user)])
+
+
+async def save_gift_note(user, quote_id, text):
+    """Store the optional message that travels with the gift, then re-confirm."""
+    note = (text or "").strip()[:300]
+    saved = None
+    async with db.session_scope() as s:
+        u = await s.get(db.User, user.id)
+        u.state = None
+        q = await s.get(db.ShopQuote, quote_id or "")
+        if not q or q.payer_id != user.id or q.status != "quoted":
+            pass
+        else:
+            # plain JSON column: reassign so the mutation is tracked & persisted
+            q.detail = {**(q.detail or {}), "note": note}
+            q.expires_at = db.utcnow() + timedelta(minutes=5)
+            saved = q
+    if saved is None:
+        await say(
+            user,
+            L(
+                user,
+                "⌛ این درخواست هدیه منقضی شده؛ دوباره هدیه رو انتخاب کن.",
+                "⌛ This gift request expired; pick the gift again.",
+                "⌛ Заявка на подарок истекла; выберите заново.",
+            ),
+            [back(user)],
+        )
+        return
+    await confirm_quote(user, saved)
+
+
 async def deliver_purchase(user, q, fresh):
     if not fresh:
         await say(
@@ -665,15 +800,7 @@ async def deliver_purchase(user, q, fresh):
                 raise PlatformError("sendMessage", 503, "unavailable")
             await adp.send_message(
                 target.platform_user_id,
-                "🎁 "
-                + C.name(target, q.sku)
-                + "\n"
-                + L(
-                    target,
-                    "یک هدیه از هم‌چت یا دوستت دریافت کردی.\nهدیهٔ نمایشی ارزش نقدی ندارد؛ اشتراک و پاس از همین لحظه فعال‌اند.",
-                    "A gift from your partner or friend. Visual gifts have no cash value; memberships/passes start now.",
-                    "Подарок от собеседника или друга. Без денежной стоимости; подписки и пропуска уже активны.",
-                ),
+                gift_announcement(target, q),
             )
             async with db.session_scope() as s:
                 current = (
@@ -747,9 +874,13 @@ async def fun(user):
         if chatting:
             paused = await social_games.requests_paused(s, chatting.id, user.id)
     friend_room = bool(chatting and (chatting.kind or "anon") == "friend")
+    # v2.16: TWO games per row («دکمه‌های پنل بازی دوتایی در هر ردیف»);
+    # the pause toggle and back keep their own rows.
+    kinds = list(social_games.GAME_KINDS)
     rows = [
-        [button(social_games.kind_name(user, kind), f"m:game:{kind}")]
-        for kind in social_games.GAME_KINDS
+        [button(social_games.kind_name(user, kind), f"m:game:{kind}")
+         for kind in kinds[i:i + 2]]
+        for i in range(0, len(kinds), 2)
     ]
     if not friend_room:
         rows.append([
@@ -885,6 +1016,50 @@ async def handle(user, data):
             await confirm_quote(user, await C.quote(user.id, arg))
         elif action == "gift":
             await confirm_quote(user, await C.quote(user.id, arg, int(parts[3])))
+        elif action == "giftcat":
+            # v2.15: gift catalog for a member found by «پیدا کردن همچت»
+            await gift_catalog(user, int(arg))
+        elif action == "giftnote":
+            # v2.15: attach an optional message to the gift being confirmed
+            async with db.session_scope() as s:
+                q = await s.get(db.ShopQuote, arg)
+                if not q or q.payer_id != user.id or q.status != "quoted":
+                    raise C.ShopError("STALE")
+                (await s.get(db.User, user.id)).state = {
+                    "step": "gift_note",
+                    "quote": q.id,
+                }
+            await say(
+                user,
+                tr(user.language, "gift_note_ask"),
+                [
+                    [
+                        button(
+                            L(user, "✖️ انصراف", "✖️ Cancel", "✖️ Отмена"),
+                            f"m:gncancel:{arg}",
+                        )
+                    ]
+                ],
+            )
+        elif action == "giftnoterem":
+            async with db.session_scope() as s:
+                q = await s.get(db.ShopQuote, arg)
+                if not q or q.payer_id != user.id or q.status != "quoted":
+                    raise C.ShopError("STALE")
+                q.detail = {k: v for k, v in (q.detail or {}).items() if k != "note"}
+                q.expires_at = db.utcnow() + timedelta(minutes=5)
+                saved = q
+                (await s.get(db.User, user.id)).state = None
+            await confirm_quote(user, saved)
+        elif action == "gncancel":
+            # cancel the note step and return to the confirmation screen
+            async with db.session_scope() as s:
+                q = await s.get(db.ShopQuote, arg)
+                if not q or q.payer_id != user.id or q.status != "quoted":
+                    raise C.ShopError("STALE")
+                (await s.get(db.User, user.id)).state = None
+                saved = q
+            await confirm_quote(user, saved)
         elif action == "recipients":
             await recipients(user, arg)
         elif action == "pay":

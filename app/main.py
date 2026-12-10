@@ -178,12 +178,12 @@ async def log_database_summary() -> None:
         log.exception("database summary failed")
 
 
-async def setup_commands() -> None:
-    import asyncio
-    commands = [
+# User-facing slash-command list (also asserted by tests/test_v215.py to be
+# free of the old «کاربر» wording).
+COMMANDS = [
         {"command": "start", "description": "شروع / منوی اصلی"},
         {"command": "search", "description": "جستجوی هم‌چت ناشناس"},
-        {"command": "next", "description": "کاربر بعدی"},
+        {"command": "next", "description": "همچت بعدی"},
         {"command": "stop", "description": "توقف جستجو/گفتگو"},
         {"command": "profile", "description": "پروفایل و تنظیمات"},
         {"command": "coins", "description": "موجودی سکه"},
@@ -191,14 +191,19 @@ async def setup_commands() -> None:
         {"command": "bonus", "description": "پاداش روزانه"},
         {"command": "referral", "description": "دعوت دوستان"},
         {"command": "link", "description": "لینک ناشناس من"},
-        {"command": "msg", "description": "پیام ناشناس به کاربر"},
+        {"command": "msg", "description": "پیام ناشناس به همچت"},
         {"command": "gift", "description": "هدیه به هم‌چت"},
         {"command": "language", "description": "تغییر زبان"},
         {"command": "rules", "description": "قوانین"},
         {"command": "privacy", "description": "حریم خصوصی"},
         {"command": "paysupport", "description": "پشتیبانی پرداخت"},
         {"command": "help", "description": "راهنمای کامل"},
-    ]
+]
+
+
+async def setup_commands() -> None:
+    import asyncio
+    commands = COMMANDS
     for plat in ("telegram", "bale"):
         adp = RUNTIME.get(f"adapter_{plat}")
         if adp:
