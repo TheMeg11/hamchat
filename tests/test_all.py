@@ -964,7 +964,8 @@ async def test_profile_has_no_birthday_button(adapters):
     await bot_mod.process_update("telegram", {"update_id": 500401, "callback_query": {
         "id": "pp2", "from": {"id": 983}, "message": {"chat": {"id": 983}}, "data": "set_birthday"}})
     joined = "".join(str(t_[1]) for t_ in tg.sent)
-    assert "پروفایل" in joined
+    # Spec §24: the profile card is the name/age/bio/likes·gifts header block.
+    assert "ProfB" in joined and "✨ 🤍" in joined
 
 
 @pytest.mark.asyncio
@@ -1296,8 +1297,14 @@ async def test_web_history_permissions():
     async with db.session_scope() as s:
         ua = (await s.execute(select(User).where(User.platform_user_id == "971"))).scalar_one()
         ub = (await s.execute(select(User).where(User.platform_user_id == "972"))).scalar_one()
-        s.add(Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60"))
-        s.add(Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60", has_report=True))
+        from app.db import ChatMessage
+        c1 = Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60")
+        c2 = Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60", has_report=True)
+        s.add(c1); s.add(c2); await s.flush()
+        # §34: only chats with real messages appear in the admin chat list
+        s.add(ChatMessage(chat_id=c1.id, sender_id=ua.id, msg_type="text", text="hi"))
+        s.add(ChatMessage(chat_id=c2.id, sender_id=ub.id, msg_type="text", text="reported"))
+        s.add(Chat(user_a_id=ua.id, user_b_id=ub.id, age_group="18-60"))   # EMPTY chat: excluded
     async with db.session_scope() as s:
         s.add(WebAdmin(username="owner1", full_name="Owner", email="",
                        password_hash=security.hash_password("InitialPass123!"),
@@ -1472,6 +1479,8 @@ async def test_recent_pair_cooldown(adapters):
             "message": {"chat": {"id": int(pid)}}, "data": "gf_everyone"}})
     await bot_mod.process_update("telegram", {"update_id": 2710, "callback_query": {
         "id": "ce", "from": {"id": 994}, "message": {"chat": {"id": 994}}, "data": "chat_end"}})
+    await bot_mod.process_update("telegram", {"update_id": 2711, "callback_query": {
+        "id": "ceok", "from": {"id": 994}, "message": {"chat": {"id": 994}}, "data": "endok"}})
     # immediately re-search both: cooldown blocks re-pairing
     for pid in ("994", "995"):
         await bot_mod.process_update("telegram", {"update_id": 2720 + int(pid), "callback_query": {
@@ -1609,7 +1618,8 @@ async def test_profile_opens_after_registration(adapters):
     await bot_mod.process_update("telegram", {"update_id": 500400, "callback_query": {
         "id": "pp", "from": {"id": 997}, "message": {"chat": {"id": 997}}, "data": "profile"}})
     joined = "".join(str(t[1]) for t in tg.sent)
-    assert "پروفایل" in joined and "ProfUser" in joined
+    # Spec §24 header: name / age · gender / bio / likes · gifts
+    assert "ProfUser" in joined and "✨ 🤍" in joined
     assert "👧" in joined
 
 
@@ -1624,7 +1634,8 @@ async def test_wallet_menu_and_buy(adapters):
     await bot_mod.process_update("telegram", {"update_id": 600100, "message": {
         "message_id": 1, "chat": {"id": 992}, "from": {"id": 992}, "text": "/wallet"}})
     joined = "".join(str(t_[1]) for t_ in tg.sent)
-    assert "کیف پول" in joined and "30" in joined
+    # Spec §21: unified landing — coins and Toman shown separately, no merge
+    assert "کیف" in joined and "30" in joined and "تومان" in joined
     kb_any = [t_[2] for t_ in tg.sent if t_[2]]
     assert any(any(b.get("callback_data") == "m:coins" for r in _rows(k) for b in r) for k in kb_any)
     # store (buy) opens from wallet — in tests no payment token is configured,
@@ -2786,9 +2797,14 @@ async def test_friends_flow(adapters):
     await bot_mod.process_update("telegram", {"update_id": 3314, "message": {
         "message_id": 40, "chat": {"id": 980}, "from": {"id": 980}, "text": "سلام دوست ناشناس!"}})
     assert any(t[0] == "981" and "سلام دوست ناشناس!" in str(t[1]) for t in tg.sent)
-    # remove
+    # remove: frdel_ asks for explicit confirmation first (spec §15)
     await bot_mod.process_update("telegram", {"update_id": 3315, "callback_query": {
         "id": "fl3", "from": {"id": 980}, "message": {"chat": {"id": 980}}, "data": f"frdel_{b_id}"}})
+    async with db.session_scope() as s:
+        left = (await s.execute(select(Friend).where(Friend.user_id == a.id))).scalar_one_or_none()
+        assert left is not None, "no removal before the confirmation"
+    await bot_mod.process_update("telegram", {"update_id": 3316, "callback_query": {
+        "id": "fl4", "from": {"id": 980}, "message": {"chat": {"id": 980}}, "data": f"frdelok_{b_id}"}})
     async with db.session_scope() as s:
         left = (await s.execute(select(Friend).where(Friend.user_id == a.id))).scalar_one_or_none()
         assert left is None
@@ -3214,6 +3230,11 @@ async def test_single_active_keyboard_and_retired_chat_controls(adapters):
     await bot_mod.process_update("telegram", {"update_id": 301020, "callback_query": {
         "id": "pe", "from": {"id": 9401}, "message": {"chat": {"id": 9401}},
         "data": "chat_end"}})
+    # Spec §5: 🚪 first shows the bound confirmation; ✅ executes it.
+    assert not bale.edits, "confirmation alone must not end the chat"
+    await bot_mod.process_update("telegram", {"update_id": 301021, "callback_query": {
+        "id": "pe2", "from": {"id": 9401}, "message": {"chat": {"id": 9401}},
+        "data": "endok"}})
     assert bale.edits, "the partner's stale control panel must be edited away"
     # the newest panel the partner sees must be a fresh search CTA
     last_kb = [t[2] for t in bale.sent if t[2]][-1]
@@ -3864,7 +3885,12 @@ async def test_inchat_icebreaker_partner_safety_tools(adapters):
     tg.sent.clear()
     await _press("telegram", 9701, f"c:{cid}:chat_gift")
     d = _datas([t_[2] for t_ in tg.sent if t_[2]][-1])
-    assert {"m:visual", "chat_back"} <= d
+    # Spec §8: the menu IS the visual catalog (9 priced gifts) plus the
+    # real-money gifted-coin entry; the old «m:visual» submenu is retired.
+    assert "chat_back" in d and "giftcoins" in d
+    gift_skus = {x.split(":")[2] for x in d if x.startswith("m:gift:")}
+    assert gift_skus == {"rose", "heart", "candy", "coffee", "book", "cake",
+                         "balloon", "bouquet", "teddy"}
 
 
 @pytest.mark.asyncio
@@ -3890,6 +3916,7 @@ async def test_inchat_buttons_rejected_after_chat_end(adapters):
     tg, _ = adapters
     cid = await _matched_pair(adapters)
     await _press("telegram", 9701, f"c:{cid}:chat_end")
+    await _press("telegram", 9701, f"c:{cid}:endok")
     for action in ("chat_icebreaker", "chat_wyr", "chat_partner", "chat_safety", "chat_tools"):
         tg.sent.clear()
         await _press("telegram", 9701, action)
@@ -4029,9 +4056,12 @@ async def test_coins_run_out_mid_chat_notifies_both(adapters):
     assert tr("fa", "coins_out_self") in _texts(tg)
     assert partner_note not in _texts(bale)
 
-    # partner can open the gift menu straight from the notice
+    # partner can open the gift menu straight from the notice; the real-money
+    # coin packages live behind the 🪙 gifted-coin entry (§8)
     bale.sent.clear()
     await _press("bale", 9702, f"c:{cid}:chat_gift")
+    assert any(any(d.startswith("m:gift:") for d in _datas(t_[2])) for t_ in bale.sent if t_[2])
+    await _press("bale", 9702, "giftcoins")
     assert any(any(d.startswith("gift_") for d in _datas(t_[2])) for t_ in bale.sent if t_[2])
 
     # any credit path (purchase / gift / admin) resolves it for BOTH sides
@@ -4068,6 +4098,7 @@ async def test_coins_out_starting_at_zero_tells_partner_once_and_end_button(adap
     await _press("bale", 9702, "m:coins")
     assert bale.sent and "back_home" not in _datas(bale.sent[-1][2])
     await _press("bale", 9702, f"c:{cid}:chat_end")
+    await _press("bale", 9702, f"c:{cid}:endok")
     async with db.session_scope() as s:
         assert (await s.get(Chat, cid)).status != "active"
 

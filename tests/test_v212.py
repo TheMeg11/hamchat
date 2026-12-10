@@ -211,7 +211,8 @@ def test_normal_keyboard_highlights_only_key_buttons_on_telegram():
         return {keyboards.action_for(b["text"]): b.get("style") for row in m["keyboard"] for b in row}
 
     home = styles(keyboards.home_keyboard("fa"))
-    assert home == {"search": "primary", "gh:home": None, "friends_list": None, "profile": None,
+    # Overhaul §15: «بازی با دوستان» is consolidated into 👥 دوستان.
+    assert home == {"search": "primary", "friends_list": None, "profile": None,
                     "store": "success", "rewards": "success", "home_more": None}
     assert styles(keyboards.home_keyboard("en", searching=True))["stop_search"] == "danger"
     chat = styles(keyboards.chat_keyboard("fa"))

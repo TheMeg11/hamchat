@@ -81,6 +81,9 @@ class User(Base):
     link_rewarded: Mapped[bool] = mapped_column(Boolean, default=False)
     # --- online invitations (v2) ---
     last_invite_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
+    # --- overhaul 2026-12-09: friendship-link referral context preserved
+    # through signup (never overwrites an already established inviter) ---
+    pending_friend_invite: Mapped[Optional[str]] = mapped_column(String(32), default=None)
     # --- v2.4 growth: bot-blocked isolation list + signup-rescue cadence ---
     bot_blocked: Mapped[bool] = mapped_column(Boolean, default=False)
     reminder_stage: Mapped[int] = mapped_column(Integer, default=0)
@@ -831,6 +834,17 @@ class MemberProfile(Base):
     game_trial_used: Mapped[bool] = mapped_column(Boolean, default=False)
     allow_reconnect: Mapped[bool] = mapped_column(Boolean, default=True)
     allow_gifts: Mapped[bool] = mapped_column(Boolean, default=True)
+    # --- overhaul 2026-12-09 ---
+    # name_emoji: active name-decoration set ("" = plain name, the default).
+    name_emoji: Mapped[str] = mapped_column(String(16), default="")
+    # show_coin_gifts: display the received-gifted-coins summary in public
+    # gift popups (the visual gift list stays visible regardless).
+    show_coin_gifts: Mapped[bool] = mapped_column(Boolean, default=True)
+    # notification preferences (persistent, both platforms)
+    notify_games: Mapped[bool] = mapped_column(Boolean, default=True)
+    notify_friends: Mapped[bool] = mapped_column(Boolean, default=True)
+    notify_gifts: Mapped[bool] = mapped_column(Boolean, default=True)
+    notify_anon: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
 class ShopQuote(Base):
@@ -972,3 +986,170 @@ class WithdrawalRequest(Base):
 
 # v2.8: FSM step timestamps (see _stamp_state).
 _event.listen(User.state, "set", _stamp_state, retval=True)
+
+
+# ============================ overhaul 2026-12-09 (v3.0) ====================
+# New persistent entities for gifts history, friendship links, referral
+# rewards, per-chat request controls, admin metadata and log export.
+# Legacy tables are never rewritten; new columns on member_profiles/users are
+# added by the forward migration ``20261209_overhaul_v1``.
+
+class GiftEvent(Base):
+    """Gift history ledger: visual gifts and gifted-coin purchases.
+
+    kind: ``visual`` (wallet-funded gift delivered to the current partner) or
+    ``coins`` (real-payment coin gift, funded by Stars/Rial — never by the
+    sender's HamChat wallet).  A visual gift only counts as *received* while
+    its status is ``delivered``; pending/failed/refunded rows are history, not
+    received gifts.  ``idempotency_key`` makes delivery/refund bookkeeping
+    exactly-once across crashes and repeated callbacks.
+    """
+    __tablename__ = "gift_events"
+    __table_args__ = (
+        Index("ix_gift_events_recipient_status", "recipient_id", "status"),
+        Index("ix_gift_events_sender", "sender_id"),
+        Index("ix_gift_events_chat", "chat_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8))                # visual|coins
+    sku: Mapped[str] = mapped_column(String(32))                # gift sku or gift_coins sku
+    sender_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    chat_id: Mapped[Optional[int]] = mapped_column(ForeignKey("chats.id"), default=None)
+    coins: Mapped[int] = mapped_column(Integer, default=0)      # price paid (visual) or coins gifted (coins)
+    paid_amount: Mapped[int] = mapped_column(Integer, default=0)  # real currency amount (Stars/Rial) for kind=coins
+    paid_currency: Mapped[str] = mapped_column(String(8), default="")
+    status: Mapped[str] = mapped_column(String(12), default="pending")  # pending|delivered|failed|refunded
+    quote_id: Mapped[Optional[str]] = mapped_column(String(64), default=None)
+    payment_charge: Mapped[Optional[str]] = mapped_column(String(128), default=None)
+    sender_platform: Mapped[str] = mapped_column(String(16), default="")
+    recipient_platform: Mapped[str] = mapped_column(String(16), default="")
+    idempotency_key: Mapped[str] = mapped_column(String(96), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow, index=True)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
+
+
+class FriendshipInvite(Base):
+    """Reusable friendship-invitation link (NOT the one-time game invite).
+
+    Opening the link never auto-friends anybody — the recipient must press
+    explicit acceptance.  The link survives use and stays valid for later
+    recipients unless a security rule retires it.
+    """
+    __tablename__ = "friendship_invites"
+    token: Mapped[str] = mapped_column(String(32), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    use_count: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+
+
+class ReferralReward(Base):
+    """One idempotent friend-link referral reward event per referred user.
+
+    Both 50-coin credits (inviter + new user) happen together, exactly once,
+    after registration AND the referred user's first qualifying anonymous
+    conversation (>=1 successfully delivered user message).
+    """
+    __tablename__ = "referral_rewards"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    referred_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
+    inviter_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    coins_per_party: Mapped[int] = mapped_column(Integer, default=50)
+    source: Mapped[str] = mapped_column(String(16), default="friend_link")  # friend_link|referral_link
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+
+
+class ChatRequestPref(Base):
+    """Per-chat, per-user pause of game/challenge requests.
+
+    Scoped to the exact conversation: it never carries over into a later chat
+    and never disables requests globally.  Ask-a-Question is exempt.
+    """
+    __tablename__ = "chat_request_prefs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    chat_id: Mapped[int] = mapped_column(ForeignKey("chats.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    paused: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    __table_args__ = (UniqueConstraint("chat_id", "user_id", name="uq_chat_request_pref"),)
+
+
+class ChatQuestionLog(Base):
+    """Per-chat ask-a-question cycle: which bank entries were already used."""
+    __tablename__ = "chat_question_log"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    chat_id: Mapped[int] = mapped_column(ForeignKey("chats.id"), index=True)
+    bank: Mapped[str] = mapped_column(String(24))
+    qid: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    __table_args__ = (UniqueConstraint("chat_id", "bank", "qid", name="uq_chat_question"),)
+
+
+class AdminNote(Base):
+    """Internal moderator note on a user dossier (never shown to the user)."""
+    __tablename__ = "admin_notes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    admin_id: Mapped[str] = mapped_column(String(32), default="")
+    admin_name: Mapped[str] = mapped_column(String(64), default="")
+    body: Mapped[str] = mapped_column(Text())
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+
+
+class AdminTag(Base):
+    """Internal user tag (moderators organise dossiers; not user-visible)."""
+    __tablename__ = "admin_tags"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    tag: Mapped[str] = mapped_column(String(32))
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    __table_args__ = (UniqueConstraint("user_id", "tag", name="uq_admin_user_tag"),)
+
+
+class UserPin(Base):
+    """Pinned user — dedicated sorting/filtering in admin user management."""
+    __tablename__ = "user_pins"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    admin_id: Mapped[int] = mapped_column(Integer, default=0)
+    admin_name: Mapped[str] = mapped_column(String(64), default="")
+    note: Mapped[str] = mapped_column(Text(), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+
+
+class LogExport(Base):
+    """30-day local log retention: snapshots exported to the Telegram superadmin.
+
+    status: pending | delivering | delivered | failed.  A snapshot is only
+    deleted after Telegram confirms delivery; failures keep it for retry.
+    """
+    __tablename__ = "log_exports"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    filename: Mapped[str] = mapped_column(String(128))
+    size_bytes: Mapped[int] = mapped_column(BigInteger(), default=0)
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[Optional[str]] = mapped_column(Text(), default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
+
+
+class RetiredRefund(Base):
+    """Auditable, idempotent refunds of retired products (starters/topic links).
+
+    One row per historical purchase decision.  ``status=refunded`` rows are
+    finished (never repeated); ``review`` rows await administrative action.
+    """
+    __tablename__ = "retired_refunds"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    sku: Mapped[str] = mapped_column(String(32))
+    quote_id: Mapped[str] = mapped_column(String(64), unique=True)
+    coins: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(12), default="refunded")  # refunded|review|skipped
+    reason: Mapped[str] = mapped_column(String(64), default="")
+    idempotency_key: Mapped[str] = mapped_column(String(96), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)

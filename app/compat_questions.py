@@ -263,6 +263,21 @@ QUESTIONS: list[dict] = [
     {"q": _split(q), "options": [_split(o) for o in opts]} for q, opts in _RAW
 ]
 
+# Overhaul 2026-12-09: the bank grows past 1,001 entries via generated data
+# (``app/data/banks/compat.json``).  Ids are APPEND ONLY: the historical _RAW
+# questions keep indexes 0..N-1 and generated entries are appended after them,
+# so finished rounds stored by id keep working forever.
+def _load_generated() -> None:
+    from . import content_banks
+    generated = [e for e in content_banks.entries("compat") if not e.get("legacy")]
+    base = len(QUESTIONS)
+    for e in generated:
+        QUESTIONS.append({"q": {"fa": e["fa"], "en": e["en"], "ru": e["ru"]},
+                          "options": e.get("options") or []})
+
+
+_load_generated()
+
 
 def text_of(entry: dict, lang: str) -> str:
     return entry.get(lang) or entry["fa"]

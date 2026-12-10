@@ -86,10 +86,32 @@ async def settle(platform, msg):
                 await ref_wallet.on_payment(s, order, payment)
         except Exception:  # noqa: BLE001
             logging.getLogger("hamchat.orders").exception("referral commission failed for %s", charge)
-        await service.credit(s, target, order.coins,
-            "store_purchase" if own_purchase else "gift_received",
-            ("خرید ریالی از بله" if order.buyer_id else "خرید سکه") if own_purchase else "هدیه ناشناس",
-            reference_id=charge, idempotency_key=f"pay:{platform}:{charge}")
+        # Overhaul 2026-12-09: package-aware settlement.  Emoji-set orders
+        # grant a permanent entitlement INSTEAD of crediting coins (their
+        # coins field is a positive-amount placeholder required by the order
+        # check constraint); every other order credits coins exactly once.
+        emoji_granted = False
+        try:
+            async with s.begin_nested():
+                from . import emoji_sets
+                emoji_granted = await emoji_sets.grant_on_settle(s, order, charge)
+        except Exception:  # noqa: BLE001
+            logging.getLogger("hamchat.orders").exception(
+                "emoji grant failed for %s", charge)
+        if not emoji_granted:
+            await service.credit(s, target, order.coins,
+                "store_purchase" if own_purchase else "gift_received",
+                ("خرید ریالی از بله" if order.buyer_id else "خرید سکه") if own_purchase else "هدیه ناشناس",
+                reference_id=charge, idempotency_key=f"pay:{platform}:{charge}")
+        # Overhaul 2026-12-09: a completed gifted-coin transaction belongs in
+        # the gift history (spec §7.10).  Idempotent on the charge id.
+        try:
+            async with s.begin_nested():
+                from . import gifts
+                await gifts.on_order_settled(s, order, charge)
+        except Exception:  # noqa: BLE001
+            logging.getLogger("hamchat.orders").exception(
+                "gift history record failed for %s", charge)
         return target, order.coins
 
 

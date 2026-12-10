@@ -326,6 +326,8 @@ async def scheduler_loop() -> None:
             await run(growth.check_alerts)
             from .uploads import cleanup
             from .bot_admin import cleanup_restore_wait
+            from . import log_export
+            await run(log_export.maintenance)
             cleanup()
             cleanup_restore_wait()
         today = service.tehran_day()
@@ -376,6 +378,15 @@ async def daily_maintenance_jobs() -> None:
                     log.error("birthday greet failed for %s: %s", public_id, exc)
             except Exception:
                 log.exception("birthday greet failed for %s", public_id)
+        # Overhaul 2026-12-09: retired-product refunds (idempotent, resumable)
+        # run every day against verified historical records only.
+        from . import refunds_v2, log_export
+        async with session_scope() as s:
+            result = await refunds_v2.execute(s, actor="scheduler")
+            RUNTIME["retired_refunds"] = result
+        if result.get("refunded"):
+            log.info("retired-product refunds: %s", result)
+        await log_export.maintenance()
     except Exception:
         log.exception("daily maintenance jobs failed")
 
@@ -774,6 +785,8 @@ async def spa(full_path: str, request: Request):
 
 def main() -> None:
     from .logging_config import log_config
+    from . import log_export as _log_export
+    _log_export.install()
     uvicorn.run("app.main:app", host="0.0.0.0", port=settings.port, proxy_headers=False,
                 log_config=log_config(), log_level="info", access_log=False, limit_concurrency=100)
 

@@ -182,7 +182,7 @@ async def test_visual_gift_failure_refunds_once(adapters):
     tg, _ = adapters
     a, b, cid = await pair()
     q, fresh = await buy(a.id, "rose", b.id)
-    assert await balance(a.id) == 1997
+    assert await balance(a.id) == 2000 - 5   # spec §8: the rose costs 5 coins
     original = tg.send_message
 
     async def fail(chat_id, *args, **kwargs):
@@ -198,24 +198,24 @@ async def test_visual_gift_failure_refunds_once(adapters):
         assert (await s.get(db.ShopQuote, q.id)).status == "refunded"
 
 
-async def test_topic_links_unlock_limit_owner_scoping_and_revocation(adapters):
+async def test_topic_links_retired_but_historical_rows_preserved(adapters):
+    """Spec §19/§23: topic links are retired — unpurchasable, the management
+    handlers answer with the retirement notice, and historical rows must stay
+    intact for refunds and audit (they are never deleted by the retirement)."""
     a, b, cid = await pair()
-    with pytest.raises(C.ShopError, match="LOCKED"):
-        await C.create_topic(a.id, "work")
-    await buy(a.id, "links")
-    links = [await C.create_topic(a.id, key) for key in shop_bot.TOPICS]
-    with pytest.raises(C.ShopError, match="LIMIT"):
-        await C.create_topic(a.id, "work")
-    await shop_bot.handle(b, "m:unlink:" + links[0].id)
+    # the retired SKU cannot be bought any more
+    with pytest.raises(C.ShopError, match="NOT_FOUND"):
+        await buy(a.id, "links")
+    # a historical topic link (created before the retirement) stays untouched
     async with db.session_scope() as s:
-        assert await s.get(db.TopicLink, links[0].id)
-    await bot.cmd_start(b, "t" + links[0].id)
+        s.add(db.TopicLink(id="hist1", owner_id=a.id, label="work", active=True))
+    await shop_bot.handle(a, "m:links")
+    await shop_bot.handle(a, "m:unlink:hist1")
+    await shop_bot.handle(a, "m:newlink:work")
     async with db.session_scope() as s:
-        state = (await s.get(db.User, b.id)).state
-        assert state["topic"] == links[0].id and state["target"] == a.id
-    await shop_bot.handle(a, "m:unlink:" + links[0].id)
-    async with db.session_scope() as s:
-        assert await s.get(db.TopicLink, links[0].id) is None
+        row = await s.get(db.TopicLink, "hist1")
+        assert row is not None, "retirement must never delete historical rows"
+    # the shop menu names stay readable for old receipts (display only)
 
 
 async def test_card_preview_free_and_theme_applies_only_with_access(adapters):
@@ -304,21 +304,50 @@ async def test_tictactoe_consent_board_turns_replay_and_win():
     async with db.session_scope() as s:
         g = await s.get(db.SocialGame, gid)
         assert g.status == "won" and g.data["winner"] == a.id
-    with pytest.raises(C.ShopError, match="LOCKED"):
-        await social_games.invite(a.id, "ttt")
-    assert await balance(a.id) == 2000
+    # Spec §13: ttt in an anonymous chat costs the invite sender exactly 1
+    # coin, charged once when the guest accepts (no trial/entitlement gate).
+    assert await balance(a.id) == 2000 - 1
+    gid2 = await social_games.invite(a.id, "ttt")
+    assert await balance(a.id) == 2000 - 1       # nothing before acceptance
+    await social_games.act(b.id, gid2, 0, "accept")
+    assert await balance(a.id) == 2000 - 2       # one charge per started game
 
 
-async def test_cooperative_challenge_clues_and_guests_free():
+async def test_cooperative_challenge_rounds_and_guests_free():
+    """Cooperation game (spec §12): bank-driven cooperative challenges — both
+    players complete each round together; guests are never charged."""
     a, b, cid = await pair()
     gid = await social_games.invite(a.id, "coop")
     await social_games.act(b.id, gid, 0, "accept")
-    for uid, version, answer in ((b.id, 1, "5"), (a.id, 2, "6"), (b.id, 3, "4")):
-        await social_games.act(uid, gid, version, answer)
+    # the same player double-tapping is a quiet no-op
+    await social_games.act(a.id, gid, 1, "ok")
+    with pytest.raises(C.ShopError, match="QUIET"):
+        await social_games.act(a.id, gid, 1, "ok")
     async with db.session_scope() as s:
         g = await s.get(db.SocialGame, gid)
-        assert g.status == "won" and g.data["round"] == 3
-    assert await balance(b.id) == 100 and await balance(a.id) == 2000
+        assert g.data["round"] == 0 and g.data["oks"] == [a.id]
+    version = 2
+    while True:
+        async with db.session_scope() as s:
+            g = await s.get(db.SocialGame, gid)
+            if g.status != "playing":
+                break
+            round_before = g.data["round"]
+        await social_games.act(b.id, gid, version, "ok")
+        version += 1
+        async with db.session_scope() as s:
+            g = await s.get(db.SocialGame, gid)
+        if g.status == "playing":
+            await social_games.act(a.id, gid, version, "ok")
+            version += 1
+        async with db.session_scope() as s:
+            g = await s.get(db.SocialGame, gid)
+            assert g.data["round"] == round_before + 1 or g.status == "won"
+    async with db.session_scope() as s:
+        g = await s.get(db.SocialGame, gid)
+        assert g.status == "won" and g.data["round"] >= 3
+        assert len(set(g.data["qs"])) == len(g.data["qs"]), "no repeated challenges"
+    assert await balance(b.id) == 100 and await balance(a.id) == 2000  # guests free
 
 
 async def test_old_game_cannot_act_on_ended_or_new_chat():
@@ -612,7 +641,7 @@ async def test_promo_entry_can_exit_to_command_or_other_menu(adapters):
 async def test_deleting_recipient_compensates_pending_gift_to_payer():
     a, b, cid = await pair()
     q, _ = await buy(a.id, "rose", b.id)
-    assert await balance(a.id) == 1997
+    assert await balance(a.id) == 2000 - 5   # spec §8: the rose costs 5 coins
     async with db.session_scope() as s:
         await service.delete_account(s, await s.get(db.User, b.id))
     assert await balance(a.id) == 2000 and await balance(b.id) == 0

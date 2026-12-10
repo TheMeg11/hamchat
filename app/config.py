@@ -117,6 +117,12 @@ class Settings(BaseSettings):
     backup_owner_telegram_id: int = 860835914
     backup_hour_tehran: int = 3
 
+    # Superadmin Telegram id for the >100 KiB log export (spec §36).  When 0
+    # or unset, backup_owner_telegram_id is used; if neither is set the export
+    # stays queued and the health dashboard reports it — the destination is
+    # never silently guessed.
+    log_superadmin_telegram_id: int = 0
+
     # Web-panel admin bootstrap (set as Railway variables — v2.3.1):
     # used ONCE to bootstrap; never reset a changed password on deploy.
     admin_panel_username: str = ""

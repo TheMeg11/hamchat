@@ -16,6 +16,37 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS ix_recent_ended ON recent_pairs (ended_at)",
 ]
 
+# 20261209_overhaul_v1: new columns on existing tables (added idempotently —
+# checked against the live schema before every ALTER).
+OVERHAUL_COLUMNS = (
+    ("users", "pending_friend_invite", "VARCHAR(32)"),
+    ("member_profiles", "name_emoji", "VARCHAR(16) DEFAULT ''"),
+    ("member_profiles", "show_coin_gifts", "BOOLEAN DEFAULT TRUE"),
+    ("member_profiles", "notify_games", "BOOLEAN DEFAULT TRUE"),
+    ("member_profiles", "notify_friends", "BOOLEAN DEFAULT TRUE"),
+    ("member_profiles", "notify_gifts", "BOOLEAN DEFAULT TRUE"),
+    ("member_profiles", "notify_anon", "BOOLEAN DEFAULT TRUE"),
+    ("user_pins", "admin_id", "INTEGER DEFAULT 0"),
+    ("user_pins", "note", "TEXT DEFAULT ''"),
+)
+
+
+async def _overhaul_columns(conn, pg: bool) -> None:
+    existing: dict[str, set[str]] = {}
+    if pg:
+        rows = await conn.execute(text(
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_name IN ('users', 'member_profiles', 'user_pins')"))
+        for t, c in rows:
+            existing.setdefault(t, set()).add(c)
+    else:
+        for table in ("users", "member_profiles", "user_pins"):
+            rows = await conn.execute(text(f"PRAGMA table_info({table})"))
+            existing[table] = {r[1] for r in rows}
+    for table, column, ddl in OVERHAUL_COLUMNS:
+        if column not in existing.get(table, set()):
+            await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+
 
 async def migrate(engine):
     async with engine.begin() as conn:
@@ -31,6 +62,22 @@ async def migrate(engine):
                 db.ReconnectRequest.__table__,db.SocialGame.__table__]
             await conn.run_sync(lambda sync: db.Base.metadata.create_all(sync,tables=tables))
             await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261128_commerce_v2')"))
+        if "20261209_overhaul_v1" not in applied:
+            from . import db as _db_ov
+            tables = [
+                _db_ov.GiftEvent.__table__, _db_ov.FriendshipInvite.__table__,
+                _db_ov.ReferralReward.__table__, _db_ov.ChatRequestPref.__table__,
+                _db_ov.ChatQuestionLog.__table__, _db_ov.AdminNote.__table__,
+                _db_ov.AdminTag.__table__, _db_ov.UserPin.__table__,
+                _db_ov.LogExport.__table__, _db_ov.RetiredRefund.__table__,
+            ]
+            await conn.run_sync(lambda sync: _db_ov.Base.metadata.create_all(sync, tables=tables))
+            await _overhaul_columns(conn, pg)
+            await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261209_overhaul_v1')"))
+        if "20261209_overhaul_v2" not in applied:
+            # §35: user_pins gained admin_id/note (idempotent add-column).
+            await _overhaul_columns(conn, pg)
+            await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261209_overhaul_v2')"))
         if "20261128_hardening_v1" in applied:
             return
         for statement in INDEXES:

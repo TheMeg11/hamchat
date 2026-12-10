@@ -26,6 +26,16 @@ class Prices(BaseModel):
     reconnectToman: int = Field(ge=1, le=1000000)
     firstBaseCoins: int = Field(ge=20, le=20000)
     firstBonusPct: int = Field(ge=1, le=100)
+    # Overhaul §8/§26: the full visual-gift catalog and emoji-set prices.
+    # Optional fields keep older panel clients working (None = unchanged).
+    candy: int | None = Field(default=None, ge=1, le=100000)
+    heart: int | None = Field(default=None, ge=1, le=100000)
+    balloon: int | None = Field(default=None, ge=1, le=100000)
+    cake: int | None = Field(default=None, ge=1, le=100000)
+    bouquet: int | None = Field(default=None, ge=1, le=100000)
+    teddy: int | None = Field(default=None, ge=1, le=100000)
+    emojiStars: int | None = Field(default=None, ge=1, le=1000)
+    emojiToman: int | None = Field(default=None, ge=1, le=100000000)
 
 
 class PromoBody(BaseModel):
@@ -93,9 +103,24 @@ async def overview(request: Request):
 
 @router.put("")
 async def prices(body: Prices, request: Request):
+    from . import gifts as _gifts
     admin, _ = await require(request, "store.manage")
     async with db.session_scope() as s:
-        await service.set_setting(s, "monetization", body.model_dump())
+        merged = await commerce.config(s)
+        merged.update({k: v for k, v in body.model_dump().items() if v is not None})
+        # Spec §8 (admin-enforced): rose == 5, teddy == 50 and the strict
+        # maximum of the catalog.  Invalid prices are rejected BEFORE saving.
+        try:
+            _gifts.check_prices(_gifts.prices(merged))
+        except _gifts.GiftError as exc:
+            raise ApiErr(400, "قیمت هدیه‌ها قوانین کاتالوگ را نقض می‌کند (گل ۵ سکه؛ "
+                         "عروسک ۵۰ سکه و گران‌ترین هدیه).", str(exc))
+        body_dict = body.model_dump()
+        for sku in ("rose", "candy", "heart", "coffee", "book", "balloon",
+                    "cake", "bouquet", "teddy", "emojiStars", "emojiToman"):
+            if body_dict.get(sku) is None:
+                body_dict.pop(sku, None)   # keep the stored value
+        await service.set_setting(s, "monetization", body_dict)
         await service.audit(
             s,
             admin_id=admin.id,

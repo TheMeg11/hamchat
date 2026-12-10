@@ -29,7 +29,7 @@ TEXT_ENTRY_STEPS = frozenset({
     "name", "bio", "photo", "custom_coins", "edit_name", "edit_age",
     "anon_msg", "anon_reply", "direct_msg_target", "direct_msg_text",
     "friend_msg", "appeal", "birth_year", "birth_month", "birth_day",
-    "ref_wd_dest", "ref_wd_name",
+    "ref_wd_dest", "ref_wd_name", "game_guess", "fr_search",
 })
 CANCEL_WORDS = frozenset({"لغو", "cancel", "/cancel"})
 
@@ -46,7 +46,8 @@ CANCEL_WORDS = frozenset({"لغو", "cancel", "/cancel"})
 #             relay the message to the partner (chat has priority).
 CHAT_NUMERIC_STEPS = frozenset({"custom_coins", "edit_age"})
 CHAT_TEXT_STEPS = frozenset({"bio", "edit_name", "anon_msg", "anon_reply",
-                             "direct_msg_target", "direct_msg_text", "friend_msg"})
+                             "direct_msg_target", "direct_msg_text", "friend_msg",
+                             "game_guess"})
 _PROMO_TOKEN = __import__("re").compile(r"^[A-Za-z0-9_\-]{3,32}$")
 _ANY_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -365,40 +366,127 @@ async def _is_admin(user: User) -> bool:
 FRIENDS_PAGE = 15   # friends rendered per screen
 
 
-async def show_friends(user: User, page: int = 0) -> None:
-    """Friends list: every friend gets anonymous-message + remove buttons;
-    the referral ('invite friend') button sits at the bottom — same reward
-    flow as دعوت دوستان."""
+async def show_friends(user: User, page: int = 0, search: str = "") -> None:
+    """Spec §15: friends list — 10 per page, two-column name rows, NO
+    per-name delete button.  Tapping a name opens that friend's action menu;
+    ➕ افزودن دوست sits at the bottom even when the list is empty."""
+    from . import friends_v2
     lang = user.language
     async with session_scope() as s:
         u = await s.get(User, user.id)
-        query = select(User).join(Friend, Friend.friend_id == User.id).where(
-            Friend.user_id == u.id, User.status == "active")
-        count = (await s.execute(select(func.count()).select_from(query.subquery()))).scalar_one()
-        page = min(max(0, page), max(0,(count-1)//FRIENDS_PAGE))
-        start = page * FRIENDS_PAGE
-        chunk = list((await s.execute(query.order_by(Friend.id.desc())
-            .offset(start).limit(FRIENDS_PAGE))).scalars())
-    if count == 0:
-        await send(user, "friends_empty", keyboard=back_kb(lang))
-        return
+        chunk, count, page = await friends_v2.list_friends(s, u, page, search)
     kb_rows = []
-    for p in chunk:
-        kb_rows.append([btn(f"💬 {p.display_name}", f"frdm_{p.id}"),
-                        btn(tr(lang, "btn_friend_del"), f"frdel_{p.id}")])
+    for i in range(0, len(chunk), 2):
+        row = []
+        for p in chunk[i:i + 2]:
+            row.append(btn((p.display_name or "?")[:28], f"frtap_{p.id}"))
+        kb_rows.append(row)
     nav = []
-    # v2.5 FIX: the two labels were swapped — «previous» paged forward and
-    # «next» paged backward.
     if page > 0:
-        nav.append(btn("◀️ قبلی", f"frpg_{page - 1}"))
-    if start + FRIENDS_PAGE < count:
-        nav.append(btn("▶️ بعدی", f"frpg_{page + 1}"))
+        nav.append(btn("◀️ " + tr(lang, "btn_prev"), f"frpg_{page - 1}"))
+    if (page + 1) * friends_v2.FRIENDS_PAGE < count:
+        nav.append(btn(tr(lang, "btn_next_page") + " ▶️", f"frpg_{page + 1}"))
     if nav:
         kb_rows.append(nav)
-    # v2.4: invite-friend entry inside the friends submenu (referral reward)
-    kb_rows.append([btn(tr(lang, "btn_myref"), "referral")])
+    # ➕ افزودن دوست — ALWAYS present (spec §15), even for an empty list.
+    kb_rows.append([btn(tr(lang, "btn_add_friend"), "fradd")])
+    kb_rows.append([btn("🔎 " + tr(lang, "btn_friend_search"), "frsearch")])
     kb_rows.append([btn(tr(lang, "btn_back"), "back_home")])
+    if count == 0:
+        await send(user, "friends_empty_explained",
+                   keyboard=kb(*kb_rows))
+        return
     await send(user, "friends_title", count=count, keyboard=kb(*kb_rows))
+
+
+async def friend_menu_flow(user: User, friend_id: int) -> None:
+    """Spec §15: tap a friend's name → action menu (no inline trash)."""
+    from . import friends_v2
+    lang = user.language
+    async with session_scope() as s:
+        friend = await s.get(User, friend_id)
+        if not friend or not await friends_v2.is_friend(s, user.id, friend_id):
+            await send(user, "friend_gone")
+            await show_friends(user)
+            return
+        name = friend.display_name
+    rows = [
+        [btn("✉️ " + tr(lang, "btn_anon_message"), f"frdm_{friend_id}")],
+        [btn("🎮 " + tr(lang, "btn_play_with_friend"), f"frplay_{friend_id}")],
+        [btn("🗑 " + tr(lang, "btn_friend_del"), f"frdelask_{friend_id}", "danger")],
+        [btn(tr(lang, "btn_back"), "friends_list")],
+    ]
+    await send(user, "friend_menu_title", name=name, keyboard=kb(*rows))
+
+
+async def friend_remove_confirm(user: User, friend_id: int) -> None:
+    """Spec §15: removal must ask for explicit confirmation first."""
+    lang = user.language
+    async with session_scope() as s:
+        friend = await s.get(User, friend_id)
+        name = friend.display_name if friend else "?"
+    rows = [
+        [btn(tr(lang, "btn_confirm_yes"), f"frdelok_{friend_id}", "danger"),
+         btn(tr(lang, "btn_confirm_no"), "friends_list")],
+    ]
+    await send(user, "friend_remove_confirm", name=name, keyboard=kb(*rows))
+
+
+async def friend_remove(user: User, friend_id: int) -> None:
+    """Spec §15: one-sided removal — the other party keeps their entry."""
+    from . import friends_v2
+    async with session_scope() as s:
+        name = (await s.get(User, friend_id))
+        name = name.display_name if name else "?"
+        await friends_v2.remove_friend(s, user.id, friend_id)
+    await send(user, "friend_removed", name=name)
+    await show_friends(user)
+
+
+async def friend_play_menu(user: User, friend_id: int) -> None:
+    """Spec §15: play games with a friend — friend-room invites via the
+    existing game hub (friend rooms stay free, §13)."""
+    from . import game_hub as _gh
+    lang = user.language
+    rows = [[btn(_gh.game_name(user, kind), f"gh:send:{kind}:{friend_id}")]
+            for kind in _gh.GAMES]
+    rows.append([btn(tr(lang, "btn_back"), f"frtap_{friend_id}")])
+    async with session_scope() as s:
+        friend = await s.get(User, friend_id)
+        name = friend.display_name if friend else "?"
+    await send(user, "friend_play_title", name=name, keyboard=kb(*rows))
+
+
+async def friend_search_flow(user: User) -> None:
+    """Spec §17: search input step — server-side, friends-only."""
+    user.state = _st_with_after(user.state, {"step": "fr_search"})
+    await send(user, "friend_search_prompt",
+               keyboard=back_kb(user.language))
+
+
+async def friend_link_flow(user: User) -> None:
+    """Spec §16: Add Friend opens the REUSABLE friendship invitation link.
+
+    The link is stable (never rotated on re-request), separate from game
+    links, and accepting it is always an explicit act.
+    """
+    from . import friends_v2
+    async with session_scope() as s:
+        invite = await friends_v2.get_or_create_invite(s, user)
+        link = friends_v2.invite_deep_link(user, invite.token)
+    rows = copy_link_row(user, link)
+    rows.append([btn(tr(user.language, "btn_back"), "friends_list")])
+    await send(user, "friend_link_text", link=link,
+               keyboard=kb(*rows))
+
+
+def copy_link_row(user: User, link: str) -> list:
+    """Spec §20: Telegram gets a real copy button; other platforms get a
+    truthful fallback (the full link is already in the message text)."""
+    if user.platform == "telegram":
+        return [[{"text": tr(user.language, "btn_copy_link"),
+                  "copy_text": {"text": link}}]]
+    return []
 
 
 async def add_friend_flow(user: User) -> None:
@@ -462,7 +550,7 @@ def chat_controls(lang: str, friend: bool = False):
         return kb(
             [btn(tr(lang, "btn_chat_icebreaker"), "chat_icebreaker"),
              btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
-            [btn(tr(lang, "btn_add_friend"), "chat_addfriend"),
+            [btn(tr(lang, "btn_add_partner_friend"), "chat_addfriend"),
              btn(tr(lang, "btn_gift"), "chat_gift")],
             [btn(tr(lang, "btn_chat_safety"), "chat_safety")],
         )
@@ -471,22 +559,62 @@ def chat_controls(lang: str, friend: bool = False):
          btn(tr(lang, "btn_chat_wyr"), "chat_wyr")],
         [btn(tr(lang, "btn_chat_compat"), "chat_compat"),
          btn(tr(lang, "btn_gift"), "chat_gift")],
-        [btn(tr(lang, "btn_add_friend"), "chat_addfriend"),
+        [btn(tr(lang, "btn_add_partner_friend"), "chat_addfriend"),
          btn(tr(lang, "btn_chat_tools"), "chat_tools")],
     )
 
 
-def match_card_rows(lang: str, friend: bool, chat_id: int, likes: int, liked: bool):
-    """Glass buttons under the match card (v2.11): like + next/end/report.
-    Friend rooms have no «next partner»."""
-    rows = [[like_button(chat_id, likes, liked, match=True)]]
+def gift_count_button(lang: str, chat_id: int, gifts: int = 0) -> dict:
+    """Per-conversation received-gift counter (§4) — tap opens a popup."""
+    return {"text": f"🎁 {gifts}", "callback_data": f"giftinfo:{chat_id}"}
+
+
+def match_card_rows(lang: str, friend: bool, chat_id: int, likes: int, liked: bool,
+                    gifts: int = 0):
+    """Spec §4 match-card layout — exactly three rows:
+
+        🤍 like count          · 🎁 received gift count
+        🎁 give gift           · 🎮 play with the partner
+        ⏭ next                 · 🚩 report
+
+    Friend rooms keep room semantics (no next-user action: end-room button)
+    but the same visual layout.  Every chat-scoped button is bound to the
+    exact chat id by the dispatcher (``c:<chat_id>:`` prefix), so a stale
+    card can never end or skip a newer chat.
+    """
+    rows = [
+        [like_button(chat_id, likes, liked, match=True),
+         gift_count_button(lang, chat_id, gifts)],
+        [btn("🎁 " + tr(lang, "btn_give_gift"), "chat_gift"),
+         btn("🎮 " + tr(lang, "btn_play_partner"), "chat_fun")],
+    ]
     if friend:
-        rows.append([btn(tr(lang, "btn_room_end"), "chat_end")])
+        rows.append([btn(tr(lang, "btn_room_end"), "chat_end", "danger"),
+                     btn(tr(lang, "btn_report"), "chat_report", "danger")])
     else:
         rows.append([btn(tr(lang, "btn_next"), "chat_next"),
-                     btn(tr(lang, "btn_end"), "chat_end"),
-                     btn(tr(lang, "btn_report"), "chat_report")])
+                     btn(tr(lang, "btn_report"), "chat_report", "danger")])
     return rows
+
+
+async def confirm_end(user: User, chat_id: int) -> None:
+    """Spec §5: confirmation BEFORE ending a conversation, bound to chat id."""
+    rows = kb([btn(tr(user.language, "btn_confirm_yes"), "endok", "danger"),
+               btn(tr(user.language, "btn_confirm_no"), "cancelop")])
+    scoped = [[{**b, "callback_data": f"c:{chat_id}:{b['callback_data']}"} for b in row]
+              for row in rows]
+    await send_controls(user, chat_id, text=tr(user.language, "confirm_end_ask"),
+                        keyboard=scoped)
+
+
+async def confirm_next(user: User, chat_id: int) -> None:
+    """Spec §5: confirmation BEFORE skipping to the next user."""
+    rows = kb([btn(tr(user.language, "btn_confirm_yes"), "nextok", "primary"),
+               btn(tr(user.language, "btn_confirm_no"), "cancelop")])
+    scoped = [[{**b, "callback_data": f"c:{chat_id}:{b['callback_data']}"} for b in row]
+              for row in rows]
+    await send_controls(user, chat_id, text=tr(user.language, "confirm_next_ask"),
+                        keyboard=scoped)
 
 
 def like_button(chat_id: int, likes: int, liked: bool, match: bool = False) -> dict:
@@ -773,6 +901,7 @@ async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
     the liked person — once per pair — that someone liked their profile."""
     adp = adapter(user.platform)
     liked_now, count, first, target, active = None, 0, False, None, False
+    from . import gifts as _gifts
     async with session_scope() as s:
         chat = await s.get(Chat, chat_id)
         if chat and user.id in (chat.user_a_id, chat.user_b_id):
@@ -782,6 +911,7 @@ async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
             if target is not None and target.status == "active" and fresh:
                 liked_now, count, first = await service.toggle_like(s, user.id, target.id)
         friend = bool(chat and (chat.kind or "anon") == "friend")
+        gift_count = await _gifts.received_from_count(s, user.id, target.id) if target else 0
     if adp and callback_id:
         note = ("like_unavailable" if liked_now is None
                 else "like_done" if liked_now else "like_undone")
@@ -793,7 +923,8 @@ async def toggle_like_flow(user: User, chat_id: int, message_id: Optional[int],
         return
     if adp and message_id:
         if on_match_card and active:
-            rows = match_card_rows(user.language, friend, chat_id, count, liked_now)
+            rows = match_card_rows(user.language, friend, chat_id, count, liked_now,
+                                   gifts=gift_count)
             rows = [[{**b, "callback_data": f"c:{chat_id}:" + b["callback_data"]}
                      if b["callback_data"].startswith("chat_") else b for b in row] for row in rows]
         else:
@@ -1007,6 +1138,31 @@ async def cmd_start(user: User, payload: str = "") -> None:
                 return
             await send(u, "link_expired")
             await main_menu(u)
+            return
+        if payload.startswith("fr") and len(payload) > 2 and payload[2:].isalnum():
+            # Spec §16: friendship invitation link — REUSABLE and explicit.
+            # Opening the link never befriends anyone by itself.
+            from . import friends_v2 as _fv2
+            token = payload[2:]
+            invite, owner = await _fv2.resolve_invite(s, token)
+            if not owner:
+                await send(u, "link_expired")
+                await main_menu(u)
+                return
+            if needs_registration(u):
+                # Spec §18: preserved in pending state until registration ends.
+                await _fv2.pending_at_signup(s, u, token)
+                u.state = _st_with_after(u.state, {"step": "language",
+                                                   "after_reg": {"friend": token}})
+                await send(u, "welcome", keyboard=kb(
+                    [btn(LANG_NAMES["fa"], "lang_fa"), btn(LANG_NAMES["en"], "lang_en"),
+                     btn(LANG_NAMES["ru"], "lang_ru")]))
+                return
+            already = await _fv2.is_friend(s, u.id, owner.id)
+            await send(u, "friend_invite_open", name=owner.display_name,
+                       keyboard=kb([btn(tr(u.language, "btn_accept_friendship"),
+                                        f"frok_{token}", "success"),
+                                    btn(tr(u.language, "btn_back"), "back_home")]))
             return
         if payload.startswith("ref_") and (u.age == 0 or not u.accepted_rules_at):
             r = await s.execute(select(User).where(User.referral_code == payload[4:]))
@@ -1223,14 +1379,22 @@ async def handle_command(user: User, command: str, args: str) -> None:
 # --------------------------------------------------------- anon link (4) ----
 async def show_anon_links(user: User) -> None:
     """v3: every user gets TWO anonymous links — one for Telegram, one for Bale.
-    v2.2: start payloads contain no '/' or '_' characters (item 7)."""
+    v2.2: start payloads contain no '/' or '_' characters (item 7).
+    Overhaul (§20): Telegram gets real copy buttons; the full URLs are always
+    in the message text (the truthful fallback for platforms without copy)."""
     async with session_scope() as s:
         u = await s.get(User, user.id)
         code = await service.ensure_anon_link(s, u)
-    await send(user, "anon_link_info",
-               tg_link=tg_link(anon_start_payload(code)),
-               bale_link=bale_link(anon_start_payload(code)),
-               keyboard=back_kb(user.language, [[btn({"fa":"🔗 لینک‌های موضوعی","en":"🔗 Topic links","ru":"🔗 Тематические ссылки"}.get(user.language,"🔗"), "m:links")]]))
+    tg_l = tg_link(anon_start_payload(code))
+    bale_l = bale_link(anon_start_payload(code))
+    own = tg_l if user.platform == "telegram" else bale_l
+    rows = copy_link_row(user, own)
+    if user.platform == "telegram":
+        rows.append([{"text": tr(user.language, "btn_copy_link_bale"),
+                      "copy_text": {"text": bale_l}}])
+    rows.append([btn(tr(user.language, "btn_back"), "back_home")])
+    await send(user, "anon_link_info", tg_link=tg_l, bale_link=bale_l,
+               keyboard=kb(*rows))
 
 
 # ------------------------------------------------------ anon threads (v3) ----
@@ -1269,6 +1433,10 @@ async def deliver_anon_message(session, sender: User, owner: User, text: str,
     adp = adapter(owner.platform)
     if adp is None:
         return False
+    # Spec §28: the notification respects the preference, the underlying
+    # message is never silently discarded — it stays in its durable thread.
+    if not await notify_allowed(session, owner.id, "anon"):
+        return True
     try:
         key = "anon_reply_received" if is_reply else "anon_msg_received"
         await adp.send_message(owner.platform_user_id, tr(owner.language, key, text=text[:3000]),
@@ -1453,6 +1621,41 @@ GIFT_COINS = [100, 300, 700, 1500]
 
 
 async def start_gift(user: User) -> None:
+    """Spec §8: visual gift catalog + gifted-coin purchase (real money only)."""
+    from . import gifts as _gifts
+    async with session_scope() as s:
+        chat = await service.active_chat_for(s, user.id)
+        if not chat:
+            await send(user, "not_in_chat", keyboard=search_cta(user.language))
+            return
+        from .commerce import config as _commerce_config
+        price_cfg = await _commerce_config(s)   # admin "monetization" setting
+        partner = await partner_of(s, chat, user)
+        cid = chat.id
+        prices = _gifts.prices(price_cfg)
+    if not partner:
+        await send(user, "not_in_chat", keyboard=search_cta(user.language))
+        return
+    # Row per visual gift, priced in coins (paid from the sender's wallet).
+    rows = []
+    cat = list(_gifts.CATALOG_ORDER)
+    for i in range(0, len(cat), 3):
+        row = []
+        for sku in cat[i:i + 3]:
+            emoji = _gifts.VISUAL_GIFTS[sku][0]
+            row.append(btn(f"{emoji} {prices.get(sku, 0)}", f"m:gift:{sku}:{partner.id}"))
+        rows.append(row)
+    # 🪙 gifted coins — paid ONLY via real Stars/Toman, never the wallet.
+    rows.append([btn(tr(user.language, "btn_buy_coins_for_chat"), "giftcoins")])
+    rows.append([btn(tr(user.language, "btn_chat_back_panel"), "chat_back")])
+    prices_line = " · ".join(
+        f"{_gifts.VISUAL_GIFTS[sku][0]} {prices.get(sku, 0)}" for sku in cat)
+    await send(user, "gift_title", price=prices_line, coins=100, keyboard=rows,
+               kind="chat", chat_id=cid)
+
+
+async def gift_coin_packages(user: User) -> None:
+    """🪙 خرید سکه برای هم‌چت — real-money packages for the partner."""
     async with session_scope() as s:
         chat = await service.active_chat_for(s, user.id)
         if not chat:
@@ -1460,23 +1663,37 @@ async def start_gift(user: User) -> None:
             return
         store_cfg = await service.get_setting(s, "store")
         cid = chat.id
-    rows = [[btn(
-        {"fa": "🌹☕ هدیه نمایشی با سکه کیف‌پول", "en": "🌹☕ Visual gifts (wallet coins)", "ru": "🌹☕ Виртуальный подарок"}.get(user.language, "🌹 هدیه نمایشی"),
-        "m:visual",
-    )]]
+    rows = []
     for coins in GIFT_COINS:
-        stars = service.coins_price_stars(store_cfg, coins)   # 1 star = 20 coins
-        toman = service.coins_price_toman(store_cfg, coins)   # 500 Toman = 1 coin
+        stars = service.coins_price_stars(store_cfg, coins)
+        toman = service.coins_price_toman(store_cfg, coins)
         label = tr(user.language, "pay_stars", stars=stars, coins=coins) \
             if user.platform == "telegram" else tr(user.language, "pay_bale", toman=toman, coins=coins)
-        rows.append([btn("🎁 " + label, f"gift_{coins}")])
+        rows.append([btn("🪙 " + label, f"gift_{coins}")])
     rows.append([btn(tr(user.language, "btn_chat_back_panel"), "chat_back")])
-    example_coins = 100
-    price = f"⭐ {service.coins_price_stars(store_cfg, example_coins)} استارز" \
-        if user.platform == "telegram" \
-        else f"💳 {service.coins_price_toman(store_cfg, example_coins):,} تومان".replace(",", "٬")
-    await send(user, "gift_title", price=price, coins=example_coins, keyboard=rows,
-               kind="chat", chat_id=cid)
+    await send(user, "gift_coin_title", keyboard=rows, kind="chat", chat_id=cid)
+
+
+async def chat_gift_popup(user: User, chat_id: int, callback_id: str) -> None:
+    """Spec §4/§11: received-gift details as a POPUP/alert — never a panel."""
+    from . import gifts as _gifts
+    adp = adapter(user.platform)
+    if not adp:
+        return
+    text = ""
+    async with session_scope() as s:
+        chat = await s.get(Chat, chat_id)
+        if chat and user.id in (chat.user_a_id, chat.user_b_id):
+            partner = await partner_of(s, chat, user)
+            if partner:
+                text = await _gifts.popup_text(s, viewer=user, owner=partner)
+    if not text:
+        text = tr(user.language, "gift_popup_none")
+    if callback_id:
+        try:
+            await adp.answer_callback(callback_id, text, show_alert=True)
+        except PlatformError:
+            pass
 
 
 # ---- v2.7: coins ran out mid-chat ------------------------------------------
@@ -1573,9 +1790,13 @@ async def send_gift_invoice(user: User, coins: int) -> None:
             await send(user, "not_in_chat", keyboard=search_cta(user.language))
             return
         partner = await partner_of(s, chat, user)
+        from . import gifts as _gifts
+        try:
+            payload = await _gifts.gift_coin_invoice(s, user, partner, coins)
+        except _gifts.GiftError:
+            await send(user, "invalid_input")
+            return
         store_cfg = await service.get_setting(s, "store")
-        amount = service.coins_price_stars(store_cfg, coins) if user.platform == "telegram" else service.coins_price_toman(store_cfg, coins) * 10
-        payload = await orders.create(s, user, coins, amount, recipient=partner)
         await s.commit()
         try:
             if user.platform == "telegram":
@@ -1738,10 +1959,12 @@ async def send_match_card(me: User, other: User, chat_id: int, card: str,
     if not await send_controls(me, chat_id, text=tr(
             me.language, "room_kb_ready" if friend else "chat_kb_ready", name=other.display_name)):
         return False
+    from . import gifts as _gifts
     async with session_scope() as s:
         likes = await service.like_count(s, other.id)
         liked = await service.has_liked(s, me.id, other.id)
-    rows = match_card_rows(me.language, friend, chat_id, likes, liked)
+        gift_count = await _gifts.received_from_count(s, me.id, other.id)
+    rows = match_card_rows(me.language, friend, chat_id, likes, liked, gifts=gift_count)
     scoped = [[{**b, "callback_data": f"c:{chat_id}:" + b["callback_data"]}
                if b["callback_data"].startswith("chat_") else b for b in row] for row in rows]
     try:
@@ -1924,16 +2147,22 @@ async def show_profile(user: User) -> None:
     else:
         bday = tr(lang, "birthday_not_set")
     coins = user.coin_balance
+    from . import emoji_sets as _emos, gifts as _gifts
     async with session_scope() as s:
         u = await s.get(User, user.id)
         coins = u.coin_balance
         likes = await service.like_count(s, user.id)
-    # v2.4 light gamification: stats + level badge inside the profile card
-    stats = tr(lang, "profile_stats", chats=user.total_chats,
-               messages=user.total_messages,
-               level=tr(lang, level_key(user.total_chats)))
-    # v2.11: likes received from chat partners
-    stats += "\n" + tr(lang, "profile_likes_line", count=likes)
+        prof = await s.get(db_profile_model(), user.id)
+        gift_n = await _gifts.received_visual_total(s, user.id)
+        name = _emos.wrap_name(prof, u.display_name)
+    # Spec §24: 🌿 name 🌿 / 🎂 age · gender / 🎞 bio / ✨ 🤍 likes · 🎁 gifts
+    emoji_line = ("🌿 " + name + " 🌿") if (prof and prof.name_emoji) else name
+    header = (
+        f"{emoji_line}\n"
+        f"🎂 {user.age} · {gender}\n"
+        f"🎞 {user.bio or '—'}\n"
+        f"✨ 🤍 {likes} · 🎁 {gift_n}"
+    )
     rows = [
         [btn(tr(lang, "btn_edit_name"), "edit_name"),
          btn(tr(lang, "btn_edit_age"), "edit_age")],
@@ -1941,14 +2170,16 @@ async def show_profile(user: User) -> None:
          btn(tr(lang, "btn_edit_photo"), "edit_photo")],
         [btn(tr(lang, "btn_anon_link"), "anon_link"),
          btn(tr(lang, "btn_direct_msg"), "direct_msg")],
+        [btn(tr(lang, "btn_profile_template"), "pftpl"),
+         btn(tr(lang, "btn_emoji_sets"), "emset")],
+        [btn(tr(lang, "btn_gift_history"), "gifthist")],
+        [btn(tr(lang, "btn_privacy_guide"), "privacy"),
+         btn(tr(lang, "btn_notify_prefs"), "notify")],
         # v2.2 (item 7): language switch lives in the profile submenu now
         [btn(tr(lang, "btn_language"), "language")],
     ]
-    # v2.2 (item 4): the "ثبت تاریخ تولد و دریافت پاداش" option is REMOVED —
-    # the birthdate is collected once during registration.
-    await send(user, "profile_card", name=user.display_name, age=user.age,
-               gender=gender, bio=user.bio or "—", coins=coins,
-               birthday=bday, stats=stats, keyboard=back_kb(lang, rows))
+    await send(user, "profile_card_v3", header=header, birthday=bday,
+               keyboard=back_kb(lang, rows))
     if user.photo_file_id:
         adp = adapter(user.platform)
         if adp:
@@ -1956,6 +2187,223 @@ async def show_profile(user: User) -> None:
                 await adp.send_media(user.platform_user_id, "photo", user.photo_file_id)
             except PlatformError:
                 pass
+
+
+def db_profile_model():
+    from .db import MemberProfile
+    return MemberProfile
+
+
+async def profile_template_preview(user: User) -> None:
+    """Spec §25: live template preview — glass Like/Gift buttons are
+    APPEARANCE ONLY (non-functional) and the copy says so explicitly."""
+    lang = user.language
+    from . import emoji_sets as _emos
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        prof = await s.get(db_profile_model(), user.id)
+        likes = await service.like_count(s, user.id)
+        name = _emos.wrap_name(prof, u.display_name)
+        gender = GENDER_LABEL.get(u.gender or "male", GENDER_LABEL["male"])[lang]
+        gift_n = 0
+        from . import gifts as _gifts
+        gift_n = await _gifts.received_visual_total(s, u.id)
+    header = (
+        f"🌿 {name} 🌿\n"
+        f"🎂 {u.age} · {gender}\n"
+        f"🎞 {u.bio or '—'}\n"
+        f"✨ 🤍 {likes} · 🎁 {gift_n}"
+    )
+    rows = [
+        [btn("❤️ " + tr(lang, "tpl_like"), "noop"),
+         btn("🎁 " + tr(lang, "tpl_gift"), "noop")],
+        [btn(tr(lang, "btn_back"), "back_profile")],
+    ]
+    await send(user, "profile_template_note", header=header,
+               keyboard=kb(*rows))
+
+
+async def gift_history_menu(user: User, direction: str = "received", page: int = 0) -> None:
+    """Spec §9: sent/received gift history, paginated, delivery/refund status."""
+    from . import gifts as _gifts
+    lang = user.language
+    async with session_scope() as s:
+        items, total = await _gifts.history(s, user, direction, page)
+    view = ("🎁 " + tr(lang, "gift_hist_received")) if direction == "received" \
+        else ("📤 " + tr(lang, "gift_hist_sent"))
+    if not items:
+        await send(user, "gift_hist_empty", view=view,
+                   keyboard=kb(*gift_history_rows(user, direction, 0, total)))
+        return
+    lines = []
+    for it in items:
+        status = {"delivered": "✅", "pending": "⏳", "refunded": "↩️",
+                  "failed": "❌"}.get(str(it.get("status")), "•")
+        when_ = it.get("at")
+        when_ = when_.strftime("%Y-%m-%d") if hasattr(when_, "strftime") else str(when_ or "")
+        lines.append(f"{status} {it.get('label', '?')} · {it.get('other', '?')} — {when_}")
+    await send(user, "gift_hist_title", view=view, items="\n".join(lines),
+               keyboard=kb(*gift_history_rows(user, direction, page, total)))
+
+
+def gift_history_rows(user, direction: str, page: int, total: int) -> list:
+    per = 8   # gifts.history default page size
+    rows = []
+    nav = []
+    if page > 0:
+        nav.append(btn(tr(user.language, "btn_prev"), f"ghist:{direction}:{page - 1}"))
+    if (page + 1) * per < total:
+        nav.append(btn(tr(user.language, "btn_next_page"), f"ghist:{direction}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    other = "sent" if direction == "received" else "received"
+    rows.append([btn(("📤 " if other == "sent" else "🎁 ") + tr(
+        user.language, "gift_hist_sent" if other == "sent" else "gift_hist_received"),
+        f"ghist:{other}:0")])
+    rows.append([btn(tr(user.language, "btn_back"), "back_profile")])
+    return rows
+
+
+async def emoji_sets_menu(user: User) -> None:
+    """Spec §26: permanent name-emoji sets (ownership ≠ active selection)."""
+    from . import emoji_sets as _emos
+    lang = user.language
+    async with session_scope() as s:
+        prof = await s.get(db_profile_model(), user.id)
+        active = (prof.name_emoji if prof else "") or ""
+        owned = await _emos.owned_sets(s, user.id)
+        prices = await _emos.price(s, user)
+    rows = []
+    for key, (emoji, fa, en, ru) in _emos.SETS.items():
+        label = f"{emoji} {_emos.set_name(user, key)}"
+        if key == active:
+            label += " ✅"
+        elif key in owned:
+            label += " ✔"
+        else:
+            cost = (f"⭐{prices['amount']}" if prices["currency"] == "XTR"
+                    else f"{prices['amount'] // 10:,} Toman".replace(",", "٬"))
+            label += f" · {cost}"
+        rows.append([btn(label, f"emsetpick:{key}")])
+    if active:
+        rows.append([btn(tr(lang, "btn_emoji_none"), "emsetpick:none")])
+    rows.append([btn(tr(lang, "btn_back"), "back_profile")])
+    await send(user, "emoji_sets_title", keyboard=kb(*rows))
+
+
+async def emoji_set_pick(user: User, key: str) -> None:
+    from . import emoji_sets as _emos
+    if key == "none":
+        async with session_scope() as s:
+            await _emos.select_set(s, user, "")
+        await send(user, "emoji_set_cleared")
+        await show_profile(user)
+        return
+    async with session_scope() as s:
+        owned = await _emos.owned_sets(s, user.id)
+    if key in owned:
+        async with session_scope() as s:
+            await _emos.select_set(s, user, key)
+        await send(user, "emoji_set_selected", emoji=_emos.SETS[key][0])
+        await show_profile(user)
+        return
+    # Purchase with real money (1 Star / 1,000 Toman by default).
+    adp = adapter(user.platform)
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        try:
+            invoice_payload = await _emos.create_order(s, u, key)
+        except _emos.EmojiError:
+            await send(user, "invalid_input")
+            return
+        price = await _emos.price(s, u)
+    if not adp:
+        return
+    try:
+        await adp.send_invoice(user.platform_user_id,
+            title=f"{_emos.set_name(user, key)} 🌿",
+            description=tr(user.language, "emoji_invoice_desc"),
+            payload=invoice_payload, prices=[{"label": _emos.set_name(user, key),
+                                              "amount": price["amount"]}],
+            currency=price["currency"])
+    except PlatformError:
+        log.exception("emoji invoice failed")
+
+
+async def privacy_guide(user: User) -> None:
+    """Spec §27: accurate guide mirroring the ACTUAL data model + the
+    coin-gifts display toggle."""
+    lang = user.language
+    async with session_scope() as s:
+        prof = await s.get(db_profile_model(), user.id)
+        show_coins = prof.show_coin_gifts if prof else True
+    rows = [
+        [btn((tr(lang, "btn_hide_coin_gifts") if show_coins else
+              tr(lang, "btn_show_coin_gifts")),
+             "privacycoins")],
+        [btn(tr(lang, "btn_back"), "back_profile")],
+    ]
+    await send(user, "privacy_guide_text",
+               state=("🟢 " + tr(lang, "privacy_on")) if show_coins
+               else ("🔴 " + tr(lang, "privacy_off")),
+               keyboard=kb(*rows))
+
+
+async def privacy_toggle_coins(user: User) -> None:
+    async with session_scope() as s:
+        prof = await s.get(db_profile_model(), user.id)
+        if prof is None:
+            prof = db_profile_model()(user_id=user.id)
+            s.add(prof)
+            await s.flush()
+        prof.show_coin_gifts = not bool(prof.show_coin_gifts)
+    await privacy_guide(user)
+
+
+async def notify_prefs_menu(user: User) -> None:
+    """Spec §28: four persistent notification preferences."""
+    lang = user.language
+    async with session_scope() as s:
+        prof = await s.get(db_profile_model(), user.id)
+        if prof is None:
+            prof = db_profile_model()(user_id=user.id)
+            s.add(prof)
+            await s.flush()
+        prefs = {"games": prof.notify_games, "friends": prof.notify_friends,
+                 "gifts": prof.notify_gifts, "anon": prof.notify_anon}
+    rows = []
+    labels = {"games": "notify_games", "friends": "notify_friends",
+              "gifts": "notify_gifts", "anon": "notify_anon"}
+    for key, label_key in labels.items():
+        mark = "🟢" if prefs[key] else "🔴"
+        rows.append([btn(f"{mark} {tr(lang, label_key)}", f"notifytog:{key}")])
+    rows.append([btn(tr(lang, "btn_back"), "back_profile")])
+    await send(user, "notify_prefs_title", keyboard=kb(*rows))
+
+
+async def notify_toggle(user: User, key: str) -> None:
+    col = {"games": "notify_games", "friends": "notify_friends",
+           "gifts": "notify_gifts", "anon": "notify_anon"}.get(key)
+    if not col:
+        return
+    async with session_scope() as s:
+        prof = await s.get(db_profile_model(), user.id)
+        if prof is None:
+            prof = db_profile_model()(user_id=user.id)
+            s.add(prof)
+            await s.flush()
+        setattr(prof, col, not bool(getattr(prof, col)))
+    await notify_prefs_menu(user)
+
+
+async def notify_allowed(session, user_id: int, category: str) -> bool:
+    """Delivery gate for optional notifications (spec §28)."""
+    prof = await session.get(db_profile_model(), user_id)
+    if prof is None:
+        return True
+    col = {"games": "notify_games", "friends": "notify_friends",
+           "gifts": "notify_gifts", "anon": "notify_anon"}.get(category)
+    return bool(getattr(prof, col)) if col else True
 
 
 # ------------------------- birthdate registration (v2.2, item 4) ----
@@ -2276,6 +2724,8 @@ async def show_referral(user: User) -> None:
     share_url = (f"https://t.me/share/url?url={tg_l}&text=" if user.platform == "telegram"
                  else f"https://ble.ir/{RUNTIME.get('bale_username', 'kchatbot')}?start=ref_{code}")
     kb_rows = [[{"text": tr(lang, "btn_share_ref"), "url": share_url}]]
+    own = tg_l if user.platform == "telegram" else bale_l
+    kb_rows.extend(copy_link_row(user, own))
     await send(user, "referral_info", tg_link=tg_l, bale_link=bale_l,
                coins=eco["referralRewardPerParty"], top=top_txt, keyboard=kb(*kb_rows))
     # v2.10: link counter (everyone who came / completed signup / rewarded)
@@ -2292,15 +2742,72 @@ async def show_referral(user: User) -> None:
 
 
 async def show_wallet(user: User) -> None:
-    """v2.2: wallet menu — balance + buy-coins entry (payment tickets via /paysupport)."""
+    """Spec §21: unified wallet landing — coins and Toman are kept SEPARATE
+    (they never merge into one balance), both visible on one page."""
     lang = user.language
     async with session_scope() as s:
         u = await s.get(User, user.id)
         coins = u.coin_balance
+        toman = int(u.ref_balance or 0)
     rows = [
         [btn(tr(lang, "btn_store"), "m:coins")],
+        [btn("🪙 " + tr(lang, "btn_wallet_history"), "wallet_hist")],
+        [btn("💵 " + tr(lang, "btn_ref_toman"), "rw:balance"),
+         btn("📈 " + tr(lang, "btn_myref"), "referral")],
+        [btn("💳 " + tr(lang, "btn_payments"), "wallet_pay")],
     ]
-    await send(user, "wallet_title", coins=coins, keyboard=back_kb(lang, rows))
+    await send(user, "wallet_title_v2", coins=coins, toman=toman,
+               keyboard=back_kb(lang, rows))
+
+
+async def wallet_history(user: User, page: int = 0) -> None:
+    """Coin transaction history (recent entries, newest first)."""
+    from .db import CoinTransaction
+    lang = user.language
+    per = 8
+    async with session_scope() as s:
+        rows = list((await s.execute(select(CoinTransaction)
+            .where(CoinTransaction.user_id == user.id)
+            .order_by(CoinTransaction.id.desc()).offset(page * per).limit(per))).scalars())
+    if not rows:
+        await send(user, "wallet_hist_empty",
+                   keyboard=back_kb(lang, [[btn(tr(lang, "btn_back_wallet"), "wallet")]]))
+        return
+    lines = []
+    for t in rows:
+        sign = "+" if t.amount >= 0 else "−"
+        lines.append(f"{sign}{abs(t.amount)} 🪙 — {t.reason or t.type}")
+    more = []
+    if len(rows) == per:
+        more.append(btn(tr(lang, "btn_next_page"), f"whist_{page + 1}"))
+    if page:
+        more.append(btn(tr(lang, "btn_prev"), f"whist_{max(0, page - 1)}"))
+    more.append(btn(tr(lang, "btn_back_wallet"), "wallet"))
+    await send(user, "wallet_hist_title", items="\n".join(lines),
+               keyboard=back_kb(lang, [more] if more else None))
+
+
+async def wallet_payments(user: User, page: int = 0) -> None:
+    """Payment details (spec §21): real-money Payments, currencies separate."""
+    from .db import Payment
+    lang = user.language
+    per = 6
+    async with session_scope() as s:
+        rows = list((await s.execute(select(Payment)
+            .where(Payment.user_id == user.id, Payment.status == "succeeded")
+            .order_by(Payment.id.desc()).offset(page * per).limit(per))).scalars())
+    if not rows:
+        await send(user, "payments_empty",
+                   keyboard=back_kb(lang, [[btn(tr(lang, "btn_back_wallet"), "wallet")]]))
+        return
+    lines = []
+    for pay in rows:
+        money = (f"{pay.amount:,} Toman".replace(",", "٬") if pay.currency == "IRR"
+                 else f"⭐ {pay.amount} Stars")
+        lines.append(f"{pay.package_id} — {money}")
+    rows_kb = [[btn(tr(lang, "btn_back_wallet"), "wallet")]]
+    await send(user, "payments_title", items="\n".join(lines),
+               keyboard=back_kb(lang, rows_kb))
 
 
 async def show_store(user: User) -> None:
@@ -2812,6 +3319,11 @@ async def handle_message(platform: str, msg: dict) -> None:
             await s.commit()
             await deliver_direct_message(user, state.get("target"), text)
             return
+        if step == "fr_search":
+            user.state = None
+            await s.commit()
+            await show_friends(user, 0, text.strip()[:64])
+            return
         if step == "friend_msg":
             # v2.4: anonymous DM to a saved friend — same moderation rules
             ok, reason = await service.check_message(s, text)
@@ -2822,6 +3334,23 @@ async def handle_message(platform: str, msg: dict) -> None:
                 return
             await s.commit()
             await deliver_friend_message(user, state.get("target"), text)
+            return
+        if step == "game_guess":
+            # 🤔 حدس بزن: guess input goes to the games engine (spec §14)
+            from . import social_games as _sg
+            gid = int(state.get("gid") or 0)
+            user.state = None
+            await s.commit()
+            try:
+                result = await _sg.submit_guess(user.id, gid, text)
+            except _sg.GameError as exc:
+                await send(user, "error_generic")
+                return
+            outcome = result.get("outcome")
+            if outcome == "correct":
+                await send(user, "guess_correct_word", word=text.strip())
+            elif outcome == "wrong":
+                await send(user, "guess_wrong_word")
             return
         if step == "appeal":
             from .db import Appeal, Ban
@@ -3318,6 +3847,8 @@ async def handle_callback(platform: str, query: dict) -> None:
             user.gender = data[4:]
             after = (user.state or {}).get("after_reg")
             user.state = None
+            from . import friends_v2 as _fv2
+            await _fv2.apply_pending_referral(s, user)
             eco = await service.get_setting(s, "economy")
             if not user.registration_rewarded:
                 user.registration_rewarded = True
@@ -3330,6 +3861,14 @@ async def handle_callback(platform: str, query: dict) -> None:
                 await s.commit()
                 from . import game_hub
                 await game_hub.join(user, str(after["game"]))
+                return
+            if after and isinstance(after, dict) and after.get("friend"):
+                # Spec §18: friend-link referral context resolves AFTER signup.
+                await s.commit()
+                await send(user, "friend_invite_open",
+                           keyboard=kb([btn(tr(user.language, "btn_accept_friendship"),
+                                            f"frok_{after['friend']}", "success"),
+                                        btn(tr(user.language, "btn_back"), "back_home")]))
                 return
             if after and isinstance(after, dict) and after.get("anon"):
                 # v2.4: user came through an anonymous link — finish their
@@ -3634,9 +4173,17 @@ async def handle_callback(platform: str, query: dict) -> None:
         # chat already ended (old panel not editable, restart, …) must explain
         # itself instead of silently doing something else (e.g. «next» used to
         # re-queue the user into the search).
-        if data in ("chat_next", "chat_block", "chat_report", "chat_gift",
+        if data.startswith("giftinfo:"):
+            # Spec §4: gift counter opens a POPUP, never a separate panel.
+            parts = data.split(":")
+            if parts[1].isdigit():
+                await s.commit()
+                await chat_gift_popup(user, int(parts[1]), query.get("id"))
+            return
+        if data in ("chat_next", "chat_end", "chat_block", "chat_report", "chat_gift",
                     "chat_addfriend", "chat_icebreaker", "chat_wyr", "chat_compat",
-                    "chat_partner", "chat_safety", "chat_tools", "chat_more"):
+                    "chat_partner", "chat_safety", "chat_tools", "chat_more",
+                    "endok", "nextok", "cancelop", "giftcoins"):
             chat_now = await service.active_chat_for(s, user.id)
             if not chat_now:
                 await s.commit()
@@ -3672,12 +4219,40 @@ async def handle_callback(platform: str, query: dict) -> None:
                                                        friend=(chat_now.kind or "anon") == "friend"))
             return
         if data == "chat_next":
+            # Spec §5: confirm first, bound to the exact chat id.  Friend
+            # rooms never get a next-user action (§13): a ⏭ press there is
+            # treated as ending the room (with the same confirmation).
+            chat_now = await service.active_chat_for(s, user.id)
+            friend_room = (chat_now.kind or "anon") == "friend"
+            await s.commit()
+            if friend_room:
+                await confirm_end(user, chat_now.id)
+            else:
+                await confirm_next(user, chat_now.id)
+            return
+        if data == "chat_end":
+            # Spec §5: confirm first, bound to the exact chat id.
+            chat_now = await service.active_chat_for(s, user.id)
+            await s.commit()
+            await confirm_end(user, chat_now.id)
+            return
+        if data == "endok":
+            await s.commit()
+            await do_stop(user)
+            return
+        if data == "nextok":
             await s.commit()
             await do_next(user)
             return
-        if data == "chat_end":
+        if data == "cancelop":
+            chat_now = await service.active_chat_for(s, user.id)
             await s.commit()
-            await do_stop(user)
+            if chat_now:
+                await send_controls(user, chat_now.id, key="chat_controls_hint")
+            return
+        if data == "giftcoins":
+            await s.commit()
+            await gift_coin_packages(user)
             return
         if data == "chat_block":
             await s.commit()
@@ -3700,17 +4275,113 @@ async def handle_callback(platform: str, query: dict) -> None:
             await s.commit()
             await friend_message_flow(user, int(data[5:]))
             return
-        if data.startswith("frdel_"):
-            fid = int(data[6:])
-            f = (await s.execute(select(Friend).where(
-                Friend.user_id == user.id, Friend.friend_id == fid))).scalar_one_or_none()
-            if f:
-                await s.delete(f)
-            p = await s.get(User, fid)
-            name = p.display_name if p else "?"
+        if data.startswith("frok_"):
+            # Spec §16: the ONLY action that creates a friendship from a link.
+            from . import friends_v2 as _fv2
             await s.commit()
-            await send(user, "friend_removed", name=name)
+            result = await _fv2.accept_invite(user, data[5:])
+            if result == "added":
+                await send(user, "friend_added_via_link")
+            elif result == "already":
+                await send(user, "friend_already")
+            else:
+                await send(user, "link_expired")
             await show_friends(user)
+            return
+        if data.startswith("frtap_"):
+            await s.commit()
+            await friend_menu_flow(user, int(data[6:]))
+            return
+        if data.startswith("frdelask_"):
+            await s.commit()
+            await friend_remove_confirm(user, int(data[9:]))
+            return
+        if data.startswith("frdelok_"):
+            await s.commit()
+            await friend_remove(user, int(data[8:]))
+            return
+        if data.startswith("frdel_"):
+            # v3: removal is confirmed first (spec §15); the old one-press
+            # delete now opens the confirmation instead of destroying data.
+            await s.commit()
+            await friend_remove_confirm(user, int(data[6:]))
+            return
+        if data.startswith("frplay_"):
+            await s.commit()
+            await friend_play_menu(user, int(data[7:]))
+            return
+        if data == "fradd":
+            await s.commit()
+            await friend_link_flow(user)
+            return
+        if data == "gifthist":
+            await s.commit()
+            await gift_history_menu(user, "received", 0)
+            return
+        if data.startswith("ghist:"):
+            parts = data.split(":")
+            await s.commit()
+            await gift_history_menu(user, parts[1], max(0, int(parts[2])))
+            return
+        if data == "pftpl":
+            await s.commit()
+            await profile_template_preview(user)
+            return
+        if data == "emset":
+            await s.commit()
+            await emoji_sets_menu(user)
+            return
+        if data.startswith("emsetpick:"):
+            await s.commit()
+            await emoji_set_pick(user, data.split(":", 1)[1])
+            return
+        if data == "privacy":
+            await s.commit()
+            await privacy_guide(user)
+            return
+        if data == "privacycoins":
+            await s.commit()
+            await privacy_toggle_coins(user)
+            return
+        if data == "notify":
+            await s.commit()
+            await notify_prefs_menu(user)
+            return
+        if data.startswith("notifytog:"):
+            await s.commit()
+            await notify_toggle(user, data.split(":", 1)[1])
+            return
+        if data in ("wallet", "back_profile"):
+            await s.commit()
+            if data == "wallet":
+                await show_wallet(user)
+            else:
+                await show_profile(user)
+            return
+        if data == "wallet_hist":
+            await s.commit()
+            await wallet_history(user, 0)
+            return
+        if data.startswith("whist_"):
+            await s.commit()
+            await wallet_history(user, max(0, int(data[6:])))
+            return
+        if data == "wallet_pay":
+            await s.commit()
+            await wallet_payments(user, 0)
+            return
+        if data == "noop":
+            # Non-functional template-preview button (spec §25) — explain it.
+            if query.get("id"):
+                try:
+                    await adp.answer_callback(query["id"],
+                        tr(user.language, "tpl_nonfunctional"), show_alert=True)
+                except PlatformError:
+                    pass
+            return
+        if data == "frsearch":
+            await s.commit()
+            await friend_search_flow(user)
             return
         # admin callbacks
         from .bot_admin import admin_callback, admin_inline_action
