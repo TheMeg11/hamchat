@@ -295,7 +295,19 @@ class BaseAdapter:
         return await self.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
     async def answer_callback(self, callback_query_id: str, text: str = "",
-                              alert: bool = False) -> Any:
+                              alert: bool = False,
+                              show_alert: Optional[bool] = None) -> Any:
+        """Answer a button press.
+
+        v2.15 incident fix: ``show_alert`` is accepted as a Telegram-style
+        alias of ``alert``. A caller using the Bot API field name used to raise
+        ``TypeError: ... unexpected keyword argument 'show_alert'`` *after* the
+        update was claimed, which — with per-actor inbox ordering + exponential
+        retry backoff — froze every later message/button of that user for
+        minutes (the «hangs, then suddenly works» report).
+        """
+        if show_alert is not None:
+            alert = bool(show_alert)
         payload = {"callback_query_id": callback_query_id}
         if text:
             payload["text"] = text[:200]
@@ -550,6 +562,21 @@ class BaleAdapter(BaseAdapter):
     # Staying at the documented cap avoids 429 storms on large broadcasts.
     rate_per_sec: float = 18.0        # documented 20/s ceiling, kept under it
     chat_burst: int = 2               # Bale floods sooner than Telegram per chat
+    # v2.16: docs.bale.ai documents `style` on KeyboardButton AND
+    # InlineKeyboardButton with the SAME values as Telegram (primary /
+    # success / danger); older Bale clients ignore the field. Buttons are
+    # therefore coloured in Bale exactly as in Telegram.
+    supports_button_colors = True
+
+    def _markup(self, keyboard) -> Optional[dict]:
+        """Coloured buttons for Bale, but WITHOUT the Telegram-only reply-
+        keyboard extras (is_persistent / input_field_placeholder) that
+        build_markup gates behind the colours flag — Bale documents neither."""
+        markup = super()._markup(keyboard)
+        if isinstance(markup, dict) and "keyboard" in markup:
+            markup.pop("is_persistent", None)
+            markup.pop("input_field_placeholder", None)
+        return markup
 
     def __init__(self, token: str, provider_token: str = ""):
         super().__init__(token)

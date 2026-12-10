@@ -250,7 +250,7 @@ async def popup_text(session, viewer, owner) -> str:
         total = await received_coin_total(session, owner.id)
         num = _fa_num(total) if lang == "fa" else str(total)
         coin_line = {
-            "fa": f"🪙 این کاربر {num} سکه کادو دریافت کرده است.",
+            "fa": f"🪙 این همچت {num} سکه کادو دریافت کرده است.",
             "en": f"🪙 This user has received {num} gifted coins.",
             "ru": f"🪙 Этот пользователь получил {num} подаренных монет.",
         }[lang]
@@ -273,6 +273,37 @@ async def popup_text(session, viewer, owner) -> str:
         lines[0] = lines[0][:max(0, keep)]
         text = "\n".join(lines)
     return text
+
+
+async def gift_list_text(session, viewer, owner) -> str:
+    """v2.16: the 🎁 counter's LIST view — one row per gift type
+    («هر نوع کادو در یک سطر»), instead of the compact popup summary."""
+    counts = await received_visual_counts(session, owner.id)
+    lang = viewer.language
+    if not counts:
+        return {"fa": "🎁 هنوز هدیه‌ای دریافت نکرده.",
+                "en": "🎁 No gifts received yet.",
+                "ru": "🎁 Подарков пока нет."}[lang]
+    header = {"fa": "🎁 کادوهای دریافتی:",
+              "en": "🎁 Received gifts:",
+              "ru": "🎁 Полученные подарки:"}[lang]
+    lines = [header]
+    for sku in CATALOG_ORDER:
+        n = counts.get(sku)
+        if not n:
+            continue
+        emoji, fa, en, ru = VISUAL_GIFTS[sku]
+        noun = {"fa": fa, "en": en, "ru": ru}[lang]
+        num = _fa_num(n) if lang == "fa" else str(n)
+        lines.append(f"{emoji} ×{num} {noun}")
+    profile = await session.get(db.MemberProfile, owner.id)
+    if profile is None or profile.show_coin_gifts:
+        total = await received_coin_total(session, owner.id)
+        num = _fa_num(total) if lang == "fa" else str(total)
+        lines.append({"fa": f"🪙 {num} سکه",
+                      "en": f"🪙 {num} coins",
+                      "ru": f"🪙 {num} монет"}[lang])
+    return "\n".join(lines)
 
 
 async def history(session, user, direction: str, page: int = 0,
@@ -302,7 +333,7 @@ async def history(session, user, direction: str, page: int = 0,
             "label": (gift_name(user, e.sku) if e.sku in VISUAL_GIFTS
                       else {"fa": "🪙 سکه کادو", "en": "🪙 Gifted coins",
                             "ru": "🪙 Подаренные монеты"}[user.language]),
-            "other": names.get(other_id, {"fa": "کاربر حذف‌شده", "en": "Deleted user",
+            "other": names.get(other_id, {"fa": "همچت حذف‌شده", "en": "Deleted user",
                                           "ru": "Удалённый пользователь"}[user.language]),
             "coins": e.coins,
             "paid_amount": e.paid_amount,

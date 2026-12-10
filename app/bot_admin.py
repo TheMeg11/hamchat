@@ -173,56 +173,56 @@ async def _menu(user: User, role: str, note: str = "") -> None:
     """Categorized root menu. The three operational shortcuts (stats / instant
     backup / maintenance) stay on the root for one-tap access."""
     perms = await _perms(role)
-    rows = [[btn("📊 آمار کلی", "adm_stats")]]
+    # v2.16: flat cell list packed TWO buttons per row (odd leftovers keep a
+    # single-button row) — «دکمه‌های پنل سوپر ادمین دوتایی در هر ردیف».
+    cells = [btn("📊 آمار کلی", "adm_stats")]
     if "users.view" in perms:
-        rows.append([btn("👥 کاربران", "adm_users"),
-                     btn("🔎 جستجوی کاربر", "adm_finduser")])
-        rows.append([btn("🔗 دعوت‌ها", "adm_referrals"),
-                     btn("💳 پرداخت‌ها", "adm_payments")])
+        cells += [btn("👥 کاربران", "adm_users"),
+                  btn("🔎 جستجوی کاربر", "adm_finduser"),
+                  btn("🔗 دعوت‌ها", "adm_referrals"),
+                  btn("💳 پرداخت‌ها", "adm_payments")]
     if "reports.view" in perms or "bans.manage" in perms or "appeals.review" in perms:
-        rows.append([btn("🚩 گزارش‌ها", "adm_reports"),
-                     btn("⛔ مسدودی‌ها", "adm_bans")])
+        cells += [btn("🚩 گزارش‌ها", "adm_reports"),
+                  btn("⛔ مسدودی‌ها", "adm_bans")]
     if "appeals.review" in perms or "bans.manage" in perms:
-        rows.append([btn("📩 اعتراض‌ها", "adm_appeals")])
+        cells.append(btn("📩 اعتراض‌ها", "adm_appeals"))
     if "moderation.manage" in perms:
-        rows.append([btn("🧹 فیلتر و واژه‌نامه", "admmod")])
+        cells.append(btn("🧹 فیلتر و واژه‌نامه", "admmod"))
     if "media.configure" in perms:
-        rows.append([btn("📎 نوع رسانه‌ها", "admmedia")])
+        cells.append(btn("📎 نوع رسانه‌ها", "admmedia"))
     if "support.view" in perms:
-        rows.append([btn("💬 تیکت‌های پشتیبانی", "adm_tickets")])
+        cells.append(btn("💬 تیکت‌های پشتیبانی", "adm_tickets"))
     if "economy.view" in perms:
-        rows.append([btn("💰 تنظیمات اقتصادی", "adm_eco")])
+        cells.append(btn("💰 تنظیمات اقتصادی", "adm_eco"))
     if "store.manage" in perms:
-        rows.append([btn("🛒 قیمت‌های فروشگاه", "adm_store")])
+        cells.append(btn("🛒 قیمت‌های فروشگاه", "adm_store"))
     if "broadcast.send" in perms:
-        rows.append([btn("📢 پیام همگانی", "adm_bcast"),
-                     btn("📋 کمپین‌ها", "admbcasts")])
+        cells += [btn("📢 پیام همگانی", "adm_bcast"),
+                  btn("📋 کمپین‌ها", "admbcasts")]
     if "backups.view" in perms:
-        rows.append([btn("🔐 پشتیبان‌گیری", "adm_backup")])
+        cells.append(btn("🔐 پشتیبان‌گیری", "adm_backup"))
     if role == "owner":
-        rows.append([btn("♻️ بازیابی از فایل", "adm_restore")])
+        cells.append(btn("♻️ بازیابی از فایل", "adm_restore"))
     if "settings.manage" in perms or "matching.configure" in perms or "privacy.manage" in perms:
-        rows.append([btn("⚙️ تنظیمات", "adm_settings")])
+        cells.append(btn("⚙️ تنظیمات", "adm_settings"))
     if "platforms.manage" in perms:
-        rows.append([btn("🖥 پلتفرم‌ها", "adm_platforms")])
+        cells.append(btn("🖥 پلتفرم‌ها", "adm_platforms"))
     if "audit.view" in perms:
-        rows.append([btn("🧾 لاگ عملیات", "adm_logs")])
+        cells.append(btn("🧾 لاگ عملیات", "adm_logs"))
     if "monitoring.view" in perms:
-        rows.append([btn("📈 مانیتورینگ", "adm_monitor")])
+        cells.append(btn("📈 مانیتورینگ", "adm_monitor"))
     if role == "owner":
-        rows.append([btn("👥 مدیران", "adm_admins")])
+        cells.append(btn("👥 مدیران", "adm_admins"))
     # one-tap operations
-    ops = []
     if "backups.create" in perms:
-        ops.append(btn("⚡ بکاپ فوری", "adm_backup_now"))
+        cells.append(btn("⚡ بکاپ فوری", "adm_backup_now"))
     if "settings.manage" in perms:
         async with session_scope() as s:
             cfg = await service.get_setting(s, "app")
         on = cfg.get("maintenanceMode", False)
-        ops.append(btn(f"🔧 تعمیر: {'🟢 روشن' if on else '🔴 خاموش'}", "adm_maint"))
-    if ops:
-        rows.append(ops)
-    rows.append([btn("🏠 بازگشت به منوی اصلی", "back_home")])
+        cells.append(btn(f"🔧 تعمیر: {'🟢 روشن' if on else '🔴 خاموش'}", "adm_maint"))
+    cells.append(btn("🏠 بازگشت به منوی اصلی", "back_home"))
+    rows = [cells[i:i + 2] for i in range(0, len(cells), 2)]
     head = "🛡 پنل مدیریت هم‌چت\n👤 نقش شما: " + ROLE_LABEL.get(role, role)
     if note:
         head = note + "\n\n" + head

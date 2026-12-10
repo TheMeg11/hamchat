@@ -18,6 +18,16 @@ from .config import settings, RUNTIME
 log = logging.getLogger("kanar.inbox")
 _wakeups = {}
 
+# v2.15 incident fix: exceptions a retry can NEVER fix (programming errors).
+# Previously every failure — including a TypeError — was re-queued with an
+# exponential backoff (up to 300s, 8 attempts), and because the claim rule
+# «no older open row of the same actor» holds, that one broken row blocked
+# ALL of that user's later messages and button presses for minutes: the
+# buttons spun, nothing arrived, then everything «suddenly» worked. Such rows
+# now fail immediately so the actor's stream keeps flowing.
+NON_RETRYABLE = (TypeError, AttributeError, KeyError, NameError, IndexError,
+                 ImportError, ModuleNotFoundError, SyntaxError, AssertionError)
+
 def wakeup(partition):
     return _wakeups.setdefault(partition, asyncio.Event())
 
@@ -137,12 +147,17 @@ async def process_one(partition=None):
         raise  # lease makes an unfinished item retryable after restart
     except Exception as exc:
         log.exception("update failed: inbox=%s attempt=%s", rid, attempts)
+        permanent = isinstance(exc, NON_RETRYABLE)
         async with db.session_scope() as s:
             row = await s.get(db.UpdateInbox, rid)
             if row:
-                row.status = "failed" if attempts >= settings.update_max_attempts else "queued"
+                # fail-fast for programming errors: never park the actor in a
+                # minutes-long backoff that would stall their whole stream.
+                row.status = ("failed" if permanent or attempts >= settings.update_max_attempts
+                              else "queued")
                 row.error = type(exc).__name__[:64]  # no tokens/content in error field
-                row.available_at = db.utcnow() + timedelta(seconds=min(2**attempts, 300))
+                row.available_at = db.utcnow() + timedelta(
+                    seconds=0 if permanent else min(2 ** attempts, 60))
                 if row.status == "failed":
                     s.add(db.AdminNotification(title="خطای پردازش پیام", body=f"Inbox #{rid}: {row.error}", severity="critical", route="/"))
     finally:

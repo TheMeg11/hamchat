@@ -30,6 +30,7 @@ TEXT_ENTRY_STEPS = frozenset({
     "anon_msg", "anon_reply", "direct_msg_target", "direct_msg_text",
     "friend_msg", "appeal", "birth_year", "birth_month", "birth_day",
     "ref_wd_dest", "ref_wd_name", "game_guess", "fr_search",
+    "find_target", "gift_note",
 })
 CANCEL_WORDS = frozenset({"لغو", "cancel", "/cancel"})
 
@@ -47,7 +48,7 @@ CANCEL_WORDS = frozenset({"لغو", "cancel", "/cancel"})
 CHAT_NUMERIC_STEPS = frozenset({"custom_coins", "edit_age"})
 CHAT_TEXT_STEPS = frozenset({"bio", "edit_name", "anon_msg", "anon_reply",
                              "direct_msg_target", "direct_msg_text", "friend_msg",
-                             "game_guess"})
+                             "game_guess", "find_target", "gift_note"})
 _PROMO_TOKEN = __import__("re").compile(r"^[A-Za-z0-9_\-]{3,32}$")
 _ANY_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -283,7 +284,8 @@ def ended_cta(lang: str, chat_id: int):
 
 def search_cta(lang: str):
     """Inline CTA attached to 'not in chat' style messages."""
-    return kb([btn(tr(lang, "btn_search"), "search")])
+    return kb([btn(tr(lang, "btn_search"), "search")],
+              [btn(tr(lang, "btn_find_hamchat"), "find_hamchat")])
 
 
 async def main_menu(user: User) -> None:
@@ -329,6 +331,7 @@ def home_more_rows(lang: str):
         [btn(tr(lang, "btn_coins"), "wallet"), btn(tr(lang, "btn_help"), "help")],
         [btn(tr(lang, "btn_anon_link"), "anon_link")],
         [btn(tr(lang, "btn_direct_msg"), "direct_msg")],
+        [btn(tr(lang, "btn_find_hamchat"), "find_hamchat")],
         [btn(tr(lang, "btn_language"), "language")],
         [btn(tr(lang, "btn_back"), "back_home")],
     )
@@ -512,6 +515,45 @@ async def add_friend_flow(user: User) -> None:
     await send_controls(user, cid, text=tr(user.language, "friend_added", name=name))
 
 
+async def add_friend_confirm(user: User) -> None:
+    """v2.16: the add-to-friends button ASKS first —
+    «آیا مطمئنی میخوای همچت name رو به دوستانت اضافه کنی؟» with بله/خیر.
+    بله saves the friend (add_friend_flow), خیر just closes the dialog."""
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        chat = await service.active_chat_for(s, u.id)
+        if not chat:
+            await send(u, "not_in_chat", keyboard=search_cta(u.language))
+            return
+        partner = await partner_of(s, chat, u)
+        if not partner or partner.id == u.id:
+            await send(u, "invalid_input")
+            return
+        name = partner.display_name
+        lang = u.language
+        cid = chat.id
+    rows = kb([btn(tr(lang, "btn_friend_yes"), "addfriend_yes", "success"),
+               btn(tr(lang, "btn_friend_no"), "addfriend_no")])
+    await send_controls(user, cid, text=tr(lang, "addfriend_confirm_ask", name=name),
+                        keyboard=rows)
+
+
+async def _close_confirm_dialog(platform: str, query: dict) -> None:
+    """Strip the بله/خیر buttons of a confirm message (its text stays)."""
+    msg = query.get("message") or {}
+    mid = msg.get("message_id")
+    cid = (msg.get("chat") or {}).get("id")
+    if not mid or not cid:
+        return
+    adp = adapter(platform)
+    if not adp:
+        return
+    try:
+        await adp.edit_reply_markup(cid, mid, keyboard=None)
+    except PlatformError:
+        pass  # already edited / too old — the dialog is cosmetic
+
+
 async def friend_message_flow(user: User, friend_id: int) -> None:
     """Ask the message text for an anonymous DM to a saved friend."""
     async with session_scope() as s:
@@ -535,13 +577,14 @@ async def deliver_friend_message(user: User, target_id: Optional[int], text: str
 def chat_controls(lang: str, friend: bool = False):
     """«☰ امکانات بیشتر» glass panel of an active chat (v2.11).
 
-    The always-needed actions (next / end / games / partner card / report)
+    The always-needed actions (next / games / partner card / report)
     moved to the normal keyboard at the bottom of the screen, so this coloured
     panel only holds the extras:
     Row 1: Icebreaker topic | Would-you-rather dilemma
     Row 2: 💞 Compatibility test | Gift to partner
     Row 3: Add to friends | Coins & quick perks
-    Row 4: back to the chat
+    Row 4: 🚪 end the chat (v2.16: moved here — the bottom keyboard now
+          offers «افزودن به لیست دوستان» in its place)
 
     v2.9 friend rooms have no coin tools (everything is free there) and keep
     report/block here because their normal keyboard has no safety button.
@@ -561,12 +604,14 @@ def chat_controls(lang: str, friend: bool = False):
          btn(tr(lang, "btn_gift"), "chat_gift")],
         [btn(tr(lang, "btn_add_partner_friend"), "chat_addfriend"),
          btn(tr(lang, "btn_chat_tools"), "chat_tools")],
+        [btn(tr(lang, "btn_end"), "chat_end", "danger")],
     )
 
 
 def gift_count_button(lang: str, chat_id: int, gifts: int = 0) -> dict:
-    """Per-conversation received-gift counter (§4) — tap opens a popup."""
-    return {"text": f"🎁 {gifts}", "callback_data": f"giftinfo:{chat_id}"}
+    """Per-conversation received-gift counter (§4) — tap opens the LIST
+    (v2.16): one row per gift type instead of the old popup."""
+    return {"text": f"🎁 {gifts}", "callback_data": f"giftlist:{chat_id}"}
 
 
 def match_card_rows(lang: str, friend: bool, chat_id: int, likes: int, liked: bool,
@@ -1608,6 +1653,62 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
     await send(sender, "direct_msg_neutral")
 
 
+# --------------------------------------------- find a hamchat (v2.15) ----
+async def resolve_member(text: str, viewer: User) -> Optional[User]:
+    """Resolve @username / numeric ID / public id to an ACTIVE bot member.
+
+    Usernames are matched case-insensitively; when the same username exists on
+    both platforms the viewer's own platform wins (never raises on ambiguity).
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    async with session_scope() as s:
+        if raw.startswith("@"):
+            uname = raw[1:].strip().lstrip("@")
+            if not uname:
+                return None
+            rows = list((await s.execute(select(User).where(
+                func.lower(User.username) == uname.lower()))).scalars())
+        elif raw.isdigit():
+            rows = list((await s.execute(select(User).where(
+                (User.platform_user_id == raw) | (User.public_id == raw.upper())
+            ))).scalars())
+        else:
+            return None
+        rows = [u for u in rows if u.status == "active"]
+        if not rows:
+            return None
+        same = [u for u in rows if u.platform == viewer.platform]
+        return same[0] if same else rows[0]
+
+
+async def find_hamchat_flow(user: User, text: str) -> None:
+    """🔍 «پیدا کردن همچت» — resolve a @username and offer gift | anonymous DM."""
+    from .limits import message_limiter
+    if not message_limiter.allow(f"find:{user.id}", 12, 60):
+        await send(user, "find_hamchat_rate", keyboard=back_kb(user.language))
+        return
+    target = await resolve_member(text, user)
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        u.state = None
+    if target is None:
+        await send(user, "find_hamchat_miss", keyboard=back_kb(user.language))
+        return
+    if target.id == user.id:
+        await send(user, "find_hamchat_self", keyboard=back_kb(user.language))
+        return
+    username = "@" + target.username if target.username else f"🆔 {target.platform_user_id}"
+    await send(user, "find_hamchat_found", name=target.display_name[:30],
+               username=username, keyboard=kb(
+                   [btn(tr(user.language, "btn_gift_to_hamchat"),
+                        f"m:giftcat:{target.id}")],
+                   [btn(tr(user.language, "btn_anon_to_hamchat"),
+                        f"findmsg:{target.id}")],
+                   [btn(tr(user.language, "btn_back"), "back_home")]))
+
+
 # ------------------------------------------- account linking: REMOVED in v2.1 ----
 # The "link Telegram/Bale accounts" feature was removed from the user UI.
 # Deep-links /start lnk_XXX are still answered politely for old links.
@@ -1691,11 +1792,39 @@ async def chat_gift_popup(user: User, chat_id: int, callback_id: str) -> None:
                 text = await _gifts.popup_text(s, viewer=user, owner=partner)
     if not text:
         text = tr(user.language, "gift_popup_none")
+    if len(text) > 200:
+        # answerCallbackQuery alerts are capped at 200 chars — cut on a line
+        # boundary instead of mid-word.
+        cut = text.rfind("\n", 0, 196)
+        text = (text[:cut] if cut > 40 else text[:196]) + "\n…"
     if callback_id:
         try:
-            await adp.answer_callback(callback_id, text, show_alert=True)
+            await adp.answer_callback(callback_id, text, alert=True)
         except PlatformError:
             pass
+
+
+async def chat_gift_list(user: User, chat_id: int) -> None:
+    """v2.16: the 🎁 counter opens a LIST — every received gift type on its
+    own row («هر نوع کادو در یک سطر») — as a normal message, not a popup."""
+    from . import gifts as _gifts
+    adp = adapter(user.platform)
+    if not adp:
+        return
+    text = None
+    async with session_scope() as s:
+        chat = await s.get(Chat, chat_id)
+        if chat and user.id in (chat.user_a_id, chat.user_b_id):
+            partner = await partner_of(s, chat, user)
+            if partner:
+                text = await _gifts.gift_list_text(s, viewer=user, owner=partner)
+    if not text:
+        text = tr(user.language, "gift_popup_none")
+    try:
+        from . import panels
+        await panels.send(adp, user.platform, user.platform_user_id, text, kind="panel")
+    except PlatformError:
+        log.warning("gift list send failed to %s", user.public_id)
 
 
 # ---- v2.7: coins ran out mid-chat ------------------------------------------
@@ -1780,6 +1909,62 @@ async def on_coin_events(events: dict) -> None:
 
 if on_coin_events not in service.COIN_LISTENERS:
     service.COIN_LISTENERS.append(on_coin_events)
+
+
+# ---- v2.16: «سکه هات به n تا رسید» toast after EVERY deduction --------------
+# Telegram and Bale have no real toast/notification API, so the notice is a
+# plain message that deletes itself COIN_TOAST_TTL seconds later.  It fires on
+# every wallet decrease — including the muted per-message cost (v2.16 request:
+# «نوتیفیکشن برای هر کسر») — via service.DEBIT_LISTENERS, which (unlike
+# COIN_LISTENERS) never cares about chat state or coin_watch_mute.
+COIN_TOAST_TTL = 2.0
+
+
+async def _coin_toast(user_id: int, after: int) -> None:
+    async with session_scope() as s:
+        user = await s.get(User, user_id)
+        if user is None:
+            return
+        lang = user.language
+        platform = user.platform
+        pid = user.platform_user_id
+    adp = adapter(platform)
+    if not adp:
+        return
+    try:
+        res = await adp.send_message(pid, tr(lang, "coin_toast", n=after), keyboard=None)
+    except Exception:  # cosmetic — a toast must never break the wallet path
+        log.debug("coin toast send failed for user %s", user_id, exc_info=True)
+        return
+    mid = (res or {}).get("message_id")
+    if not mid:
+        return
+    loop = asyncio.get_running_loop()
+
+    async def _expire() -> None:
+        try:
+            await adp.delete_message(pid, mid)
+        except Exception:
+            pass  # already gone / blocked bot / loop shutting down
+
+    # call_later (not a tracked task): when the loop closes first — tests,
+    # shutdown — the handle is simply dropped, no pending-task warnings.
+    loop.call_later(COIN_TOAST_TTL, lambda: loop.create_task(_expire()))
+
+
+async def on_coin_debits(events: dict) -> None:
+    """service.DEBIT_LISTENERS hook — the balance toast after each deduction."""
+    for uid, (before, after) in events.items():
+        if after >= before:
+            continue  # credits have their own notifications
+        try:
+            await _coin_toast(uid, after)
+        except Exception:
+            log.exception("coin toast failed for user %s", uid)
+
+
+if on_coin_debits not in service.DEBIT_LISTENERS:
+    service.DEBIT_LISTENERS.append(on_coin_debits)
 
 
 async def send_gift_invoice(user: User, coins: int) -> None:
@@ -3323,6 +3508,23 @@ async def handle_message(platform: str, msg: dict) -> None:
             await s.commit()
             await deliver_direct_message(user, state.get("target"), text)
             return
+        if step == "find_target":
+            # 🔍 «پیدا کردن همچت» — @username / numeric id lookup
+            await s.commit()
+            await find_hamchat_flow(user, text)
+            return
+        if step == "gift_note":
+            # ✍️ a message attached to the gift being confirmed
+            ok, reason = await service.check_message(s, text)
+            if not ok:
+                await send(user, "msg_rejected_profanity" if reason == "profanity"
+                           else "msg_rejected_contact")
+                await service.apply_violation(s, user, reason, text[:60])
+                return
+            await s.commit()
+            from .shop_bot import save_gift_note
+            await save_gift_note(user, state.get("quote"), text)
+            return
         if step == "fr_search":
             user.state = None
             await s.commit()
@@ -3730,7 +3932,11 @@ async def handle_callback(platform: str, query: dict) -> None:
     chat_id = msg.get("chat", {}).get("id")
     # v2.11: normal-keyboard taps are dispatched here without a callback id;
     # like taps answer themselves (with a ❤️ toast) further down.
-    if query.get("id") and not data.startswith("lk:"):
+    # v2.15: a callback may only be answered ONCE per platform — handlers that
+    # answer with their own text/alert (likes, the gift popup, the template
+    # notice) must not be pre-answered here, or their alert would be dropped.
+    if query.get("id") and not data.startswith("lk:") \
+            and not data.startswith("giftinfo:") and data != "noop":
         try:
             await adp.answer_callback(query["id"])
         except PlatformError:
@@ -3963,6 +4169,20 @@ async def handle_callback(platform: str, query: dict) -> None:
             user.state = _st_with_after(user.state, {"step": "direct_msg_target"})
             await send(user, "direct_msg_intro", keyboard=back_kb(user.language))
             return
+        # --- v2.15: «پیدا کردن همچت» — lookup by @username, then gift / anon DM
+        if data == "find_hamchat":
+            user.state = _st_with_after(user.state, {"step": "find_target"})
+            await send(user, "find_hamchat_intro", keyboard=back_kb(user.language))
+            return
+        if data.startswith("findmsg:"):
+            tid = data.split(":", 1)[1]
+            if not tid.isdigit():
+                return
+            # target already verified by the lookup screen — skip the ID step
+            user.state = _st_with_after(user.state, {"step": "direct_msg_text",
+                                                     "target": int(tid)})
+            await send(user, "ask_msg_text", keyboard=back_kb(user.language))
+            return
         if data == "wallet":
             await s.commit()
             await show_wallet(user)
@@ -4178,11 +4398,18 @@ async def handle_callback(platform: str, query: dict) -> None:
         # itself instead of silently doing something else (e.g. «next» used to
         # re-queue the user into the search).
         if data.startswith("giftinfo:"):
-            # Spec §4: gift counter opens a POPUP, never a separate panel.
+            # Spec §4: legacy cards' popup (old buttons keep working).
             parts = data.split(":")
             if parts[1].isdigit():
                 await s.commit()
                 await chat_gift_popup(user, int(parts[1]), query.get("id"))
+            return
+        if data.startswith("giftlist:"):
+            # v2.16: the 🎁 counter shows the gift LIST — one row per type.
+            parts = data.split(":")
+            if parts[1].isdigit():
+                await s.commit()
+                await chat_gift_list(user, int(parts[1]))
             return
         if data in ("chat_next", "chat_end", "chat_block", "chat_report", "chat_gift",
                     "chat_addfriend", "chat_icebreaker", "chat_wyr", "chat_compat",
@@ -4264,8 +4491,20 @@ async def handle_callback(platform: str, query: dict) -> None:
             return
         # --- v2.4: friends ---
         if data == "chat_addfriend":
+            # v2.16: ask before saving — بله/خیر confirm instead of adding
+            # straight away (both the glass button and the bottom keyboard).
             await s.commit()
+            await add_friend_confirm(user)
+            return
+        if data == "addfriend_yes":
+            await s.commit()
+            await _close_confirm_dialog(platform, query)
             await add_friend_flow(user)
+            return
+        if data == "addfriend_no":
+            # خیر just closes the dialog — buttons removed, nothing saved.
+            await s.commit()
+            await _close_confirm_dialog(platform, query)
             return
         if data == "friends_list":
             await s.commit()
@@ -4379,7 +4618,7 @@ async def handle_callback(platform: str, query: dict) -> None:
             if query.get("id"):
                 try:
                     await adp.answer_callback(query["id"],
-                        tr(user.language, "tpl_nonfunctional"), show_alert=True)
+                        tr(user.language, "tpl_nonfunctional"), alert=True)
                 except PlatformError:
                     pass
             return

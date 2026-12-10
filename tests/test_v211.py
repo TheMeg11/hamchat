@@ -109,7 +109,10 @@ def test_labels_are_unambiguous_in_every_language():
 
 
 @pytest.mark.asyncio
-async def test_real_adapters_send_styles_only_to_telegram():
+async def test_real_adapters_coloured_buttons_on_both_platforms():
+    """v2.16: docs.bale.ai documents `style` with the same primary/success/
+    danger values as Telegram — coloured buttons go to BOTH platforms.
+    Bale still skips the Telegram-only reply-keyboard extras."""
     calls = []
 
     async def fake_call(self, method, payload=None, files=None):
@@ -125,9 +128,16 @@ async def test_real_adapters_send_styles_only_to_telegram():
     await bale.send_message(1, "b", keyboard=rows)
     await bale.send_media(1, "photo", bytes_data=b"x", keyboard=rows, caption="c")
     assert calls[0][2]["reply_markup"]["inline_keyboard"][0][0]["style"] == "danger"
-    assert "style" not in calls[1][2]["reply_markup"]["inline_keyboard"][0][0]
+    assert calls[1][2]["reply_markup"]["inline_keyboard"][0][0]["style"] == "danger"
     sent_markup = json.loads(calls[2][2]["reply_markup"])     # multipart → JSON string
-    assert "style" not in sent_markup["inline_keyboard"][0][0]
+    assert sent_markup["inline_keyboard"][0][0]["style"] == "danger"
+    # reply keyboards: Telegram keeps is_persistent/placeholder, Bale neither
+    from app import keyboards
+    await tg.send_message(1, "t2", keyboard=keyboards.chat_keyboard("fa"))
+    await bale.send_message(1, "b2", keyboard=keyboards.chat_keyboard("fa"))
+    tg_kb, bale_kb = calls[-2][2]["reply_markup"], calls[-1][2]["reply_markup"]
+    assert tg_kb.get("is_persistent") and tg_kb.get("input_field_placeholder")
+    assert set(bale_kb) == {"keyboard", "resize_keyboard"}
     await tg.forward_message(5, 6, 7)
     assert calls[-1][1] == "forwardMessage" and calls[-1][2] == {
         "chat_id": 5, "from_chat_id": 6, "message_id": 7}
@@ -154,7 +164,7 @@ async def test_keyboard_follows_the_user_home_search_chat_home(adapters):
         card = [k for k in glass_kbs(p) if any(str(d).startswith("lk:") for d in raw_datas(k))]
         assert card, p.inbox()
         # Spec §4: [🤍 likes · 🎁 gifts] / [🎁 gift · 🎮 play] / [⏭ next · 🚩 report]
-        assert raw_datas(card[-1]) == {f"lk:{cid}:m", f"giftinfo:{cid}",
+        assert raw_datas(card[-1]) == {f"lk:{cid}:m", f"giftlist:{cid}",
                                        f"c:{cid}:chat_gift", f"c:{cid}:chat_fun",
                                        f"c:{cid}:chat_next", f"c:{cid}:chat_report"}
         assert "🤍 0" in [btn["text"] for row in card[-1] for btn in row]

@@ -78,13 +78,13 @@ S = {
                   "ru": "🔍⏳ Идёт поиск собеседника...\n\n⌛ Может занять до 5 минут.\n🌍 Собеседник может быть из Telegram или Bale.\n\n💡 Передумали? Нажмите «Стоп» 🛑"},
     "btn_stop_search": {"fa": "🛑 توقف جستجو", "en": "🛑 Stop search", "ru": "🛑 Остановить поиск"},
     "search_cancel": {"fa": "✅👌 جستجو لغو شد. هر وقت آماده بودی دوباره تلاش کن 💪", "en": "✅👌 Search cancelled. Try again whenever you're ready 💪", "ru": "✅👌 Поиск отменён. Попробуйте снова, когда будете готовы 💪"},
-    "search_timeout": {"fa": "⌛😔 متأسفانه الان هم‌چت مناسبی پیدا نشد.\n🌟 شاید کمی بعد کاربران بیشتری آنلاین بشن؛ دوباره تلاش کن!",
+    "search_timeout": {"fa": "⌛😔 متأسفانه الان هم‌چت مناسبی پیدا نشد.\n🌟 شاید کمی بعد هم‌چت‌های بیشتری آنلاین بشن؛ دوباره تلاش کن!",
                        "en": "⌛😔 No suitable partner was found right now.\n🌟 More users may come online soon — try again!",
                        "ru": "⌛😔 Подходящий собеседник не найден.\n🌟 Скоро может быть больше пользователей — попробуйте ещё раз!"},
-    "matched": {"fa": "💬✅ وصل شدی!\n\n👤 نام: {name}\n🎂 سن: {age}\n🚻 {gender}\n📝 {bio}\n\n🔥 هر چی بفرستی (متن، عکس، ویس، ویدیو و...) کاملاً ناشناس برای طرف مقابل ارسال می‌شه 🕶\n🎯 برای رفتن به کاربر بعدی، دکمه «کاربر بعدی» رو بزن ⏭",
+    "matched": {"fa": "💬✅ وصل شدی!\n\n👤 نام: {name}\n🎂 سن: {age}\n🚻 {gender}\n📝 {bio}\n\n🔥 هر چی بفرستی (متن، عکس، ویس، ویدیو و...) کاملاً ناشناس برای طرف مقابل ارسال می‌شه 🕶\n🎯 برای رفتن به همچت بعدی، دکمه «همچت بعدی» رو بزن ⏭",
                 "en": "💬✅ Connected!\n\n👤 Name: {name}\n🎂 Age: {age}\n🚻 {gender}\n📝 {bio}\n\n🔥 Everything you send (text, photos, voice, video...) is relayed completely anonymously 🕶\n🎯 Use \"Next\" to move to another user ⏭",
                 "ru": "💬✅ Соединение установлено!\n\n👤 Имя: {name}\n🎂 Возраст: {age}\n🚻 {gender}\n📝 {bio}\n\n🔥 Всё, что отправите, пересылается полностью анонимно 🕶\n🎯 Кнопка «Следующий» — сменить собеседника ⏭"},
-    "btn_next": {"fa": "⏭ کاربر بعدی", "en": "⏭ Next", "ru": "⏭ Следующий"},
+    "btn_next": {"fa": "⏭ همچت بعدی", "en": "⏭ Next", "ru": "⏭ Следующий"},
     "btn_end": {"fa": "🚪 پایان گفتگو", "en": "🚪 End chat", "ru": "🚪 Завершить"},
     "btn_report": {"fa": "🚩 گزارش", "en": "🚩 Report", "ru": "🚩 Жалоба"},
     "btn_block": {"fa": "⛔ مسدود", "en": "⛔ Block", "ru": "⛔ Блок"},
@@ -141,7 +141,7 @@ S = {
     "pay_stars": {"fa": "⭐ {stars} ستاره = {coins} سکه", "en": "⭐ {stars} Stars = {coins} coins", "ru": "⭐ {stars} звёзд = {coins} монет"},
     "pay_bale": {"fa": "💳 {toman} تومان = {coins} سکه", "en": "💳 {toman} Toman = {coins} coins", "ru": "💳 {toman} томанов = {coins} монет"},
     "pay_unavailable": {"fa": "🔌💳 درگاه پرداخت این پلتفرم الان فعال نیست.\n⏳ لطفاً بعداً تلاش کن یا با پشتیبانی تماس بگیر 🙏", "en": "🔌💳 The payment gateway on this platform is currently unavailable.\n⏳ Please try later or contact support 🙏", "ru": "🔌💳 Платёжный шлюз недоступен.\n⏳ Попробуйте позже 🙏"},
-    "report_warning": {"fa": "⚠️ اخطار رسمی هم‌چت\n\nبر اساس گزارش کاربران و بررسی ناظر، رفتارت در یکی از گفتگوها خلاف قوانین بود. لطفاً قوانین رو رعایت کن؛ تکرار تخلف به مسدود شدن حساب منجر می‌شه 🙏", "en": "⚠️ Official HamChat warning\n\nAfter user reports and a moderator review, your behaviour in a chat broke the rules. Please follow the rules — repeated violations lead to a ban 🙏", "ru": "⚠️ Официальное предупреждение HamChat\n\nПо жалобам и после проверки модератором ваше поведение в чате нарушило правила. Повторные нарушения приведут к блокировке 🙏"},
+    "report_warning": {"fa": "⚠️ اخطار رسمی هم‌چت\n\nبر اساس گزارش‌های ثبت‌شده و بررسی ناظر، رفتارت در یکی از گفتگوها خلاف قوانین بود. لطفاً قوانین رو رعایت کن؛ تکرار تخلف به مسدود شدن حساب منجر می‌شه 🙏", "en": "⚠️ Official HamChat warning\n\nAfter user reports and a moderator review, your behaviour in a chat broke the rules. Please follow the rules — repeated violations lead to a ban 🙏", "ru": "⚠️ Официальное предупреждение HamChat\n\nПо жалобам и после проверки модератором ваше поведение в чате нарушило правила. Повторные нарушения приведут к блокировке 🙏"},
     # v2.13: Rial payment of Telegram users through the Bale bot
     "btn_xpay": {"fa": "💳 خرید ریالی (پرداخت در بله)", "en": "💳 Pay in Rial (via Bale)", "ru": "💳 Оплата в риалах (через Bale)"},
     "xpay_menu_title": {"fa": "💳 خرید ریالی سکه\n\nبسته رو انتخاب کن؛ یه لینک یک‌بارمصرف می‌گیری که توی ربات بله باز می‌شه. بعد از پرداخت، سکه‌ها مستقیم به همین حساب تلگرامت اضافه می‌شن ✅", "en": "💳 Buy coins in Rial\n\nPick a package to get a one-time link that opens in our Bale bot. After paying, the coins go straight to this Telegram account ✅", "ru": "💳 Покупка монет в риалах\n\nВыберите пакет — вы получите одноразовую ссылку в бот Bale. После оплаты монеты зачислятся на этот аккаунт Telegram ✅"},
@@ -182,7 +182,7 @@ S = {
     "btn_edit_photo": {"fa": "📷 تغییر عکس پروفایل", "en": "📷 Change photo", "ru": "📷 Фото"},
     "btn_birthday": {"fa": "🎁 ثبت سال تولد (پاداش)", "en": "🎁 Set birth year (reward)", "ru": "🎁 Год рождения (награда)"},
     "btn_anon_link": {"fa": "🔗 لینک‌های ناشناس من", "en": "🔗 My anonymous links", "ru": "🔗 Мои анонимные ссылки"},
-    "btn_direct_msg": {"fa": "💌 پیام ناشناس به کاربر", "en": "💌 Anonymous message to user", "ru": "💌 Анонимное сообщение"},
+    "btn_direct_msg": {"fa": "💌 پیام ناشناس به همچت", "en": "💌 Anonymous message to user", "ru": "💌 Анонимное сообщение"},
     "ask_bio": {"fa": "📝✍️ بیوگرافی جدیدت رو بفرست (حداکثر ۱۰۰ کاراکتر).\n👥 این متن برای هم‌چت‌هات نمایش داده می‌شه. برای رد کردن /skip رو بفرست ⏭",
                 "en": "📝✍️ Send your new bio (max 100 chars).\n👥 It is shown to your chat partners. /skip to skip ⏭",
                 "ru": "📝✍️ Новая биография (макс. 100 символов). /skip — пропустить ⏭"},
@@ -255,10 +255,10 @@ S = {
                          "ru": "🚩✅ На отправителя отправлена жалоба.\n🙏 Спасибо за помощь!"},
 
     # ---------------------------------------------------- direct msg (14) ----
-    "direct_msg_intro": {"fa": "💌🎯 پیام ناشناس به کاربر\n\n🔢 آیدی عددی یا یوزرنیم کاربر مورد نظرت رو بفرست:\n▪️ مثال یوزرنیم: @username\n▪️ مثال آیدی عددی: 123456789\n\n🎭 ربات تلاش می‌کنه پیامت رو کاملاً ناشناس به اون کاربر برسونه 🕶\n🤫 نتیجه ارسال بهت اعلام نمی‌شه تا هیجان ماجرا حفظ بشه!",
+    "direct_msg_intro": {"fa": "💌🎯 پیام ناشناس به همچت\n\n🔢 آیدی عددی یا یوزرنیم همچت مورد نظرت رو بفرست:\n▪️ مثال یوزرنیم: @username\n▪️ مثال آیدی عددی: 123456789\n\n🎭 ربات تلاش می‌کنه پیامت رو کاملاً ناشناس به اون همچت برسونه 🕶\n🤫 نتیجه ارسال بهت اعلام نمی‌شه تا هیجان ماجرا حفظ بشه!",
                         "en": "💌🎯 Anonymous message to a user\n\n🔢 Send the target's numeric ID or username:\n▪️ @username\n▪️ 123456789\n\n🎭 The bot will try to deliver your message anonymously 🕶\n🤫 The result is NOT shown to you — to keep the suspense!",
                         "ru": "💌🎯 Анонимное сообщение пользователю\n\n🔢 Отправьте ID или @username:\n▪️ @username\n▪️ 123456789\n\n🎭 Бот попытается доставить сообщение анонимно 🕶\n🤫 Результат скрыт — для интриги!"},
-    "direct_msg_neutral": {"fa": "🎭✅ پیامت ثبت شد!\n🤫 اگه کاربر مورد نظر عضو ربات باشه، پیامت کاملاً ناشناس بهش می‌رسه.\n🔥 نتیجه ارسال (موفق یا ناموفق) طبق طراحی بهت نمایش داده نمی‌شه تا هیجان حفظ بشه!",
+    "direct_msg_neutral": {"fa": "🎭✅ پیامت ثبت شد!\n🤫 اگه همچت مورد نظر عضو ربات باشه، پیامت کاملاً ناشناس بهش می‌رسه.\n🔥 نتیجه ارسال (موفق یا ناموفق) طبق طراحی بهت نمایش داده نمی‌شه تا هیجان حفظ بشه!",
                           "en": "🎭✅ Your message has been recorded!\n🤫 If the target is a member of the bot, it will be delivered anonymously.\n🔥 The delivery result is intentionally hidden — suspense!",
                           "ru": "🎭✅ Сообщение записано!\n🤫 Если пользователь — участник бота, оно будет доставлено анонимно.\n🔥 Результат намеренно скрыт!"},
     "direct_msg_self": {"fa": "🙂😆 نمی‌تونی به خودت پیام ناشناس بفرستی! آدم مورد علاقه‌تمان هستی! 💙", "en": "🙂😆 You cannot send an anonymous message to yourself! You're already your favorite person 💙", "ru": "🙂😆 Нельзя отправить сообщение самому себе! 💙"},
@@ -291,7 +291,7 @@ S = {
     "gift_received": {"fa": "🎉🎁 هدیه گرفتی!\n🥰 هم‌چت ناشناست برات {coins} سکه هدیه فرستاد. چقدر مهربون! 💝", "en": "🎉🎁 You received a gift!\n🥰 Your anonymous partner gifted you {coins} coins. How kind! 💝", "ru": "🎉🎁 Вам подарок!\n🥰 Анонимный собеседник подарил {coins} монет. 💝"},
 
     # -------------------------------------------------------- invites ----
-    "invite_msg": {"fa": "🔔⚡ یک کاربر ناشناس در انتظار اتصاله!\n\n🚀 آماده یک گفتگوی ناشناس جدیدی؟ با یک کلیک به صف جستجو بپیوند 👇",
+    "invite_msg": {"fa": "🔔⚡ یه همچت ناشناس در انتظار اتصاله!\n\n🚀 آماده یک گفتگوی ناشناس جدیدی؟ با یک کلیک به صف جستجو بپیوند 👇",
                    "en": "🔔⚡ An anonymous user is waiting to connect!\n🚀 Ready for a new anonymous chat? Join the search queue with one tap 👇",
                    "ru": "🔔⚡ Анонимный пользователь ждёт связи!\n🚀 Готовы к новому чату? Присоединяйтесь 👇"},
     "invite_btn": {"fa": "⚡ اتصال سریع", "en": "⚡ Quick connect", "ru": "⚡ Быстрое соединение"},
@@ -343,7 +343,7 @@ S = {
     "report_daily_limit": {"fa": "🚫 در ۲۴ ساعت گذشته به سقف {n} گزارش رسیدی و فعلاً نمی‌تونی گزارش جدید ثبت کنی.\n⛔ اگه کسی اذیتت می‌کنه، «بلاک» رو بزن.",
                            "en": "🚫 You reached the limit of {n} reports in 24 hours.\n⛔ If someone bothers you, use «Block».",
                            "ru": "🚫 Лимит {n} жалоб за 24 часа исчерпан.\n⛔ Используйте «Блок»."},
-    "report_suspended": {"fa": "⛔ به‌خاطر ثبت گزارش‌های نادرست، امکان گزارش‌دادن تا {days} روز دیگه برات غیرفعاله.\n✅ همچنان می‌تونی کاربرها رو بلاک کنی.",
+    "report_suspended": {"fa": "⛔ به‌خاطر ثبت گزارش‌های نادرست، امکان گزارش‌دادن تا {days} روز دیگه برات غیرفعاله.\n✅ همچنان می‌تونی هم‌چت‌ها رو بلاک کنی.",
                          "en": "⛔ Because of false reports, reporting is disabled for you for {days} more day(s).\n✅ You can still block users.",
                          "ru": "⛔ Из-за ложных жалоб вы не можете жаловаться ещё {days} дн.\n✅ Блокировать по-прежнему можно."},
     "report_expired": {"fa": "⌛ این فرم گزارش دیگه معتبر نیست (گفتگو تموم شده یا عوض شده). اگه هنوز لازمه، دوباره از دکمه «گزارش» شروع کن.",
@@ -359,8 +359,8 @@ S = {
     "anon_report_confirm": {"fa": "🚩 تأیید گزارش پیام ناشناس\n\nدلیل: {reason}\nپیام گزارش‌شده:\n«{text}»\n\n⚠️ با زدن «تأیید»، اعلام می‌کنی این گزارش واقعیه. گزارش فیک باعث محرومیت خودت از گزارش‌دادن می‌شه.",
                             "en": "🚩 Confirm the report of this anonymous message\n\nReason: {reason}\nReported message:\n«{text}»\n\n⚠️ By tapping «Confirm» you declare this report is genuine. Fake reports get you suspended from reporting.",
                             "ru": "🚩 Подтвердите жалобу на анонимное сообщение\n\nПричина: {reason}\nСообщение:\n«{text}»\n\n⚠️ За ложные жалобы вы лишаетесь права жаловаться."},
-    "report_dup": {"fa": "ℹ️😊 قبلاً این کاربر رو در همین گفتگو گزارش کردی.\n✅ نگران نباش؛ گزارشت در صف بررسیه.", "en": "ℹ️😊 You already reported this user in this chat.\n✅ Your report is in the review queue.", "ru": "ℹ️😊 Вы уже жаловались на этого пользователя."},
-    "block_done": {"fa": "⛔✅ کاربر مسدود شد.\n🚷 از این پس هرگز — تحت هیچ شرایطی — با این کاربر هم‌چت نمی‌شی!", "en": "⛔✅ User blocked.\n🚷 You will never be matched with them again!", "ru": "⛔✅ Пользователь заблокирован навсегда."},
+    "report_dup": {"fa": "ℹ️😊 قبلاً این همچت رو در همین گفتگو گزارش کردی.\n✅ نگران نباش؛ گزارشت در صف بررسیه.", "en": "ℹ️😊 You already reported this user in this chat.\n✅ Your report is in the review queue.", "ru": "ℹ️😊 Вы уже жаловались на этого пользователя."},
+    "block_done": {"fa": "⛔✅ همچت مسدود شد.\n🚷 از این پس هرگز — تحت هیچ شرایطی — باهاش هم‌چت نمی‌شی!", "en": "⛔✅ User blocked.\n🚷 You will never be matched with them again!", "ru": "⛔✅ Пользователь заблокирован навсегда."},
     "blocked_by_partner": {"fa": "⛔🔚 طرف مقابلت رو بلاک کرد و گفتگو پایان یافت.", "en": "⛔🔚 Your partner blocked you and the chat ended.", "ru": "⛔🔚 Собеседник заблокировал вас."},
 
     # ----------------------------------------------------------- misc ----
@@ -376,7 +376,7 @@ S = {
                            "ru": "⬇️💬 Кнопки управления чатом (всегда доступны):"},
 
     # ------------------------------------------------------------ help ----
-    "help_body": {"fa": "❓📖 راهنمای کامل ربات چت ناشناس هم‌چت\n\n🎯 چطور کار می‌کنه؟\nروی «جستجوی هم‌چت» بزن تا رباتت رو با یک کاربر تصادفی — از تلگرام یا بله — کاملاً ناشناس وصل کنه 🎭\n🛡 هویتت محفوظ می‌مونه؛ فقط نام، سن، جنسیت و بیوگرافی‌ای که خودت وارد کردی نمایش داده می‌شه ✨\n\n🪙 سکه‌ها به چه دردی می‌خورن؟\n• 💬 ارسال هر پیام ۱ سکه هزینه داره (دستورات و دکمه‌ها رایگان‌ان)\n• 🎯 فیلتر جنسیت در جستجو ۵ سکه (فقط در صورت اتصال موفق)\n• 🪙 سکه رایگان: پاداش روزانه و دعوت دوستان! 🔥\n\n💌 امکانات ویژه:\n• 🔗 لینک ناشناس: لینک‌هات رو به اشتراک بذار تا دیگران برات پیام ناشناس بفرستن (/link)\n• 🎯 پیام ناشناس به کاربر: با یوزرنیم یا آیدی برای هر عضوی پیام بفرست (/msg)\n• 👥 لیست دوستان: هم‌چت‌های خوبت رو به لیست دوستانت اضافه کن و هر وقت خواستی بهشون پیام ناشناس بده\n• 🎁 هدیه: در حین گفتگو به هم‌چتت سکه هدیه بده (/gift)!\n\n📋 دستورات سریع:\n🔍 /search — جستجوی هم‌چت\n⏭ /next — کاربر بعدی\n🛑 /stop — توقف جستجو یا گفتگو\n👤 /profile — پروفایل و تنظیمات\n🪙 /coins — موجودی سکه\n👛 /wallet — کیف پول و خرید سکه\n🎁 /bonus — پاداش روزانه\n👥 /referral — دعوت دوستان\n🔗 /link — لینک ناشناس\n💌 /msg — پیام ناشناس به کاربر\n🎁 /gift — هدیه به هم‌چت\n🌐 /language — تغییر زبان\n📜 /rules — قوانین\n💳 /paysupport — پشتیبانی پرداخت\n🚩 /report — گزارش تخلف\n⛔ /block — مسدودسازی\n✍️ /appeal — اعتراض به مسدودی دائمی\n🛡 /admin — پنل مدیریت (مدیران)\n\n💡✨ همه این کارها با دکمه‌های شیشه‌ای داخل منوها هم قابل انجام‌ان. شروع کن! 🚀",
+    "help_body": {"fa": "❓📖 راهنمای کامل ربات چت ناشناس هم‌چت\n\n🎯 چطور کار می‌کنه؟\nروی «جستجوی هم‌چت» بزن تا رباتت رو با یک همچت تصادفی — از تلگرام یا بله — کاملاً ناشناس وصل کنه 🎭\n🛡 هویتت محفوظ می‌مونه؛ فقط نام، سن، جنسیت و بیوگرافی‌ای که خودت وارد کردی نمایش داده می‌شه ✨\n\n🪙 سکه‌ها به چه دردی می‌خورن؟\n• 💬 ارسال هر پیام ۱ سکه هزینه داره (دستورات و دکمه‌ها رایگان‌ان)\n• 🎯 فیلتر جنسیت در جستجو ۵ سکه (فقط در صورت اتصال موفق)\n• 🪙 سکه رایگان: پاداش روزانه و دعوت دوستان! 🔥\n\n💌 امکانات ویژه:\n• 🔗 لینک ناشناس: لینک‌هات رو به اشتراک بذار تا دیگران برات پیام ناشناس بفرستن (/link)\n• 🎯 پیام ناشناس به همچت: با یوزرنیم یا آیدی برای هر عضوی پیام بفرست (/msg)\n• 👥 لیست دوستان: هم‌چت‌های خوبت رو به لیست دوستانت اضافه کن و هر وقت خواستی بهشون پیام ناشناس بده\n• 🎁 هدیه: در حین گفتگو به هم‌چتت سکه هدیه بده (/gift)!\n\n📋 دستورات سریع:\n🔍 /search — جستجوی هم‌چت\n⏭ /next — همچت بعدی\n🛑 /stop — توقف جستجو یا گفتگو\n👤 /profile — پروفایل و تنظیمات\n🪙 /coins — موجودی سکه\n👛 /wallet — کیف پول و خرید سکه\n🎁 /bonus — پاداش روزانه\n👥 /referral — دعوت دوستان\n🔗 /link — لینک ناشناس\n💌 /msg — پیام ناشناس به همچت\n🎁 /gift — هدیه به هم‌چت\n🌐 /language — تغییر زبان\n📜 /rules — قوانین\n💳 /paysupport — پشتیبانی پرداخت\n🚩 /report — گزارش تخلف\n⛔ /block — مسدودسازی\n✍️ /appeal — اعتراض به مسدودی دائمی\n🛡 /admin — پنل مدیریت (مدیران)\n\n💡✨ همه این کارها با دکمه‌های شیشه‌ای داخل منوها هم قابل انجام‌ان. شروع کن! 🚀",
                   "en": "❓📖 Complete guide to HamChat — Anonymous Chat\n\n🎯 How does it work?\nTap \"Find partner\" and the bot connects you with a random user — from Telegram or Bale — completely anonymously 🎭\n🛡 Only the name, age, gender and bio you provided are shown ✨\n\n🪙 What are coins for?\n• 💬 Each message costs 1 coin (commands and buttons are free)\n• 🎯 Gender filter costs 5 coins (only on successful match)\n• 🎁 Free coins: daily bonus and inviting friends! 🔥\n\n💌 Special features:\n• 🔗 Anonymous link: share your links to receive anonymous messages (/link)\n• 🎯 Direct anonymous message: message any member by @username or ID (/msg)\n• 👥 Friends list: save great partners and message them anonymously anytime\n• 🎁 Gifts: send coins to your partner during a chat (/gift)!\n\n📋 Commands:\n🔍 /search ⏭ /next 🛑 /stop 👤 /profile 🪙 /coins 🛒 /store 🎁 /bonus 👥 /referral 🔗 /link 💌 /msg 🎁 /gift 🌐 /language 📜 /rules 💳 /paysupport 🚩 /report ⛔ /block ✍️ /appeal 🛡 /admin\n\n💡✨ Everything is also doable via the inline buttons. Enjoy! 🚀",
                   "ru": "❓📖 Полное руководство\n\n🎯 Нажмите «Поиск» — бот соединит вас со случайным пользователем из Telegram или Bale анонимно 🎭\n🛡 Видны только имя, возраст, пол и био ✨\n\n🪙 Монеты:\n• 💬 Сообщение — 1 монета (команды бесплатны)\n• 🎯 Фильтр пола — 5 монет (при успехе)\n• 🎁 Бесплатные: бонус и приглашения! 🔥\n\n💌 Возможности:\n🔗 Анонимная ссылка (/link), 🎯 прямое сообщение (/msg), 👥 список друзей, 🎁 подарки (/gift)\n\n📋 Команды: 🔍 /search ⏭ /next 🛑 /stop 👤 /profile 🪙 /coins 🛒 /store 🎁 /bonus 👥 /referral 🔗 /link 💌 /msg 🎁 /gift 🌐 /language 📜 /rules 💳 /paysupport 🚩 /report ⛔ /block ✍️ /appeal 🛡 /admin\n\n💡✨ Всё доступно через кнопки. Приятного общения! 🚀"},
 
@@ -387,7 +387,7 @@ S = {
                         "ru": "👋🧩 Регистрация была не завершена!\n\n🔒 Функции бота (поиск, кошелёк и т.д.) закрыты до окончания регистрации.\n✨ Продолжим с того же места — меньше минуты 👇"},
 
     # --- D2: first-match waiting nudge (sent after 60s in queue; user stays queued) ---
-    "search_still_waiting": {"fa": "🔍⏳ هنوز داری تو صف جستجویی!\n\n🌍 الان تعداد کاربران آنلاین کمه و ممکنه چند دقیقه‌ای طول بکشه — نگران نباش، به‌محض اتصال یک کاربر جدید، هم‌چتت خودکار وصل می‌شه ⚡\n\n💡 دو تا راه برای وصل شدن سریع‌تر:\n👥 ربات رو به دوستات معرفی کن (هم سریع‌تر وصل می‌شی، هم {coins} سکه جایزه دعوت می‌گیری!)\n⏳ یا چند دقیقه دیگه صبر کن تا کاربران آنلاین بیشتر بشن",
+    "search_still_waiting": {"fa": "🔍⏳ هنوز داری تو صف جستجویی!\n\n🌍 الان تعداد هم‌چت‌های آنلاین کمه و ممکنه چند دقیقه‌ای طول بکشه — نگران نباش، به‌محض اتصال یک همچت جدید، هم‌چتت خودکار وصل می‌شه ⚡\n\n💡 دو تا راه برای وصل شدن سریع‌تر:\n👥 ربات رو به دوستات معرفی کن (هم سریع‌تر وصل می‌شی، هم {coins} سکه جایزه دعوت می‌گیری!)\n⏳ یا چند دقیقه دیگه صبر کن تا هم‌چت‌های آنلاین بیشتر بشن",
                              "en": "🔍⏳ You're still in the search queue!\n\n🌍 Fewer users are online right now, so it may take a few minutes — the moment a new user joins the queue, you'll be connected automatically ⚡\n\n💡 Two ways to connect faster:\n👥 Invite your friends (you'll connect sooner AND earn {coins} referral coins!)\n⏳ Or wait a few minutes for more users to come online",
                              "ru": "🔍⏳ Вы всё ещё в очереди поиска!\n\n🌍 Сейчас меньше пользователей онлайн — как только кто-то придёт, вы соединитесь автоматически ⚡\n\n💡 Как ускорить:\n👥 Приглашайте друзей (и быстрее соединитесь, и получите {coins} монет!)\n⏳ Или подождите пару минут"},
 
@@ -437,14 +437,14 @@ S = {
     "friend_added": {"fa": "✅👥 «{name}» به لیست دوستانت اضافه شد!\n💌 از لیست دوستان می‌تونی هر وقت خواستی بهش پیام ناشناس بدی.",
                      "en": "✅👥 \"{name}\" was added to your friends list!\n💌 Message them anonymously anytime from the friends list.",
                      "ru": "✅👥 «{name}» добавлен в друзья!\n💌 Отправляйте анонимные сообщения в любой момент."},
-    "friend_exists": {"fa": "😊👤 این کاربر از قبل توی لیست دوستانته!", "en": "😊👤 This user is already in your friends list!", "ru": "😊👤 Этот пользователь уже в друзьях!"},
+    "friend_exists": {"fa": "😊👤 این همچت از قبل توی لیست دوستانته!", "en": "😊👤 This user is already in your friends list!", "ru": "😊👤 Этот пользователь уже в друзьях!"},
     "friend_removed": {"fa": "🗑✅ «{name}» از لیست دوستانت حذف شد.", "en": "🗑✅ \"{name}\" was removed from your friends list.", "ru": "🗑✅ «{name}» удалён из друзей."},
     "btn_friend_msg": {"fa": "💌 پیام ناشناس", "en": "💌 Anonymous msg", "ru": "💌 Сообщение"},
     "btn_friend_del": {"fa": "🗑 حذف", "en": "🗑 Remove", "ru": "🗑 Удалить"},
     "friend_msg_intro": {"fa": "💌 پیام ناشناس برای «{name}»\n\n✍️ متن پیامت رو بنویس تا کاملاً ناشناس بهش برسه 🕶",
                          "en": "💌 Anonymous message to \"{name}\"\n\n✍️ Write your text — it will be delivered anonymously 🕶",
                          "ru": "💌 Анонимное сообщение для «{name}»\n\n✍️ Напишите текст — он будет доставлен анонимно 🕶"},
-    "friend_gone": {"fa": "⚠️ این کاربر دیگه در ربات عضو نیست؛ از لیست دوستان حذفش کن.", "en": "⚠️ This user is no longer a member; remove them from your list.", "ru": "⚠️ Пользователя больше нет; удалите его из списка."},
+    "friend_gone": {"fa": "⚠️ این همچت دیگه در ربات عضو نیست؛ از لیست دوستان حذفش کن.", "en": "⚠️ This user is no longer a member; remove them from your list.", "ru": "⚠️ Пользователя больше нет; удалите его из списка."},
 
     # --- D6: light gamification ---
     "profile_stats": {"fa": "📊 آمار: {chats} گفتگو | {messages} پیام | {level}",
@@ -594,7 +594,7 @@ S = {
     "btn_confirm_yes": {"fa": "✅ بله", "en": "✅ Yes", "ru": "✅ Да"},
     "btn_confirm_no": {"fa": "❌ انصراف", "en": "❌ Cancel", "ru": "❌ Отмена"},
     "confirm_end_ask": {"fa": "🚪 مکالمه پایان یابد؟", "en": "🚪 End this conversation?", "ru": "🚪 Завершить разговор?"},
-    "confirm_next_ask": {"fa": "⏭ به کاربر بعدی برویم؟", "en": "⏭ Skip to the next user?", "ru": "⏭ Перейти к следующему?"},
+    "confirm_next_ask": {"fa": "⏭ به همچت بعدی برویم؟", "en": "⏭ Skip to the next user?", "ru": "⏭ Перейти к следующему?"},
     "gift_popup_none": {"fa": "🎁 هنوز هدیه‌ای در این گفتگو ثبت نشده است.",
                         "en": "🎁 No gifts recorded in this conversation yet.",
                         "ru": "🎁 В этом разговоре подарков пока нет."},
@@ -698,6 +698,62 @@ S = {
     # games (§14)
     "guess_correct_word": {"fa": "🎉 آفرین! درست حدس زدی: {word}", "en": "🎉 Correct! You guessed: {word}", "ru": "🎉 Верно! Ответ: {word}"},
     "guess_wrong_word": {"fa": "❌ اشتباه بود؛ دوباره تلاش کن.", "en": "❌ Wrong guess — try again.", "ru": "❌ Неверно — попробуйте ещё."},
+
+    # ======================= v2.15: find a hamchat ==========================
+    "btn_find_hamchat": {"fa": "🔍 پیدا کردن همچت", "en": "🔍 Find a member", "ru": "🔍 Найти участника"},
+    "find_hamchat_intro": {
+        "fa": "🔍🎯 پیدا کردن همچت\n\n✍️ یوزرنیم یا آیدی عددی هم‌چتی که می‌خوای بهش پیام ناشناس بدی یا کادو بفرستی رو بنویس 👇\n▪️ مثال یوزرنیم: @username\n▪️ مثال آیدی عددی: 123456789",
+        "en": "🔍🎯 Find a member\n\n✍️ Type the username or numeric ID of the member you want to gift or message anonymously 👇\n▪️ Username: @username\n▪️ Numeric ID: 123456789",
+        "ru": "🔍🎯 Найти участника\n\n✍️ Введите @username или числовой ID участника, которому хотите отправить подарок или анонимное сообщение 👇"},
+    "find_hamchat_found": {
+        "fa": "🎉🔍 همچت پیدا شد!\n\n👤 نام نمایشی: {name}\n🆔 {username}\n✅ همچت عضو ربات هست 🥳\n\n🎁 هدیه بده یا 💌 پیام ناشناس بفرست 👇",
+        "en": "🎉🔍 Member found!\n\n👤 Display name: {name}\n🆔 {username}\n✅ This member is on the bot 🥳\n\n🎁 Send a gift or 💌 an anonymous message 👇",
+        "ru": "🎉🔍 Участник найден!\n\n👤 Имя: {name}\n🆔 {username}\n✅ Участник есть в боте 🥳\n\n🎁 Подарок или 💌 анонимное сообщение 👇"},
+    "find_hamchat_miss": {
+        "fa": "😕🔍 همچتی با این یوزرنیم یا آیدی عضو ربات نیست.\n\n💡 یوزرنیم رو دوباره با دقت بنویس (با @ یا بدون @).\n🔒 فقط یوزرنیم کسی که عضو ربات هست نتیجه میده.",
+        "en": "😕🔍 No member with this username or ID is on the bot.\n\n💡 Double-check the username (with or without @).\nOnly members of the bot can be found.",
+        "ru": "😕🔍 Участника с таким username или ID нет в боте.\n\n💡 Проверьте username (с @ или без)."},
+    "find_hamchat_self": {
+        "fa": "😄🙂 این همچت خودتی! 😄\nنمی‌تونی به خودت پیام ناشناسیا کادو بفرستی 💙",
+        "en": "😄🙂 That's you! You can't gift or message yourself 💙",
+        "ru": "😄🙂 Это вы! Себе подарок и анонимное сообщение не отправить 💙"},
+    "find_hamchat_rate": {
+        "fa": "⏳ کمی صبر کن؛ چند دقیقه بعد دوباره جستجو کن 🔍",
+        "en": "⏳ Hold on — try again in a few minutes 🔍",
+        "ru": "⏳ Подождите — повторите через пару минут 🔍"},
+    "btn_gift_to_hamchat": {"fa": "🎁 هدیه به همچت", "en": "🎁 Gift to member", "ru": "🎁 Подарок участнику"},
+    "btn_anon_to_hamchat": {"fa": "💌 پیام ناشناس به همچت", "en": "💌 Anonymous message", "ru": "💌 Анонимное сообщение"},
+    "gift_catalog_title": {
+        "fa": "🎁💎 هدیه به «{name}»\n\n🪙 موجودی تو: {coins} سکه\n🎯 هدیه رو انتخاب کن؛ گیرنده و قیمت قبل از پرداخت تأیید می‌شه 👇",
+        "en": "🎁💎 Gift for \"{name}\"\n\n🪙 Your balance: {coins} coins\n🎯 Pick a gift; recipient and price are confirmed before payment 👇",
+        "ru": "🎁💎 Подарок для «{name}»\n\n🪙 Баланс: {coins} монет\n🎯 Выберите подарок; получатель и цена подтверждаются до оплаты 👇"},
+    # ---------------------- gift with an attached message -------------------
+    "btn_gift_note": {"fa": "✍️ پیام همراه هدیه", "en": "✍️ Message with the gift", "ru": "✍️ Сообщение к подарку"},
+    "btn_gift_note_edit": {"fa": "✏️ ویرایش پیام همراه", "en": "✏️ Edit the message", "ru": "✏️ Изменить сообщение"},
+    "btn_gift_note_remove": {"fa": "🗑 حذف پیام همراه", "en": "🗑 Remove the message", "ru": "🗑 Удалить сообщение"},
+    "gift_note_ask": {
+        "fa": "✍️💌 متن پیامی که همراه هدیه برای همچتت میره رو بنویس (حداکثر ۳۰۰ کاراکتر):\n\n💡 برای انصراف «لغو» رو بزن.",
+        "en": "✍️💌 Write the message that will be delivered with your gift (max 300 chars):\n\n💡 Send «لغو» to cancel.",
+        "ru": "✍️💌 Напишите сообщение, которое уйдёт вместе с подарком (до 300 символов):\n\n💡 «لغو» — отмена."},
+    "gift_note_saved": {
+        "fa": "✅ پیام همراه هدیه ذخیره شد! حالا هدیه رو تأیید کن 👇",
+        "en": "✅ Message saved! Confirm the gift 👇",
+        "ru": "✅ Сообщение сохранено! Подтвердите подарок 👇"},
+    "gift_note_removed": {
+        "fa": "🗑 پیام همراه حذف شد. حالا هدیه رو تأیید کن 👇",
+        "en": "🗑 Message removed. Confirm the gift 👇",
+        "ru": "🗑 Сообщение удалено. Подтвердите подарок 👇"},
+    "gift_note_line": {"fa": "💌 پیام همراه هدیه:", "en": "💌 Message with the gift:", "ru": "💌 Сообщение к подарку:"},
+
+    # ================ v2.16: coin toast + add-friend confirm ================
+    "coin_toast": {"fa": "سکه هات به {n} تا رسید", "en": "Your coins are now {n}",
+                   "ru": "Ваш баланс: {n} монет"},
+    "addfriend_confirm_ask": {
+        "fa": "آیا مطمئنی میخوای همچت {name} رو به دوستانت اضافه کنی؟",
+        "en": "Do you really want to add {name} to your friends?",
+        "ru": "Вы точно хотите добавить {name} в друзья?"},
+    "btn_friend_yes": {"fa": "بله", "en": "Yes", "ru": "Да"},
+    "btn_friend_no": {"fa": "خیر", "en": "No", "ru": "Нет"},
 }
 
 
