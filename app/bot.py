@@ -294,13 +294,44 @@ async def retire_controls(user: User, chat_id: int) -> None:
 def ended_cta(lang: str, chat_id: int):
     # No arbitrary final message: a single neutral, consent-based request.
     label = {"fa":"↩️ درخواست اتصال مجدد (با هزینه)","en":"↩️ Request reconnect (paid)","ru":"↩️ Запросить соединение (платно)"}.get(lang,"↩️ درخواست اتصال مجدد (با هزینه)")
-    return search_cta(lang) + [[btn(label,f"m:recon:{chat_id}")]]
+    return post_chat_cta(lang, chat_id) + [[btn(label,f"m:recon:{chat_id}")]]
 
 
 def search_cta(lang: str):
     """Inline CTA attached to 'not in chat' style messages."""
     return kb([btn(tr(lang, "btn_search"), "search")],
               [btn(tr(lang, "btn_find_hamchat"), "find_hamchat")])
+
+
+def post_chat_cta(lang: str, chat_id: int):
+    """Ended-chat actions pin the original partner, never the current chat."""
+    return search_cta(lang) + [[btn(tr(lang, "btn_add_partner_friend"), f"ef:{chat_id}:ask")]]
+
+
+async def ended_friend_flow(user: User, chat_id: int, *, confirm: bool = False) -> None:
+    from . import commerce, friends_v2
+    key, name, rows = "ended_friend_unavailable", "", None
+    async with session_scope() as s:
+        chat = await s.get(Chat, chat_id)
+        if (chat and chat.status in ("ended", "terminated")
+                and (chat.kind or "anon") == "anon"
+                and user.id in (chat.user_a_id, chat.user_b_id)):
+            # Same stable lock order as commerce; repeat authorization at YES.
+            users = await commerce.lock_users(s, [chat.user_a_id, chat.user_b_id])
+            me = users.get(user.id)
+            target = users.get(chat.user_b_id if user.id == chat.user_a_id else chat.user_a_id)
+            if await commerce.allowed_pair(s, me, target):
+                name = target.display_name
+                if await friends_v2.is_friend(s, me.id, target.id):
+                    key = "friend_exists"
+                elif confirm:
+                    await friends_v2.add_friend(s, me.id, target.id)
+                    key = "friend_added"
+                else:
+                    key = "addfriend_confirm_ask"
+                    rows = kb([btn(tr(user.language, "btn_friend_yes"), f"ef:{chat_id}:yes", "success"),
+                               btn(tr(user.language, "btn_friend_no"), f"ef:{chat_id}:no")])
+    await send(user, key, name=name, keyboard=rows)
 
 
 async def main_menu(user: User) -> None:
@@ -2015,7 +2046,7 @@ async def run_match_cycle() -> None:
         for index,user in enumerate((ua,ub)):
             if delivered[index]:
                 await retire_controls(user,chat_id)
-                await send(user,"partner_left",keyboard=search_cta(user.language))
+                await send(user,"partner_left",keyboard=post_chat_cta(user.language, chat_id))
 
 
 async def send_match_card(me: User, other: User, chat_id: int, card: str,
@@ -3572,7 +3603,7 @@ async def handle_message(platform: str, msg: dict) -> None:
                     await _notify_ban(user, await service.active_ban(s, user))
                     partner_notify = await service.active_chat_for(s, partner.id)
                     if partner_notify:
-                        await send(partner, "partner_left", keyboard=search_cta(partner.language))
+                        await send(partner, "partner_left", keyboard=post_chat_cta(partner.language, partner_notify.id))
                 return
 
         # charge sender BEFORE delivery; refund if delivery fails
@@ -3895,6 +3926,17 @@ async def handle_callback(platform: str, query: dict) -> None:
         app_cfg = await service.get_setting(s, "app")
         if app_cfg.get("maintenanceMode") and not await _is_admin(user):
             await send(user, "maintenance")
+            return
+        if data.startswith("ef:"):
+            parts = data.split(":")
+            if (len(parts) != 3 or not parts[1].isascii() or not parts[1].isdigit()
+                    or len(parts[1]) > 18 or parts[2] not in ("ask", "yes", "no")):
+                return
+            await s.commit()
+            if parts[2] in ("yes", "no"):
+                await _close_confirm_dialog(platform, query)
+            if parts[2] != "no":
+                await ended_friend_flow(user, int(parts[1]), confirm=parts[2] == "yes")
             return
         if data.startswith("lk:"):
             # v2.11: ❤️/🤍 like on a partner card — lk:<chat_id>[:m]
