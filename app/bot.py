@@ -1230,6 +1230,16 @@ async def begin_registration(user: User) -> None:
     await send(user, "rules_full", keyboard=kb([btn(tr(user.language, "accept"), "accept_rules")]))
 
 
+async def start_birth_step(user: User) -> None:
+    """v2.19: name → photo → birthdate. Opens the birthdate step (calendar
+    choice) from the photo step (saved or skipped)."""
+    user.state = _st_with_after(user.state, {"step": "birth_calendar"})
+    await send(user, "birth_intro", keyboard=kb(
+        [btn(tr(user.language, "birth_jalali"), "bcal_jalali"),
+         btn(tr(user.language, "birth_gregorian"), "bcal_gregorian")],
+        [btn(tr(user.language, "btn_back_step"), "back_name")]))
+
+
 # v2.3.4: hard registration gate — nothing outside the signup FSM may be used
 # until age is set and the rules are accepted.
 REG_CB_PREFIXES = ("lang_", "reg_", "bage_", "bcal_", "bmon_", "bday_", "byear_", "bypage_")
@@ -1264,6 +1274,11 @@ async def resume_registration(user: User) -> None:
     step = state.get("step")
     cal = state.get("calendar", "jalali")
     await send(user, "reg_resume_hint")
+    if step == "photo":
+        # v2.19: the signup photo step — repeat the dedicated prompt
+        await send(user, "ask_photo_reg", keyboard=kb(
+            [btn(tr(user.language, "btn_skip_photo"), "reg_skip_photo")]))
+        return
     if step == "gender":
         await send(user,"ask_gender",keyboard=kb([btn(tr(user.language,"girl"),"reg_female"),btn(tr(user.language,"boy"),"reg_male")]))
         return
@@ -3378,7 +3393,11 @@ async def handle_message(platform: str, msg: dict) -> None:
             # /search, /profile, /store … used to bypass the whole signup.
             if (needs_registration(user) and cmd.split("@")[0].lower()
                     not in ("/start", "/help", "/language")):
-                await resume_registration(user)
+                if low_cmd == "/skip" and step == "photo":
+                    # v2.19: /skip also works on the signup photo step
+                    await start_birth_step(user)
+                else:
+                    await resume_registration(user)
                 await s.commit()
                 return
             await handle_command(user, cmd, args.strip())
@@ -3414,9 +3433,18 @@ async def handle_message(platform: str, msg: dict) -> None:
             if not msg.get("photo"):
                 # v2.8: text/stickers here used to answer «profile updated»
                 # although nothing changed — ask again (لغو / /skip still work).
-                await send(user, "ask_photo")
+                # v2.19: inside the signup the dedicated prompt (with the
+                # inappropriate-photo ban warning) is repeated instead.
+                await send(user, "ask_photo_reg" if needs_registration(user) else "ask_photo")
                 return
             user.photo_file_id = msg["photo"][-1].get("file_id")
+            if needs_registration(user):
+                # v2.19: the photo is a signup step — store it and continue
+                # to the birthdate selection
+                await s.commit()
+                await send(user, "reg_photo_saved")
+                await start_birth_step(user)
+                return
             user.state = None
             await send(user, "profile_updated")
             await show_profile(user)
@@ -3436,12 +3464,11 @@ async def handle_message(platform: str, msg: dict) -> None:
                 await send(user, "name_rejected")
                 return
             user.display_name = name
-            # v2.2 (item 4): birthdate replaces the free-text age question
-            user.state = _st_with_after(user.state, {"step": "birth_calendar"})
-            await send(user, "birth_intro", keyboard=kb(
-                [btn(tr(user.language, "birth_jalali"), "bcal_jalali"),
-                 btn(tr(user.language, "birth_gregorian"), "bcal_gregorian")],
-                [btn(tr(user.language, "btn_back_step"), "back_name")]))
+            # v2.19: the profile-photo step now sits between the name and the
+            # birthdate (skippable, with the inappropriate-photo ban warning)
+            user.state = _st_with_after(user.state, {"step": "photo"})
+            await send(user, "ask_photo_reg", keyboard=kb(
+                [btn(tr(user.language, "btn_skip_photo"), "reg_skip_photo")]))
             return
         if step in ("birth_calendar",):
             await send(user, "invalid_input")
@@ -4133,6 +4160,14 @@ async def handle_callback(platform: str, query: dict) -> None:
             user.accepted_rules_at = utcnow()
             user.state = _st_with_after(user.state, {"step": "name"})
             await send(user, "ask_name")
+            return
+        if data == "reg_skip_photo":
+            # v2.19: «⏭ رد کردن» on the signup photo step — continue without
+            # a photo (a stale tap re-enters the FSM at the right step)
+            if (user.state or {}).get("step") != "photo":
+                await resume_registration(user)
+                return
+            await start_birth_step(user)
             return
         if data in ("reg_female", "reg_male"):
             # v2.3.4: final sanity check — gender can only finalize a signup

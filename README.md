@@ -109,6 +109,12 @@ Before this, a chat report took two taps (🚩 → reason). It could be filed th
 - **Storage & migration:** `anon_messages` gained `msg_type` and `media_file_id` (`20261211_anon_dm`, idempotent add-column, backfill inserts legacy snapshots as `msg_type='text'`); the owner message export prefixes media rows with `[رسانه: <type>]`.
 - Tests: `tests/test_anon_dm.py` (keyboard placement, hub buttons, receive links, explicit found/miss/self lookup, text + photo + cross-platform voice delivery, blocking, out-of-coins, unsupported types, profanity caption) and the rewritten `test_all.py` hub flow.
 
+## Explicit rules and a skippable signup photo step (2026-12-11, v2.19)
+
+- **Rules copy is explicit now** (fa/en/ru, same 8 numbered items): 1 — any swearing, insults, threats and harassment are forbidden; 2 — asking to chat in DMs / continuing outside the bot AND sharing contact info are forbidden; 3 — any request for or sending of sexual / +18, obscene, violent or illegal content is forbidden; 4 — spam and doxxing; 5 — report path; 6 — progressive enforcement; 7 — **minimum age 13**; 8 — **impersonation is forbidden**. The automatic profanity/contact filters already enforce items 1–3 (they block such messages and file violations), so the text now matches the bot's real behaviour.
+- **The signup gains a profile-photo step right after the name** (v2.19): name → 📷 photo (optional) → birthdate → gender. The prompt (`ask_photo_reg`) carries the «⚠️ inappropriate or +18 photos lead to an account ban» warning, and the step is skippable via the «⏭ رد کردن» button (`reg_skip_photo`) or `/skip`. A saved photo is confirmed and the flow continues to the birthdate selection; a non-photo message re-prompts; an interrupted signup re-enters at the photo step (`resume_registration`). The post-signup edit-photo path keeps the old prompt and «updated» answer.
+- Tests: `tests/test_v219_rules_photo.py` (rules copy in all three languages, warning + skip button, photo saved → birthdate, both skip paths, resume, full signup with a photo, unchanged edit path); the registration helper and four manual signup sequences in `tests/test_all.py` insert the skip.
+
 ## Local start
 
 ```sh
