@@ -15,6 +15,7 @@ MIGRATION_VERSIONS: tuple[str, ...] = (
     "20261128_hardening_v1",
     "20261210_anon_history",
     "20261210_live_balances",
+    "20261211_anon_dm",
 )
 
 INDEXES = [
@@ -82,15 +83,30 @@ async def migrate(engine):
                 sync, tables=[_db_anon.AnonMessage.__table__]))
             # Historical threads retained only the latest incoming text. Do not
             # invent older content or attribute replies to the original sender.
+            # v2.18: the table carries msg_type/media_file_id now — the legacy
+            # snapshot rows are text, so they are inserted with msg_type='text'.
             await conn.execute(text("""
                 INSERT INTO anon_messages
-                (thread_id, sender_id, recipient_id, text, status, is_reply, legacy_snapshot, created_at)
-                SELECT t.id, t.sender_id, t.owner_id, t.last_text, 'legacy_snapshot',
-                       false, true, t.updated_at
+                (thread_id, sender_id, recipient_id, text, msg_type, media_file_id,
+                 status, is_reply, legacy_snapshot, created_at)
+                SELECT t.id, t.sender_id, t.owner_id, t.last_text, 'text', NULL,
+                       'legacy_snapshot', false, true, t.updated_at
                 FROM anon_threads t WHERE t.last_text IS NOT NULL AND t.last_text <> ''
                 AND NOT EXISTS (SELECT 1 FROM anon_messages m WHERE m.thread_id = t.id)
             """))
             await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261210_anon_history')"))
+        if "20261211_anon_dm" not in applied:
+            # v2.18: anonymous messages gained media support — the message kind
+            # and the source-platform file id are kept with every record
+            # (idempotent add-column, like the live_balances block above).
+            # Runs AFTER the anon_history block so the table always exists.
+            from . import db as _db_dm
+            columns = await conn.run_sync(_db_dm._sync_columns, "anon_messages")
+            for name, ddl in (("msg_type", "VARCHAR(16) NOT NULL DEFAULT 'text'"),
+                              ("media_file_id", "VARCHAR(256)")):
+                if name not in columns:
+                    await conn.execute(text(f"ALTER TABLE anon_messages ADD COLUMN {name} {ddl}"))
+            await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261211_anon_dm')"))
         if "20261128_commerce_v2" not in applied:
             from . import db
             tables = [db.MemberProfile.__table__,db.ShopQuote.__table__,db.MemberGrant.__table__,

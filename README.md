@@ -99,6 +99,16 @@ Before this, a chat report took two taps (🚩 → reason). It could be filed th
 - **Anonymous messages:** the reason is followed by a confirmation that quotes the exact reported message. The same daily cap and suspension apply. The owner's reply no longer overwrites the sender's message used as evidence.
 - New columns `reports.evidence` (JSON) and `reports.trusted` are added in place at startup (`db.ensure_added_columns`).
 
+## Anonymous-message hub with explicit target lookup and media (2026-12-11, v2.18)
+
+- **One entry point next to «شروع گفت‌وگو»:** the home reply keyboard now carries «💌 پیام ناشناس» on the same row (also while searching). It opens the hub question «بفرستی یا دریافت کنی؟» with two glass buttons — 📤 ارسال and 📥 دریافت — plus back. The old mystery `/msg` flow (neutral result, hidden lookup) is fully replaced: `/msg` and the legacy `direct_msg` button data open the hub (`app/bot.py`).
+- **ارسال (send):** the bot asks for the numeric ID or @username and answers EXPLICITLY — «✅ همچت پیدا شد» arms the message step (a corrected ID can be typed right away; «بازگشت»/«لغو» disarm it), «❌ عضو ربات نیست» offers a retry, and messaging yourself gets the old funny refusal. Lookup reuses the v2.15 resolver (@username case-insensitive, numeric platform ID, public ID, own platform preferred).
+- **Any media, like the chat:** the message step accepts everything the chat relay supports — text, photo, video, voice, GIF, music, file, sticker, video note, location, contact — with a caption. Media rides `relay_media` (file-id re-send on the same platform, download+upload across platforms) and carries the anonymous header + Reply/Report/Block buttons. Admin media-type switches, cross-platform size/kind rules and profanity/contact moderation of text and captions apply before anything is charged.
+- **Economics:** a hub send costs `messageCost` (default 1 coin, ledger type `anon_dm`) and the sender now gets the explicit result — «✅ ارسال شد» or a polite failure with a full refund (recipient blocked the sender, anon notifications off, unreachable, media rules, or out of coins). Friend DMs (`deliver_friend_message`) reuse the same machinery but stay free (`charge=False`), exactly as before.
+- **دریافت (receive):** shows the user's own Telegram + Bale anonymous links with the native copy buttons (the existing `anon_link_info` screen).
+- **Storage & migration:** `anon_messages` gained `msg_type` and `media_file_id` (`20261211_anon_dm`, idempotent add-column, backfill inserts legacy snapshots as `msg_type='text'`); the owner message export prefixes media rows with `[رسانه: <type>]`.
+- Tests: `tests/test_anon_dm.py` (keyboard placement, hub buttons, receive links, explicit found/miss/self lookup, text + photo + cross-platform voice delivery, blocking, out-of-coins, unsupported types, profanity caption) and the rewritten `test_all.py` hub flow.
+
 ## Local start
 
 ```sh

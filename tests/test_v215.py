@@ -230,7 +230,7 @@ async def test_gift_and_anonymous_message_from_the_found_panel(adapters):
     await t.press("find_hamchat")
     await t.say("@yasmin")
     await t.press(f"findmsg:{target.id}")
-    assert t.got("ask_msg_text")
+    assert t.got("anon_target_found")
     async with db.session_scope() as s:
         st = (await s.get(db.User, (await t.user()).id)).state or {}
         assert st.get("step") == "direct_msg_text" and st.get("target") == target.id

@@ -810,8 +810,10 @@ async def test_anon_link_flow(adapters):
 
 
 @pytest.mark.asyncio
-async def test_direct_message_mystery(adapters):
-    """/msg: sender never learns the delivery result."""
+async def test_anon_message_hub_explicit_flow(adapters):
+    """v2.18 /msg → hub «بفرستی یا دریافت کنی؟»: the target lookup answers
+    EXPLICITLY («کاربر پیدا شد» / «عضو ربات نیست») and the delivered message
+    stays anonymous. Replaces the old mystery flow (neutral-only answer)."""
     from app import bot as bot_mod
     tg, _ = adapters
     await register_via_bot(adapters, "telegram", "960", "Sender", 25, "male")
@@ -820,18 +822,37 @@ async def test_direct_message_mystery(adapters):
         t = (await s.execute(select(User).where(User.platform_user_id == "961"))).scalar_one()
         t.username = "known_target"
     tg.sent.clear()
+    # /msg opens the hub with the Send/Receive choice
     await bot_mod.process_update("telegram", {"update_id": 3100, "message": {
         "message_id": 1, "chat": {"id": 960}, "from": {"id": 960}, "text": "/msg"}})
-    await bot_mod.process_update("telegram", {"update_id": 3101, "message": {
-        "message_id": 2, "chat": {"id": 960}, "from": {"id": 960}, "text": "@known_target"}})
+    hub = [m for m in tg.sent if m[0] == "960" and "پیام ناشناس" in str(m[1])]
+    assert hub
+    kb_actions = {b.get("callback_data") for row in (hub[-1][2] or []) for b in row}
+    assert {"anon_send", "anon_recv", "back_home"} <= kb_actions
+    # «ارسال» → ask for the numeric ID / @username
+    await bot_mod.process_update("telegram", {"update_id": 3101, "callback_query": {
+        "id": "c1", "from": {"id": 960}, "message": {"chat": {"id": 960}}, "data": "anon_send"}})
+    assert any(m[0] == "960" and "@username" in str(m[1]) for m in tg.sent)
+    # unknown user → explicit miss, no message step is armed
     await bot_mod.process_update("telegram", {"update_id": 3102, "message": {
-        "message_id": 3, "chat": {"id": 960}, "from": {"id": 960}, "text": "پیام محرمانه"}})
-    # target received the anonymous message
+        "message_id": 2, "chat": {"id": 960}, "from": {"id": 960}, "text": "@nobody_here"}})
+    assert any(m[0] == "960" and "عضو ربات نیست" in str(m[1]) for m in tg.sent)
+    async with db.session_scope() as s:
+        st = (await s.get(User, (await s.execute(
+            select(User).where(User.platform_user_id == "960"))).scalar_one().id)).state
+        assert not st or st.get("step") != "direct_msg_text"
+    # known user → explicit hit + the message step
+    await bot_mod.process_update("telegram", {"update_id": 3103, "message": {
+        "message_id": 3, "chat": {"id": 960}, "from": {"id": 960}, "text": "@known_target"}})
+    assert any(m[0] == "960" and "همچت پیدا شد" in str(m[1]) for m in tg.sent)
+    await bot_mod.process_update("telegram", {"update_id": 3104, "message": {
+        "message_id": 4, "chat": {"id": 960}, "from": {"id": 960}, "text": "پیام محرمانه"}})
+    # target received the anonymous message (never any sender identity)
     assert any(t_[0] == "961" and "پیام محرمانه" in str(t_[1]) for t_ in tg.sent)
-    # sender got only the neutral message — no delivery confirmation
+    # sender now gets the explicit delivery confirmation
     sender_msgs = [str(t_[1]) for t_ in tg.sent if t_[0] == "960"]
-    assert any("ثبت شد" in m for m in sender_msgs)
-    assert not any("موفق" in m and "ارسال" in m and "ثبت" not in m for m in sender_msgs)
+    assert any("ناشناس ارسال شد" in m for m in sender_msgs)
+    assert not any("عضو ربات نیست" in m for m in sender_msgs[-2:])
 
 
 @pytest.mark.asyncio

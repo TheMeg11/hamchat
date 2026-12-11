@@ -15,7 +15,8 @@ async def test_navigation_categories_have_no_more_or_subscription_entry(adapters
     u = await mk_user(coins=32)
     kb = await bot.reply_keyboard(u, "home")
     actions = [[keyboards.action_for(label) for label in row] for row in kb["keyboard"]]
-    assert actions == [["search"], ["friends_list", "profile"], ["wallet", "rewards"], ["settings_help"]]
+    # v2.18: the anon-message hub sits next to «شروع گفت‌وگو» on row 1
+    assert actions == [["search", "anon_hub"], ["friends_list", "profile"], ["wallet", "rewards"], ["settings_help"]]
     assert set(commerce.PRODUCTS).isdisjoint({"vip30", "pass60", "links", "starters"})
     async with db.session_scope() as s:
         await service.set_setting(s, "monetization", {"vip30": 999, "pass60": 50, "links": 20})

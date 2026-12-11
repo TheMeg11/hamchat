@@ -148,6 +148,7 @@ def build_markup(keyboard, *, colors: bool) -> Optional[dict]:
 # label key -> bot action (callback data handled by bot.handle_callback)
 _ACTIONS = {
     "btn_search": "search", "btn_stop_search": "stop_search", "btn_games_hub": "gh:home",
+    "btn_anon_hub": "anon_hub",
     "btn_friends": "friends_list", "btn_profile": "profile", "btn_rk_store": "wallet",
     "btn_settings_help": "settings_help", "btn_rewards": "rewards", "btn_home_more": "home_more", "btn_admin": "admin_open",
     "btn_next": "chat_next", "btn_end": "chat_end", "btn_room_end": "chat_end",
@@ -180,7 +181,10 @@ def home_keyboard(lang: str, *, searching: bool = False, admin: bool = False) ->
     # Overhaul 2026-12-09 (§15): the top-level «game with friends» entry is
     # consolidated into 👥 دوستان; friend-room games are reached from the
     # friends menu (and old gh: links keep working).
-    rows = [[_label(lang, "btn_stop_search" if searching else "btn_search")],
+    # v2.18: the anonymous-message hub button sits NEXT TO the start-chat
+    # button, on both the idle and the searching variant of row 1.
+    rows = [[_label(lang, "btn_stop_search" if searching else "btn_search"),
+             _label(lang, "btn_anon_hub")],
             [_label(lang, "btn_friends"), _label(lang, "btn_profile")],
             [_label(lang, "btn_rk_store"), _label(lang, "btn_rewards")],
             [_label(lang, "btn_settings_help")]]
