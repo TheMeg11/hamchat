@@ -509,7 +509,8 @@ async def test_recovery_after_interrupted_paid_delivery(adapters):
     r = await reconnect.prepare(a.id, cid)
     async with db.session_scope() as s:
         rdb = await s.get(db.ReconnectRequest, r.id)
-        await service.debit(s, await s.get(db.User, a.id), rdb.coins, "reconnect_cost")
+        await service.debit(s, await s.get(db.User, a.id), rdb.coins, "reconnect_cost",
+                            idempotency_key=f"reconnect:{r.id}")
         new = db.Chat(user_a_id=a.id, user_b_id=b.id, age_group="18-60")
         s.add(new)
         await s.flush()

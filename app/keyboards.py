@@ -201,13 +201,6 @@ def chat_keyboard(lang: str, *, friend: bool = False, admin: bool = False,
                 [_label(lang, "btn_rk_fun"), _label(lang, "btn_chat_safety")],
                 [_label(lang, "btn_chat_tools"), _label(lang, "btn_add_partner_friend")],
                 [_label(lang, "btn_end")]]
-    if own_balance is not None and partner_balance is not None:
-        rows.insert(0, [
-            {"text": tr(lang, key, n=value),
-             "style": "danger" if value < 10 else None}
-            for key, value in (("btn_balance_self", own_balance),
-                               ("btn_balance_partner", partner_balance))
-        ])
     if admin:
         rows.append([_label(lang, "btn_admin")])
     return {"keyboard": rows, "mode": "room" if friend else "chat",

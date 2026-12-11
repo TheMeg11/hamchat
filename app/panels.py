@@ -1,19 +1,10 @@
-"""Single-active-keyboard bookkeeping (v2.5).
+"""Independent match-card and transient-menu keyboard bookkeeping.
 
-Problem (user report): every relayed chat message carried a full inline
-keyboard, and after the chat ended those stale keyboards still offered
-«next / end / report / block / gift». Users pressed them and got confusing
-results — `next` silently re-queued them into the search queue.
-
-Solution implemented here:
-- Every message that carries a keyboard is registered as the chat's *panel*.
-- Sending a new panel strips the keyboard of the previous panel message of the
-  same user, so at most ONE message in the conversation has buttons.
-- Chat-control panels additionally remember which chat they belong to, so when
-  that chat ends the keyboard is replaced by a «find a new partner» CTA.
-- Everything is best-effort: a panel may be too old to edit (Bale/Telegram
-  limit edits to 48h), deleted by the user, or lost on restart. Failures are
-  swallowed — the bot never crashes or blocks on a cosmetic edit.
+The initial connected/partner card must keep its full inline controls while
+an active chat opens gift/game/profile/safety menus. Temporary menus still
+replace one another. Only explicit retirement of that chat replaces the match
+card with a search CTA; callbacks remain chat-scoped even if an edit fails.
+Live balance rows on relayed messages have their own persistent bookkeeping.
 """
 from __future__ import annotations
 
@@ -27,14 +18,15 @@ log = logging.getLogger("kanar.panels")
 
 # RUNTIME["panels"] = { "<platform>:<user_id>": (message_id, kind, chat_id) }
 _PANELS = "panels"
+_MATCH_PANELS = "match_panels"
 
 
 def _key(platform: str, platform_user_id) -> str:
     return f"{platform}:{platform_user_id}"
 
 
-def _map() -> dict:
-    panels = RUNTIME.setdefault(_PANELS, OrderedDict())
+def _map(name: str = _PANELS) -> dict:
+    panels = RUNTIME.setdefault(name, OrderedDict())
     while len(panels) > 10000:
         panels.pop(next(iter(panels)))
     return panels
@@ -42,6 +34,10 @@ def _map() -> dict:
 
 def get(platform: str, platform_user_id):
     return _map().get(_key(platform, platform_user_id))
+
+
+def get_match(platform: str, platform_user_id):
+    return _map(_MATCH_PANELS).get(_key(platform, platform_user_id))
 
 
 async def strip(adp, platform: str, platform_user_id, message_id,
@@ -127,10 +123,12 @@ async def drain(timeout: float = 10.0, token=None) -> None:
 
 
 def _register(adp, platform: str, platform_user_id, res, kind: str, chat_id) -> None:
-    prev = _map().get(_key(platform, platform_user_id))
+    # Match cards are never superseded by transient menus (or vice versa).
+    registry = _map(_MATCH_PANELS if kind == "match" else _PANELS)
+    prev = registry.get(_key(platform, platform_user_id))
     if prev and prev[0] and prev[0] != (res or {}).get("message_id"):
         _background(strip(adp, platform, platform_user_id, prev[0]))
-    _map()[_key(platform, platform_user_id)] = ((res or {}).get("message_id"), kind, chat_id)
+    registry[_key(platform, platform_user_id)] = ((res or {}).get("message_id"), kind, chat_id)
 
 
 def _retire_previous(adp, platform: str, platform_user_id) -> None:
@@ -145,8 +143,8 @@ async def send(adp, platform: str, platform_user_id, text: str,
                chat_id: Optional[int] = None, reply_to: Optional[int] = None) -> dict:
     """Send a message and register it as the active panel.
 
-    The previous panel of the same user loses its keyboard right after the new
-    message is on its way, so there is never more than one live keyboard.
+    Previous transient menus are replaced, but the initial match card is kept
+    in its own registry and remains interactive throughout the active chat.
     v2.11: ``keyboard`` may also be a normal (reply) keyboard dict; those are
     persistent, so they never become «the panel» — but a home-menu one
     (``retire``) strips the previous glass panel.
@@ -157,7 +155,7 @@ async def send(adp, platform: str, platform_user_id, text: str,
         if keyboard.get("retire"):
             _retire_previous(adp, platform, platform_user_id)
         return res
-    if kind == "chat" and chat_id and keyboard:
+    if kind in ("chat", "match") and chat_id and keyboard:
         keyboard = [[{**button, "callback_data": f"c:{chat_id}:" + button["callback_data"]}
             if button.get("callback_data", "").startswith("chat_") else dict(button)
             for button in row] for row in keyboard]
@@ -174,7 +172,7 @@ async def send_media(adp, platform: str, platform_user_id, msg_type: str,
                      keyboard: Optional[list] = None, kind: str = "panel",
                      chat_id: Optional[int] = None) -> dict:
     """Same as send() but for media messages (photo cards at match time)."""
-    if kind == "chat" and chat_id and keyboard:
+    if kind in ("chat", "match") and chat_id and keyboard:
         keyboard = [[{**button, "callback_data": f"c:{chat_id}:" + button["callback_data"]}
             if button.get("callback_data", "").startswith("chat_") else dict(button)
             for button in row] for row in keyboard]
@@ -188,13 +186,18 @@ async def send_media(adp, platform: str, platform_user_id, msg_type: str,
 async def retire_chat(platform: str, platform_user_id, chat_id: int,
                       cta: Optional[list]) -> bool:
     """Turn the chat-control panel of a finished chat into a search CTA."""
-    rec = _map().get(_key(platform, platform_user_id))
-    if not rec or rec[1] != "chat" or rec[2] != chat_id:
-        return False
-    _map().pop(_key(platform, platform_user_id), None)
+    key = _key(platform, platform_user_id)
     adp = RUNTIME.get(f"adapter_{platform}")
-    return await strip(adp, platform, platform_user_id, rec[0], cta)
+    results = []
+    for name in (_PANELS, _MATCH_PANELS):
+        registry = _map(name)
+        rec = registry.get(key)
+        if rec and rec[1] in ("chat", "match") and rec[2] == chat_id:
+            registry.pop(key, None)
+            results.append(await strip(adp, platform, platform_user_id, rec[0], cta))
+    return any(results)
 
 
 def forget(platform: str, platform_user_id) -> None:
     _map().pop(_key(platform, platform_user_id), None)
+    _map(_MATCH_PANELS).pop(_key(platform, platform_user_id), None)

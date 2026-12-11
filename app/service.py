@@ -11,6 +11,7 @@ from sqlalchemy import delete, func, select, update, or_
 from sqlalchemy.exc import IntegrityError
 
 from . import db
+from . import fee_policy
 from .db import (AdminNotification, AllowlistPhrase, Appeal, AppSetting, AuditLog,
                  Ban, Block, Chat, ChatMessage, CoinTransaction,
                  DailyClaim, DictionaryWord, MediaType, Payment, ProcessedUpdate,
@@ -216,6 +217,19 @@ def _record_coin_event(session, user_id: int, before: int, after: int) -> None:
 def _coin_after_commit(sync_session) -> None:
     events = sync_session.info.pop("coin_events", None)
     all_events = sync_session.info.pop("coin_events_all", None)
+    # Commit-only UI work: no send/edit is ever scheduled for rolled-back
+    # messages or chat endings. Import lazily to avoid service/db cycles.
+    from . import live_balances
+    for chat_id in sync_session.info.pop("balance_refresh_chats", set()):
+        live_balances.request(chat_id)
+    if all_events:
+        try:
+            import asyncio
+            task = asyncio.get_running_loop().create_task(live_balances.on_wallet_events(dict(all_events)))
+            _COIN_TASKS.add(task)
+            task.add_done_callback(_COIN_TASKS.discard)
+        except RuntimeError:
+            pass
     if (not events or not COIN_LISTENERS) and (not all_events or not DEBIT_LISTENERS):
         return
     try:
@@ -240,6 +254,16 @@ def _coin_after_rollback(sync_session, previous_transaction=None) -> None:
         return
     sync_session.info.pop("coin_events", None)
     sync_session.info.pop("coin_events_all", None)
+    sync_session.info.pop("balance_refresh_chats", None)
+
+
+def _balance_before_flush(sync_session, flush_context, instances) -> None:
+    # Covers admin termination and every other ORM chat-ending path, not only
+    # service.end_chat(). Actual edits are scheduled only on successful commit.
+    from sqlalchemy import inspect
+    for obj in sync_session.dirty:
+        if isinstance(obj, Chat) and obj.id and inspect(obj).attrs.status.history.has_changes():
+            sync_session.info.setdefault("balance_refresh_chats", set()).add(obj.id)
 
 
 def _install_coin_watch() -> None:
@@ -247,6 +271,7 @@ def _install_coin_watch() -> None:
     from sqlalchemy.orm import Session
     if not event.contains(Session, "after_commit", _coin_after_commit):
         event.listen(Session, "after_commit", _coin_after_commit)
+        event.listen(Session, "before_flush", _balance_before_flush)
         event.listen(Session, "after_soft_rollback", _coin_after_rollback)
 
 
@@ -278,6 +303,8 @@ async def drain_coin_events() -> None:
     import asyncio
     while _COIN_TASKS:
         await asyncio.gather(*list(_COIN_TASKS), return_exceptions=True)
+    from . import live_balances
+    await live_balances.drain()
 
 
 async def _wallet_change(session, user, amount, type_, description, reference_id, idempotency_key):
@@ -300,7 +327,8 @@ async def _wallet_change(session, user, amount, type_, description, reference_id
     if balance is None:
         return None
     set_committed_value(user, "coin_balance", balance)
-    _record_coin_event(session, user.id, balance - amount, balance)
+    if amount:
+        _record_coin_event(session, user.id, balance - amount, balance)
     txn = CoinTransaction(user_id=user.id, amount=amount, balance_after=balance,
         type=type_, description=description, reference_id=reference_id,
         idempotency_key=idempotency_key or None)
@@ -320,7 +348,11 @@ async def debit(session, user: User, amount: int, type_: str, description: str =
                 reference_id: str = "", idempotency_key: str = "") -> Optional[CoinTransaction]:
     if amount <= 0:
         raise ValueError("debit amount must be positive")
-    return await _wallet_change(session, user, -amount, type_, description, reference_id, idempotency_key)
+    charged = await fee_policy.fee_amount(session, user.id, amount, type_)
+    if charged == 0:
+        description = f"[superadmin test: waived {amount}] {description}"
+    # Zero-amount ledger rows preserve idempotency/audit without issuing coins.
+    return await _wallet_change(session, user, -charged, type_, description, reference_id, idempotency_key)
 
 
 async def grant_daily_bonus(session, user: User) -> int:
@@ -642,7 +674,8 @@ async def try_match(session) -> Optional[tuple[User, User, bool]]:
     cost = eco["genderFilterMatchCost"]
     res = await session.execute(select(QueueEntry).join(User, User.id == QueueEntry.user_id)
         .where(User.status == "active", User.bot_blocked == False,
-            or_(QueueEntry.gender_filter == "everyone", User.coin_balance >= cost))
+            or_(QueueEntry.gender_filter == "everyone", User.coin_balance >= cost,
+                fee_policy.superadmin_clause()))
         .order_by(QueueEntry.created_at, QueueEntry.id).limit(500))
     entries = list(res.scalars())
     if len(entries) < 2:
@@ -674,7 +707,9 @@ async def try_match(session) -> Optional[tuple[User, User, bool]]:
                 for uid in sorted((ua.id,ub.id)):
                     await session.execute(select(User.id).where(User.id == uid).with_for_update())
                     await session.refresh(people[uid])
-            if any(e.gender_filter != "everyone" and people[e.user_id].coin_balance < cost for e in (a,b)):
+            if any([e.gender_filter != "everyone" and people[e.user_id].coin_balance <
+                    await fee_policy.fee_amount(session, e.user_id, cost, "gender_filter_cost")
+                    for e in (a,b)]):
                 continue
             chat = Chat(user_a_id=ua.id,user_b_id=ub.id,
                 cross_platform=ua.platform != ub.platform,age_group=a.age_group)
@@ -701,6 +736,7 @@ async def end_chat(session, chat: Chat, reason: str, by_user_id: Optional[int] =
     chat.status = "ended" if reason in ("left", "idle_timeout", "next") else "terminated"
     chat.end_reason = reason
     chat.ended_at = utcnow()
+    session.info.setdefault("balance_refresh_chats", set()).add(chat.id)
     if (chat.kind or "anon") == "friend":
         # v2.9: private friend rooms never feed matching history / referral
         # rewards (a self-made room must not unlock «first chat» bonuses).

@@ -658,6 +658,14 @@ async def lifespan(app: FastAPI):
     for task in list(_BG_TASKS):
         task.cancel()
     await asyncio.gather(*tasks, *list(_BG_TASKS), return_exceptions=True)
+    # Finish/cancel cosmetic balance work before closing adapters/database.
+    # Stored pointers let the next process safely resume on new activity.
+    from . import live_balances
+    try:
+        await asyncio.wait_for(service.drain_coin_events(), timeout=3)
+    except asyncio.TimeoutError:
+        pass
+    await live_balances.shutdown()
     for plat in ("telegram", "bale"):
         adp = RUNTIME.get(f"adapter_{plat}")
         if adp:

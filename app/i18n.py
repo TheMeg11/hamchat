@@ -629,6 +629,7 @@ S = {
                          "en": "🔗 Your friendship invitation link (reusable):\n{link}\n\nAnyone opening it can accept with the explicit «Accept friendship» button — no one is befriended automatically.",
                          "ru": "🔗 Ваша ссылка-приглашение (многоразовая):\n{link}\n\nПринять дружбу можно только кнопкой «Принять дружбу»."},
     "btn_copy_link": {"fa": "📋 کپی لینک", "en": "📋 Copy link", "ru": "📋 Копировать"},
+    "btn_copy_link_telegram": {"fa": "📋 کپی لینک تلگرام", "en": "📋 Copy Telegram link", "ru": "📋 Копировать Telegram-ссылку"},
     "btn_copy_link_bale": {"fa": "📋 کپی لینک بله", "en": "📋 Copy Bale link", "ru": "📋 Копировать Bale-ссылку"},
     "btn_accept_friendship": {"fa": "✅ قبول دوستی", "en": "✅ Accept friendship", "ru": "✅ Принять дружбу"},
     "friend_invite_open": {"fa": "👥 «{name}» تو را به دوستی دعوت کرده است.\nبرای پذیرش، دکمهٔ زیر را بزن:",
@@ -748,6 +749,15 @@ S = {
     "gift_note_line": {"fa": "💌 پیام همراه هدیه:", "en": "💌 Message with the gift:", "ru": "💌 Сообщение к подарку:"},
 
     # ================= balances + add-friend confirm =======================
+    "balance_inline_self": {"fa": "تو: {n}", "en": "You: {n}", "ru": "Ты: {n}"},
+    "balance_inline_partner": {"fa": "هم‌چت: {n}", "en": "Partner: {n}", "ru": "Собеседник: {n}"},
+    "balance_popup": {
+        "fa": "این عدد نمایش‌دهندهٔ موجودی سکه‌هاست.\n🪙 موجودی فعلی تو: {mine}\n🪙 موجودی فعلی هم‌چت: {partner}",
+        "en": "These numbers show coin balances.\n🪙 Your current balance: {mine}\n🪙 Partner's current balance: {partner}",
+        "ru": "Эти числа показывают баланс монет.\n🪙 Ваш текущий баланс: {mine}\n🪙 Баланс собеседника: {partner}"},
+    "balance_popup_expired": {"fa": "این گفت‌وگو دیگر فعال نیست؛ موجودی آن قابل نمایش نیست.",
+                              "en": "This chat is no longer active; its balances are unavailable.",
+                              "ru": "Этот чат больше не активен; баланс недоступен."},
     "btn_balance_self": {"fa": "🪙 موجودی من: {n}", "en": "🪙 My balance: {n}",
                          "ru": "🪙 Мой баланс: {n}"},
     "btn_balance_partner": {"fa": "🪙 موجودی هم‌چت: {n}", "en": "🪙 Partner balance: {n}",

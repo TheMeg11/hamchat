@@ -1,27 +1,25 @@
-"""Reply-keyboard balances and preflight affordability for game requests."""
+"""Inline balance styling, legacy reply taps, and game affordability."""
 import pytest
 from sqlalchemy import func, select
 
 from test_all import adapters, clean_db, mk_user  # noqa: F401
 from test_chat_personas import Persona, pair as persona_pair
 from test_overhaul_games_friends import pair
-from app import bot, commerce, db, keyboards, service, shop_bot, social_games
+from app import bot, commerce, db, keyboards, live_balances, service, shop_bot, social_games
 from app.i18n import LANG_NAMES, tr
 from app.platform import BaleAdapter, TelegramAdapter
 
 
 @pytest.mark.parametrize("mine,partner", [(0, 9), (9, 10), (10, 32), (32, 0)])
-@pytest.mark.parametrize("friend", [False, True])
-def test_balances_share_first_row_and_only_low_balance_is_red(mine, partner, friend):
-    keyboard = keyboards.chat_keyboard("fa", friend=friend, admin=True,
-                                       own_balance=mine, partner_balance=partner)
+def test_inline_balances_share_one_row_and_only_low_balance_is_red(mine, partner):
+    keyboard = live_balances.keyboard("fa", 123, mine, partner)
     for cls in (TelegramAdapter, BaleAdapter):
         # Markup construction needs no network or adapter instance.
         adapter = object.__new__(cls)
-        row = adapter._markup(keyboard)["keyboard"][0]
+        row = adapter._markup(keyboard)["inline_keyboard"][0]
         assert len(row) == 2
-        assert [b["text"] for b in row] == [tr("fa", "btn_balance_self", n=mine),
-                                            tr("fa", "btn_balance_partner", n=partner)]
+        assert [b["text"] for b in row] == [tr("fa", "balance_inline_self", n=mine),
+                                            tr("fa", "balance_inline_partner", n=partner)]
         for button, value in zip(row, (mine, partner)):
             assert (button.get("style") == "danger") == (value < 10)
 
@@ -35,7 +33,7 @@ def test_balance_labels_are_recognised_even_after_language_or_balance_changes():
     assert keyboards.action_for("سلام، موجودی من: ۳۲") is None
 
 
-async def test_ordinary_response_refreshes_both_committed_balances_without_extra_message(adapters):
+async def test_reply_keyboard_has_no_balance_row_and_no_extra_balance_message(adapters):
     tg, _ = adapters
     a, b, _ = await pair(coins_a=32, coins_b=18)
     async with db.session_scope() as s:
@@ -43,15 +41,12 @@ async def test_ordinary_response_refreshes_both_committed_balances_without_extra
         await service.credit(s, await s.get(db.User, b.id), 10, "test", "credit")
     await service.drain_coin_events()
     tg.sent.clear()
-    # a and b are stale detached snapshots; the keyboard must read fresh data.
     await bot.send(a, "chat_controls_hint")
     assert len(tg.sent) == 1
-    row = tg.sent[0][2]["keyboard"][0]
-    assert row[0] == {"text": tr("fa", "btn_balance_self", n=9), "style": "danger"}
-    assert row[1] == {"text": tr("fa", "btn_balance_partner", n=28), "style": None}
-    opposite = await bot.reply_keyboard(b, "chat")
-    assert opposite["keyboard"][0][0]["text"] == tr("fa", "btn_balance_self", n=28)
-    assert opposite["keyboard"][0][1]["style"] == "danger"
+    for friend in (False, True):
+        markup = keyboards.chat_keyboard("fa", friend=friend)
+        labels = [b for row in markup["keyboard"] for b in row]
+        assert not any(keyboards.action_for(label) == "chat_balance" for label in labels)
 
 
 async def test_balance_tap_is_not_relayed_or_charged_and_stale_tap_is_safe(adapters):

@@ -21517,6 +21517,13 @@ const Qu = [
       permission: "chats.view_reported",
     },
     {
+      path: "/anonymous-messages",
+      label: "پیام ناشناس",
+      group: "عملیات و پایش",
+      icon: Vs,
+      permission: "chats.view_all",
+    },
+    {
       path: "/reports",
       label: "گزارش‌ها",
       group: "نظارت و ایمنی",
@@ -57411,7 +57418,6 @@ function gme() {
           ],
         }),
       }),
-      u.jsx(AnonymousMessages, {}),
       u.jsxs("div", {
         className: "grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3",
         children: [
@@ -65640,6 +65646,18 @@ function Vme() {
     : u.jsx(en, {});
 }
 const {AnonymousMessages, WalletSupply, UserRecords} = createAdminActivity({b,u,Te,Bt});
+function AnonymousMessagesScreen() {
+  const { isOwner, hasPermission } = Bt();
+  if (!isOwner || !hasPermission("chats.view_all")) return u.jsx(en, {});
+  return u.jsxs("div", {
+    className: "space-y-6",
+    children: [
+      u.jsx(tn, { title: "پیام ناشناس", description: "تاریخچه پیام‌های ناشناس و پاسخ‌ها، فرستنده، گیرنده و وضعیت تحویل؛ دسترسی مخصوص سوپرادمین." }),
+      u.jsx(AnonymousMessages, {}),
+    ],
+  });
+}
+
 const MonetizationScreen = createMonetizationScreen({b,u,Te,Ke,Ae,ln,Bt});
 const ReferralEarningsScreen = createReferralEarningsScreen({b,u,Te,Ke,Ae,ln,Bt,fe,xr,Ms,ve});
 const PasswordChangeForm = createPasswordChangeForm({b,u,ln,Te,Ke,Ae});
@@ -66271,6 +66289,7 @@ function qme() {
                 u.jsx(zt, { path: "/", element: u.jsx(gme, {}) }),
                 u.jsx(zt, { path: "/users", element: u.jsx(UsersManagerScreen, {}) }),
                 u.jsx(zt, { path: "/chats", element: u.jsx(xme, {}) }),
+                u.jsx(zt, { path: "/anonymous-messages", element: u.jsx(AnonymousMessagesScreen, {}) }),
                 u.jsx(zt, { path: "/reports", element: u.jsx(wme, {}) }),
                 u.jsx(zt, { path: "/moderation", element: u.jsx(jme, {}) }),
                 u.jsx(zt, { path: "/bans", element: u.jsx(Sme, {}) }),

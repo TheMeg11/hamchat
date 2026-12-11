@@ -136,6 +136,9 @@ class Chat(Base):
     ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
     last_activity_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow)
     message_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Live-balance markup is independent of the match/control-card panel.
+    balance_message_a: Mapped[Optional[int]] = mapped_column(BigInteger(), default=None)
+    balance_message_b: Mapped[Optional[int]] = mapped_column(BigInteger(), default=None)
     has_report: Mapped[bool] = mapped_column(Boolean, default=False)
     # v2.9: "anon" = random anonymous match, "friend" = private game room
     # opened from a one-time invite link / friends-list invite.
@@ -161,6 +164,7 @@ class ChatMessage(Base):
     # to the matching message in the partner's chat
     src_msg_id: Mapped[Optional[int]] = mapped_column(BigInteger(), default=None)
     dst_msg_id: Mapped[Optional[int]] = mapped_column(BigInteger(), default=None)
+    __table_args__ = (Index("ix_chat_latest_received", "chat_id", "sender_id", "id"),)
 
 
 class Block(Base):
@@ -745,6 +749,8 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "notified_at": {"postgresql": "TIMESTAMP", "sqlite": "DATETIME"},
     },
     "chats": {
+        "balance_message_a": {"postgresql": "BIGINT", "sqlite": "BIGINT"},
+        "balance_message_b": {"postgresql": "BIGINT", "sqlite": "BIGINT"},
         "kind": {"postgresql": "VARCHAR(12) NOT NULL DEFAULT 'anon'",
                  "sqlite": "VARCHAR(12) NOT NULL DEFAULT 'anon'"},
     },

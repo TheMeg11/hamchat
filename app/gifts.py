@@ -122,7 +122,9 @@ async def record_purchase(session, quote) -> db.GiftEvent | None:
         kind="visual", sku=quote.sku, sender_id=quote.payer_id,
         recipient_id=quote.recipient_id,
         chat_id=(quote.detail or {}).get("chat"),
-        coins=quote.coins, status="pending",
+        coins=max(0, -(await session.scalar(select(db.CoinTransaction.amount).where(
+            db.CoinTransaction.user_id == quote.payer_id,
+            db.CoinTransaction.idempotency_key == f"shop:{quote.id}")) or 0)), status="pending",
         quote_id=quote.id,
         sender_platform=(sender.platform if sender else ""),
         recipient_platform=(recipient.platform if recipient else ""),

@@ -8,7 +8,7 @@ from datetime import timedelta
 import math
 import secrets
 from sqlalchemy import select, func, or_
-from . import db, service
+from . import db, service, fee_policy
 
 DEFAULTS = {
     "enabled": True,
@@ -133,6 +133,8 @@ async def allowed_pair(s, a, b):
 
 
 async def owns(s, uid, sku):
+    if sku in fee_policy.FREE_PRODUCTS and await fee_policy.is_superadmin(s, uid):
+        return True
     keys = [sku]
     return (
         await s.execute(
@@ -343,10 +345,17 @@ async def refund_visual(quote_id):
         if q.sku not in VISUAL or q.status != "paid":
             return
         user = (await lock_users(s, [q.payer_id]))[q.payer_id]
+        # Refund the actual persisted debit, never the nominal quote or the
+        # payer's CURRENT role. Revoking owner access cannot turn a free gift
+        # into a refundable paid one. Missing charge fails closed.
+        charge = await s.scalar(select(db.CoinTransaction).where(
+            db.CoinTransaction.user_id == q.payer_id,
+            db.CoinTransaction.type == "shop_purchase",
+            db.CoinTransaction.idempotency_key == f"shop:{q.id}"))
         await service.credit(
             s,
             user,
-            q.coins,
+            max(0, -charge.amount) if charge else 0,
             "shop_refund",
             "هدیه تحویل نشد",
             idempotency_key=f"shop-refund:{q.id}",
