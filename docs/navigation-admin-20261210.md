@@ -179,3 +179,14 @@ both adapters, all link flows, length boundaries, text/photo match cards,
 transient-menu cleanup, like redraw, independent live balances, and scoped chat
 retirement. Clipboard behavior itself must be exercised by a supported client;
 these tests do not claim to access a phone's operating-system clipboard.
+
+## Post-chat add friend
+
+Idle-timeout notices (both participants) and partner-left notices include an
+Add to friends button alongside their existing search/reconnect actions.
+`ef:<historical-chat-id>:ask|yes|no` pins the target to the ended anonymous chat;
+opening or confirming it never selects a newer active partner or changes that
+chat. The existing Yes/No confirmation is preserved. Membership, account status
+and bidirectional blocks are checked again on confirmation under stable user
+locks. Adds are one-directional and idempotent, with no coin charge.
+`tests/test_ended_friend.py`: 10 regressions; full suite: 515 passed, 19 skipped.

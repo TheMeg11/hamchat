@@ -478,7 +478,7 @@ async def enforce_idle_timeout() -> None:
             await bot_mod.send(user, "friend_room_idle", keyboard=bot_mod.kb(
                 [bot_mod.btn(bot_mod.tr(user.language, "btn_games_hub"), "gh:home")]))
         else:
-            await bot_mod.send(user, "chat_idle_timeout", keyboard=bot_mod.search_cta(user.language))
+            await bot_mod.send(user, "chat_idle_timeout", keyboard=bot_mod.post_chat_cta(user.language, cid))
 
 
 async def run_match_tick() -> None:
