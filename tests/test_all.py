@@ -215,9 +215,10 @@ _UPD_SEQ = [100000]
 
 
 async def register_via_bot(adapters, platform, pid, name, age, gender):
-    """v2.2 registration: name -> birthdate (calendar -> year -> month -> day
-    inline buttons) -> age confirmation -> gender. The birthdate is chosen so
-    the computed age equals `age` exactly (gregorian, birthday = today)."""
+    """v2.2 registration: name -> photo (v2.19, skipped) -> birthdate
+    (calendar -> year -> month -> day inline buttons) -> age confirmation
+    -> gender. The birthdate is chosen so the computed age equals `age`
+    exactly (gregorian, birthday = today)."""
     from app import bot as bot_mod
     import datetime as _dt
     upd_id = _UPD_SEQ
@@ -242,12 +243,13 @@ async def register_via_bot(adapters, platform, pid, name, age, gender):
     await bot_mod.process_update(platform, upd(message={
         "message_id": 2, "chat": {"id": int(pid)},
         "from": {"id": int(pid)}, "text": name}))
-    await cq("cq3", "bcal_gregorian")
-    await cq("cq4", f"byear_{year}")
-    await cq("cq5", f"bmon_{today.month}")
-    await cq("cq6", f"bday_{today.day}")
-    await cq("cq7", "bage_ok")
-    await cq("cq8", f"reg_{gender}")
+    await cq("cq3", "reg_skip_photo")   # v2.19: photo step is skippable
+    await cq("cq4", "bcal_gregorian")
+    await cq("cq5", f"byear_{year}")
+    await cq("cq6", f"bmon_{today.month}")
+    await cq("cq7", f"bday_{today.day}")
+    await cq("cq8", "bage_ok")
+    await cq("cq9", f"reg_{gender}")
 
 
 # ================================================================ tests ====
@@ -287,13 +289,19 @@ async def test_registration_validation(adapters):
     async with db.session_scope() as s:
         u = (await s.execute(select(User).where(User.platform_user_id == "77"))).scalar_one()
         assert u.state["step"] == "name" and u.display_name != "kos"
-    # good name -> birthdate calendar selection (v2.2 item 4)
+    # good name -> the v2.19 photo step (with the ban warning + skip button)
     await bot_mod.process_update("telegram", {"update_id": 6, "message": {
         "message_id": 4, "chat": {"id": 77}, "from": {"id": 77}, "text": "Good Name"}})
     async with db.session_scope() as s:
         u = (await s.execute(select(User).where(User.platform_user_id == "77"))).scalar_one()
-        assert u.state["step"] == "birth_calendar"
+        assert u.state["step"] == "photo"
         assert u.display_name == "Good Name"
+    # /skip continues to the birthdate calendar without a photo
+    await bot_mod.process_update("telegram", {"update_id": 7, "message": {
+        "message_id": 5, "chat": {"id": 77}, "from": {"id": 77}, "text": "/skip"}})
+    async with db.session_scope() as s:
+        u = (await s.execute(select(User).where(User.platform_user_id == "77"))).scalar_one()
+        assert u.state["step"] == "birth_calendar" and not u.photo_file_id
 
 
 @pytest.mark.asyncio
@@ -598,9 +606,11 @@ async def test_referral_reward_after_first_chat(adapters):
         "id": "cr", "from": {"id": 892}, "message": {"chat": {"id": 892}}, "data": "accept_rules"}})
     await bot_mod.process_update("telegram", {"update_id": 2003, "message": {
         "message_id": 2, "chat": {"id": 892}, "from": {"id": 892}, "text": "Referred One"}})
-    # v2.2 registration: birthdate via inline buttons, then gender
+    # v2.19: photo step (skipped), then birthdate via inline buttons, then gender
     import datetime as _dt
     _today = _dt.date.today()
+    await bot_mod.process_update("telegram", {"update_id": 20031, "callback_query": {
+        "id": "cp", "from": {"id": 892}, "message": {"chat": {"id": 892}}, "data": "reg_skip_photo"}})
     for i, data in enumerate(("bcal_gregorian", f"byear_{_today.year - 20}",
                               f"bmon_{_today.month}", f"bday_{_today.day}", "bage_ok")):
         await bot_mod.process_update("telegram", {"update_id": 2004 + i, "callback_query": {
@@ -909,6 +919,8 @@ async def test_birthdate_registration_flow(adapters):
         "id": "cb2", "from": {"id": 981}, "message": {"chat": {"id": 981}}, "data": "accept_rules"}})
     await bot_mod.process_update("telegram", {"update_id": 3303, "message": {
         "message_id": 2, "chat": {"id": 981}, "from": {"id": 981}, "text": "JalaliGuy"}})
+    await bot_mod.process_update("telegram", {"update_id": 33031, "callback_query": {
+        "id": "cb2p", "from": {"id": 981}, "message": {"chat": {"id": 981}}, "data": "reg_skip_photo"}})
     tg.sent.clear()
     await bot_mod.process_update("telegram", {"update_id": 3304, "callback_query": {
         "id": "cb3", "from": {"id": 981}, "message": {"chat": {"id": 981}}, "data": "bcal_jalali"}})
@@ -1849,12 +1861,12 @@ async def test_display_name_validation(adapters):
     async with db.session_scope() as s:
         u = (await s.execute(select(User).where(User.platform_user_id == "71"))).scalar_one()
         assert u.state["step"] == "name"
-    # a normal name goes through to the birthdate step
+    # a normal name goes through to the v2.19 photo step, then (skipped) birthdate
     await bot_mod.process_update("telegram", {"update_id": 704, "message": {
         "message_id": 3, "chat": {"id": 71}, "from": {"id": 71}, "text": "امیرعلی"}})
     async with db.session_scope() as s:
         u = (await s.execute(select(User).where(User.platform_user_id == "71"))).scalar_one()
-        assert u.display_name == "امیرعلی" and u.state["step"] == "birth_calendar"
+        assert u.display_name == "امیرعلی" and u.state["step"] == "photo"
 
 
 @pytest.mark.asyncio
@@ -2321,6 +2333,7 @@ async def test_birthdate_gregorian_year_page_and_back_nav(adapters):
     await bot_mod.process_update("telegram", upd(message={
         "message_id": 2, "chat": {"id": int(pid)},
         "from": {"id": int(pid)}, "text": "NickNav"}))
+    await cq("n2b", "reg_skip_photo")   # v2.19: photo step skipped
     today = _dt.date.today()
     # calendar intro: back goes to the name step, not home
     tg.sent.clear()
@@ -2750,6 +2763,8 @@ async def test_anon_gate_conversion(adapters):
         "message_id": 2, "chat": {"id": 971}, "from": {"id": 971}, "text": "Visitor V"}})
     import datetime as _dt
     _today = _dt.date.today()
+    await bot_mod.process_update("telegram", {"update_id": 31031, "callback_query": {
+        "id": "vp", "from": {"id": 971}, "message": {"chat": {"id": 971}}, "data": "reg_skip_photo"}})
     for i, data in enumerate(("bcal_gregorian", f"byear_{_today.year - 22}",
                               f"bmon_{_today.month}", f"bday_{_today.day}", "bage_ok")):
         await bot_mod.process_update("telegram", {"update_id": 3104 + i, "callback_query": {
