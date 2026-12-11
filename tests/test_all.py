@@ -49,7 +49,7 @@ async def clean_db():
     RUNTIME.pop("restore_in_progress", None)
     RUNTIME.pop("backup_in_progress", None)
     RUNTIME.pop("coins_out", None)
-    for key in ("rkb_admin_cache", "rkb_pending", "panels"):
+    for key in ("rkb_admin_cache", "rkb_pending", "panels", "match_panels"):
         RUNTIME.pop(key, None)
     db.init_engine(f"sqlite+aiosqlite:///{TEST_DB}")
     await db.create_all(db.get_engine())

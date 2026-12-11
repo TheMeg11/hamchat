@@ -14,6 +14,7 @@ MIGRATION_VERSIONS: tuple[str, ...] = (
     "20261209_overhaul_v2",
     "20261128_hardening_v1",
     "20261210_anon_history",
+    "20261210_live_balances",
 )
 
 INDEXES = [
@@ -67,6 +68,14 @@ async def migrate(engine):
             await conn.execute(text("SELECT pg_advisory_xact_lock(71389203)"))
         await conn.execute(text("CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(64) PRIMARY KEY)"))
         applied = set((await conn.execute(text("SELECT version FROM schema_migrations"))).scalars())
+        if "20261210_live_balances" not in applied:
+            from . import db as _db_live
+            columns = await conn.run_sync(_db_live._sync_columns, "chats")
+            for name in ("balance_message_a", "balance_message_b"):
+                if name not in columns:
+                    await conn.execute(text(f"ALTER TABLE chats ADD COLUMN {name} BIGINT"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_latest_received ON chat_messages (chat_id, sender_id, id)"))
+            await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261210_live_balances')"))
         if "20261210_anon_history" not in applied:
             from . import db as _db_anon
             await conn.run_sync(lambda sync: _db_anon.Base.metadata.create_all(

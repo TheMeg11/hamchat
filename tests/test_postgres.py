@@ -552,3 +552,63 @@ async def test_migrations_record_exactly_the_required_versions_and_are_idempoten
         assert kept is not None, "migration must never remove existing rows"
         assert kept.coin_balance == before_balance
         assert kept.platform_user_id == "migr-keep"
+
+
+async def test_superadmin_free_gift_concurrency_and_refund_cannot_mint(monkeypatch):
+    from app import commerce as C, fee_policy
+    a, b, _ = await commerce_pair()
+    monkeypatch.setattr(settings, "admin_telegram_ids", a.platform_user_id)
+    async with db.session_scope() as s:
+        (await s.get(db.User, a.id)).coin_balance = 0
+    q = await C.quote(a.id, "teddy", b.id)
+    results = await asyncio.gather(*(C.purchase(a.id, q.id) for _ in range(6)))
+    assert sum(fresh for _, fresh in results) == 1
+    monkeypatch.setattr(settings, "admin_telegram_ids", "")
+    await asyncio.gather(*(C.refund_visual(q.id) for _ in range(6)))
+    async with db.session_scope() as s:
+        assert not await fee_policy.is_superadmin(s, a.id)
+        assert (await s.get(db.User, a.id)).coin_balance == 0
+        assert (await s.get(db.User, b.id)).coin_balance == 1000
+        rows = list(await s.scalars(select(db.CoinTransaction).where(db.CoinTransaction.user_id == a.id)))
+        assert len(rows) == 1 and rows[0].amount == 0
+        assert (await s.get(db.ShopQuote, q.id)).status == "refunded"
+
+
+async def test_live_balance_upgrade_and_persisted_latest_message_pointer(monkeypatch):
+    from app import live_balances
+    # Simulate the deployed schema before this additive migration, not merely
+    # a new metadata-created schema which already contains the new columns.
+    async with db.get_engine().begin() as conn:
+        await conn.execute(text("ALTER TABLE chats DROP COLUMN balance_message_a"))
+        await conn.execute(text("ALTER TABLE chats DROP COLUMN balance_message_b"))
+        await conn.execute(text("DELETE FROM schema_migrations WHERE version='20261210_live_balances'"))
+    await migrate(db.get_engine())
+    await migrate(db.get_engine())
+    a, b, cid = await commerce_pair()
+    class Adapter:
+        def __init__(self):
+            self.edits = []
+        async def edit_reply_markup(self, pid, mid, keyboard=None, *, optional=False):
+            assert optional
+            self.edits.append((pid, mid, keyboard))
+            return {"ok": True}
+    adapter = Adapter()
+    monkeypatch.setitem(RUNTIME, "adapter_telegram", adapter)
+    async with db.session_scope() as s:
+        s.add(db.ChatMessage(chat_id=cid, sender_id=a.id, msg_type="text", dst_msg_id=10001))
+    live_balances.request(cid)
+    await service.drain_coin_events()
+    async with db.session_scope() as s:
+        assert (await s.get(db.Chat, cid)).balance_message_b == 10001
+        s.add(db.ChatMessage(chat_id=cid, sender_id=a.id, msg_type="text", dst_msg_id=10002))
+    live_balances.request(cid)
+    await service.drain_coin_events()
+    assert any(mid == 10001 and rows is None for _, mid, rows in adapter.edits)
+    async with db.session_scope() as s:
+        assert (await s.get(db.Chat, cid)).balance_message_b == 10002
+        (await s.get(db.Chat, cid)).status = "terminated"
+    await service.drain_coin_events()
+    assert any(mid == 10002 and rows is None for _, mid, rows in adapter.edits)
+    async with db.session_scope() as s:
+        assert (await s.get(db.Chat, cid)).balance_message_b is None
+        await assert_migration_state(s)

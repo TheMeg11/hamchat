@@ -230,7 +230,8 @@ async def invite(uid, kind):
         # Validate affordability BEFORE persisting/publishing an invitation.
         # Do not charge/reserve here; acceptance still performs the atomic
         # debit because the host may spend their coins in the meantime.
-        if users[uid].coin_balance < entry_fee(chat, kind):
+        if users[uid].coin_balance < await service.fee_policy.fee_amount(
+                s, uid, entry_fee(chat, kind), "game_entry"):
             raise commerce.ShopError("BALANCE")
         if not is_free(chat, kind):
             p = await commerce.profile(s, uid)

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 
-from . import db, service
+from . import db, service, fee_policy
 
 # sku suffix -> (emoji pair, fa, en, ru)
 SETS: dict[str, tuple] = {
@@ -42,6 +42,10 @@ def wrap_name(profile, display_name: str) -> str:
 
 
 async def owned_sets(session, user_id: int) -> set[str]:
+    # Ephemeral personal access, not a paid grant or a settlement. Removing the
+    # configured owner ID immediately removes the free access.
+    if await fee_policy.is_superadmin(session, user_id):
+        return set(SETS)
     rows = (await session.execute(select(db.MemberGrant.sku).where(
         db.MemberGrant.user_id == user_id,
         db.MemberGrant.sku.in_(list(OWNED_SKUS))))).scalars()

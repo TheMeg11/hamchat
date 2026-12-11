@@ -155,17 +155,15 @@ async def test_migration_backfills_only_last_known_text_and_is_idempotent():
         assert len(records) == 1 and records[0].text == "last known" and records[0].legacy_snapshot
 
 
-async def test_copy_links_are_native_in_telegram_and_truthful_fallback_in_bale(adapters):
+async def test_copy_links_are_native_on_both_platforms(adapters):
     a = await mk_user(pid="9910")
     b = await mk_user(platform="bale", pid="9911")
     link = "https://ble.ir/example?start=" + "x" * 80
     native = bot.copy_link_row(a, link)
     assert native[0][0]["copy_text"] == {"text": link}
-    fallback = bot.copy_link_row(b, link)
-    data = fallback[0][0]["callback_data"]
-    assert data.startswith("copylink:") and len(data) <= 64
-    await bot.handle_callback("bale", {"id": "copy", "from": {"id": int(b.platform_user_id)}, "data": data})
-    assert link in adapters[1].sent[-1][1]
+    native_bale = bot.copy_link_row(b, link)
+    assert native_bale[0][0]["copy_text"] == {"text": link}
+    assert "callback_data" not in native_bale[0][0]
     await bot.show_referral(a)
     final_kb = adapters[0].sent[-1][2]
     assert any("copy_text" in button for row in final_kb for button in row)

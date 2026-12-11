@@ -203,6 +203,8 @@ async def catalog(user, category):
     skus = groups.get(category, [])
     async with db.session_scope() as s:
         cfg = await C.config(s)
+        if await C.fee_policy.is_superadmin(s, user.id):
+            cfg = {**cfg, **{sku: 0 for sku in skus}}
         ownership = {
             sku: await C.owns(s, user.id, sku) for sku in skus
         }
@@ -459,9 +461,11 @@ async def preview(user, sku):
 
 
 async def confirm_quote(user, q):
+    async with db.session_scope() as s:
+        display_cost = await C.fee_policy.fee_amount(s, user.id, q.coins, "shop_purchase")
     text = (
         C.name(user, q.sku)
-        + f"\n{q.coins} 🪙\n"
+        + f"\n{display_cost} 🪙\n"
         + L(
             user,
             "قیمت نهایی؛ اعتبار تأیید ۵ دقیقه.\n",
@@ -515,7 +519,7 @@ async def confirm_quote(user, q):
                     "✅ Confirm & pay",
                     "✅ Подтвердить оплату",
                 )
-                + f" {q.coins} 🪙",
+                + f" {display_cost} 🪙",
                 f"m:pay:{q.id}",
             )
         ]
@@ -612,6 +616,8 @@ async def gift_catalog(user, target_id):
         else:
             cfg = await C.config(s)
             prices = _gifts.prices(cfg)
+            if await C.fee_policy.is_superadmin(s, user.id):
+                prices = {sku: 0 for sku in prices}
             coins = (await s.get(db.User, user.id)).coin_balance
             name = target.display_name[:30]
             target_id = target.id

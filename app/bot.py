@@ -185,7 +185,7 @@ async def reply_keyboard(user: User, mode: str, *, retire: bool = False) -> dict
     if mode in ("home", "search"):
         markup = keyboards.home_keyboard(user.language, searching=(mode == "search"), admin=admin)
     else:
-        # Always read committed balances, not the caller's detached User snapshot.
+        # Validate the active chat instead of trusting a detached snapshot.
         async with session_scope() as s:
             chat = await service.active_chat_for(s, user.id)
             me = await s.get(User, user.id)
@@ -193,8 +193,7 @@ async def reply_keyboard(user: User, mode: str, *, retire: bool = False) -> dict
         if not chat or not me or not partner:
             return keyboards.home_keyboard(user.language, admin=admin)
         markup = keyboards.chat_keyboard(
-            user.language, friend=((chat.kind or "anon") == "friend"), admin=admin,
-            own_balance=me.coin_balance, partner_balance=partner.coin_balance)
+            user.language, friend=((chat.kind or "anon") == "friend"), admin=admin)
     if retire:
         markup["retire"] = True
     return markup
@@ -496,20 +495,18 @@ async def friend_link_flow(user: User) -> None:
                keyboard=kb(*rows))
 
 
-def copy_link_row(user: User, link: str) -> list:
-    """Spec §20: Telegram gets a real copy button; other platforms get a
-    truthful fallback (the full link is already in the message text)."""
-    if user.platform == "telegram":
-        return [[{"text": tr(user.language, "btn_copy_link"),
-                  "copy_text": {"text": link}}]]
-    from collections import OrderedDict
-    import time
-    links = RUNTIME.setdefault("copy_links", OrderedDict())
-    token = secrets.token_hex(6)
-    links[token] = (user.id, link, time.monotonic())
-    while len(links) > 10000:
-        links.popitem(last=False)
-    return [[btn(tr(user.language, "btn_copy_link"), "copylink:" + token)]]
+def copy_link_row(user: User, link: str, label_key: str = "btn_copy_link") -> list:
+    """Native clipboard action on both Telegram and Bale Bot API.
+
+    Bale InlineKeyboardButton.copy_text takes a CopyTextButton object, NOT
+    the string used by the separate Safir API. Both Bot APIs allow 1–256
+    characters. Never truncate a URL or add callback_data/url to this action.
+    https://docs.bale.ai/#copytextbutton
+    """
+    if user.platform not in ("telegram", "bale") or not isinstance(link, str) or not 1 <= len(link) <= 256:
+        log.warning("clipboard button omitted: unsupported platform or text length")
+        return []  # the complete link stays in the message; no fake copy action
+    return [[{"text": tr(user.language, label_key), "copy_text": {"text": link}}]]
 
 
 async def add_friend_flow(user: User) -> None:
@@ -1375,18 +1372,14 @@ async def handle_command(user: User, command: str, args: str) -> None:
 async def show_anon_links(user: User) -> None:
     """v3: every user gets TWO anonymous links — one for Telegram, one for Bale.
     v2.2: start payloads contain no '/' or '_' characters (item 7).
-    Overhaul (§20): Telegram gets real copy buttons; the full URLs are always
-    in the message text (the truthful fallback for platforms without copy)."""
+    Both Telegram and Bale get native clipboard buttons for both full URLs."""
     async with session_scope() as s:
         u = await s.get(User, user.id)
         code = await service.ensure_anon_link(s, u)
     tg_l = tg_link(anon_start_payload(code))
     bale_l = bale_link(anon_start_payload(code))
-    own = tg_l if user.platform == "telegram" else bale_l
-    rows = copy_link_row(user, own)
-    if user.platform == "telegram":
-        rows.append([{"text": tr(user.language, "btn_copy_link_bale"),
-                      "copy_text": {"text": bale_l}}])
+    rows = copy_link_row(user, tg_l, "btn_copy_link_telegram")
+    rows.extend(copy_link_row(user, bale_l, "btn_copy_link_bale"))
     rows.append([btn(tr(user.language, "btn_back"), "back_home")])
     await send(user, "anon_link_info", tg_link=tg_l, bale_link=bale_l,
                keyboard=kb(*rows))
@@ -1703,6 +1696,8 @@ async def start_gift(user: User) -> None:
         partner = await partner_of(s, chat, user)
         cid = chat.id
         prices = _gifts.prices(price_cfg)
+        if await service.fee_policy.is_superadmin(s, user.id):
+            prices = {sku: 0 for sku in prices}
     if not partner:
         await send(user, "not_in_chat", keyboard=search_cta(user.language))
         return
@@ -1912,10 +1907,12 @@ async def start_search(user: User) -> None:
             return
         eco = await service.get_setting(s, "economy")
         app_cfg = await service.get_setting(s, "app")
+        filter_cost = await service.fee_policy.fee_amount(s, u.id,
+            eco["genderFilterMatchCost"], "gender_filter_cost")
     if not app_cfg.get("enableGenderFilter", True):
         await _enqueue(user, "everyone")
         return
-    await send(user, "gender_filter_q", cost=eco["genderFilterMatchCost"], keyboard=kb(
+    await send(user, "gender_filter_q", cost=filter_cost, keyboard=kb(
         [btn(tr(lang, "gf_everyone"), "gf_everyone")],
         [btn(tr(lang, "gf_girls"), "gf_female"), btn(tr(lang, "gf_boys"), "gf_male")],
         [btn(tr(lang, "btn_back"), "back_home")]))
@@ -2054,14 +2051,14 @@ async def send_match_card(me: User, other: User, chat_id: int, card: str,
             try:
                 res = await adp.send_media(me.platform_user_id, "photo", other.photo_file_id,
                                            caption=card, keyboard=scoped)
-                panels._register(adp, me.platform, me.platform_user_id, res, "chat", chat_id)
+                panels._register(adp, me.platform, me.platform_user_id, res, "match", chat_id)
                 return True
             except PlatformError as exc:
                 if exc.error_code == 403:
                     raise
                 log.info("match photo card failed, falling back to text: %s", exc)
         await panels.send(adp, me.platform, me.platform_user_id, card, keyboard=rows,
-                          kind="chat", chat_id=chat_id)
+                          kind="match", chat_id=chat_id)
         return True
     except PlatformError as exc:
         if exc.error_code in (400, 403):
@@ -2729,7 +2726,8 @@ async def start_edit_name(user: User) -> None:
         eco = await service.get_setting(s, "economy")
         u = await s.get(User, user.id)
         u.state = _st_with_after(u.state, {"step": "edit_name"})
-        cost = eco.get("nameChangeCost", NAME_AGE_CHANGE_COST)
+        cost = await service.fee_policy.fee_amount(s, u.id,
+            eco.get("nameChangeCost", NAME_AGE_CHANGE_COST), "name_change")
     await send(user, "ask_new_name", cost=cost, keyboard=back_kb(user.language))
 
 
@@ -2738,7 +2736,8 @@ async def start_edit_age(user: User) -> None:
         eco = await service.get_setting(s, "economy")
         u = await s.get(User, user.id)
         u.state = _st_with_after(u.state, {"step": "edit_age"})
-        cost = eco.get("ageChangeCost", NAME_AGE_CHANGE_COST)
+        cost = await service.fee_policy.fee_amount(s, u.id,
+            eco.get("ageChangeCost", NAME_AGE_CHANGE_COST), "age_change")
     await send(user, "ask_new_age", cost=cost, keyboard=back_kb(user.language))
 
 
@@ -2759,6 +2758,7 @@ async def apply_edit_name(user: User, name: str) -> None:
         if txn is None:
             await send(u, "no_coins", keyboard=back_kb(u.language))
             return
+        cost = max(0, -txn.amount)
         u.display_name = name.strip()
         u.state = None
     await send(user, "name_age_changed", cost=cost)
@@ -2778,6 +2778,7 @@ async def apply_edit_age(user: User, age: int) -> None:
         if txn is None:
             await send(u, "no_coins", keyboard=back_kb(u.language))
             return
+        cost = max(0, -txn.amount)
         u.age = age
         u.state = None
         # v2.4: no queue re-join needed — matching no longer separates age groups
@@ -2807,11 +2808,8 @@ async def show_referral(user: User) -> None:
     share_url = (f"https://t.me/share/url?url={tg_l}&text=" if user.platform == "telegram"
                  else f"https://ble.ir/{RUNTIME.get('bale_username', 'kchatbot')}?start=ref_{code}")
     kb_rows = [[{"text": tr(lang, "btn_share_ref"), "url": share_url}]]
-    kb_rows.extend(copy_link_row(user, tg_l))
-    if user.platform == "telegram":
-        kb_rows.append([{"text": tr(lang, "btn_copy_link_bale"), "copy_text": {"text": bale_l}}])
-    else:
-        kb_rows.append([btn(tr(lang, "btn_copy_link_bale"), "copyref:bale")])
+    kb_rows.extend(copy_link_row(user, tg_l, "btn_copy_link_telegram"))
+    kb_rows.extend(copy_link_row(user, bale_l, "btn_copy_link_bale"))
     await send(user, "referral_info", tg_link=tg_l, bale_link=bale_l,
                coins=eco["referralRewardPerParty"], top=top_txt, keyboard=kb(*kb_rows))
     # v2.10: link counter (everyone who came / completed signup / rewarded)
@@ -3592,7 +3590,10 @@ async def handle_message(platform: str, msg: dict) -> None:
                 await s.commit()
                 await notify_coins_out(user, partner, cid)
                 return
-            depleted = txn.balance_after < cost
+            # The ledger is authoritative, including waived owner fees. Never
+            # refund the nominal fee or show depletion for a free test message.
+            cost = max(0, -txn.amount)
+            depleted = cost > 0 and txn.balance_after < cost
 
         await s.commit()  # release wallet/connection before waiting on platform I/O
         delivered = False
@@ -3603,9 +3604,8 @@ async def handle_message(platform: str, msg: dict) -> None:
             if padp is None:
                 raise PlatformError("relay", 0, "partner adapter unavailable")
             if mtype == "text":
-                # v2.5: relayed messages carry NO keyboard — the chat's single
-                # control panel (sent at match time) owns the buttons, so stale
-                # keyboards never pile up under every message.
+                # Balance markup is moved to this message only AFTER its
+                # successful delivery and message-record commit.
                 res = await _with_reply(lambda r: padp.send_message(
                     partner.platform_user_id, text, reply_to=r), reply_to)
                 dst_msg_id = (res or {}).get("message_id")
@@ -3646,6 +3646,9 @@ async def handle_message(platform: str, msg: dict) -> None:
                               "cross": "msg_rejected_cross"}.get(failure, "msg_not_delivered"))
             return
 
+        # After commit, move the sole balance row to the latest received
+        # message. This applies equally to text, media and copy fallbacks.
+        s.info.setdefault("balance_refresh_chats", set()).add(chat.id)
         # store message record
         s.add(ChatMessage(chat_id=chat.id, sender_id=user.id, msg_type=mtype, source_key=source_key,
                           text=text if text else None,
@@ -3827,6 +3830,10 @@ async def handle_callback(platform: str, query: dict) -> None:
     adp = adapter(platform)
     data = query.get("data") or ""
     from_u = query.get("from", {})
+    if data.startswith("bal:"):
+        from . import live_balances
+        await live_balances.popup(platform, query)
+        return
     msg = query.get("message") or {}
     chat_id = msg.get("chat", {}).get("id")
     # v2.11: normal-keyboard taps are dispatched here without a callback id;
@@ -4185,7 +4192,7 @@ async def handle_callback(platform: str, query: dict) -> None:
             await s.commit()
             if rec and rec[0] == user.id and time.monotonic() - rec[2] <= 86400:
                 await adapter(user.platform).send_message(
-                    user.platform_user_id, "📋 برای کپی، لینک را لمس طولانی کن:\n" + rec[1])
+                    user.platform_user_id, "📋 " + rec[1], keyboard=copy_link_row(user, rec[1]))
             else:
                 await main_menu(user)
             return
@@ -4193,7 +4200,8 @@ async def handle_callback(platform: str, query: dict) -> None:
             code = user.referral_code
             platform_link = bale_link(f"ref_{code}") if data.endswith("bale") else tg_link(f"ref_{code}")
             await s.commit()
-            await adapter(user.platform).send_message(user.platform_user_id, "📋 " + platform_link)
+            await adapter(user.platform).send_message(user.platform_user_id, "📋 " + platform_link,
+                                                    keyboard=copy_link_row(user, platform_link))
             return
         if data == "profile_edit":
             await s.commit()

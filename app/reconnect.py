@@ -130,7 +130,7 @@ async def confirm(uid, rid):
         ).scalar_one()
         if recent >= 3:
             raise commerce.ShopError("LIMIT")
-        if user.coin_balance < r.coins:
+        if user.coin_balance < await service.fee_policy.fee_amount(s, user.id, r.coins, "reconnect_cost"):
             raise commerce.ShopError("BALANCE")
         r.status = "pending"
         r.expires_at = db.utcnow() + timedelta(minutes=2)
@@ -259,10 +259,14 @@ async def finish(rid, success):
         if chat and chat.status == "active":
             await service.end_chat(s, chat, "delivery_failed")
         user = (await commerce.lock_users(s, [r.requester_id]))[r.requester_id]
+        charge = await s.scalar(select(db.CoinTransaction).where(
+            db.CoinTransaction.user_id == r.requester_id,
+            db.CoinTransaction.type == "reconnect_cost",
+            db.CoinTransaction.idempotency_key == f"reconnect:{rid}"))
         await service.credit(
             s,
             user,
-            r.coins,
+            max(0, -charge.amount) if charge else 0,
             "reconnect_refund",
             "اتصال مجدد ناموفق",
             idempotency_key=f"reconnect-refund:{rid}",
