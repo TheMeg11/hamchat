@@ -194,7 +194,7 @@ async def notify(session, title: str, body: str, severity="info", route="/") -> 
 COIN_LISTENERS: list = []
 # v2.16: DEBIT_LISTENERS hear EVERY wallet decrease — including the
 # coin_watch_muted ones (the per-message cost, which the chat flow handles
-# itself). bot.py shows the brief «سکه هات به n تا رسید» toast from here.
+# itself). Kept as an observer API; balance changes must not send messages.
 DEBIT_LISTENERS: list = []
 _COIN_TASKS: set = set()
 
@@ -925,6 +925,8 @@ async def purge_expired(session) -> dict:
     days = cfg.get("chatRetentionDays", 30)
     cutoff = utcnow() - timedelta(days=days)
     m = (await session.execute(delete(ChatMessage).where(ChatMessage.created_at < cutoff))).rowcount
+    await session.execute(delete(db.AnonMessage).where(db.AnonMessage.created_at < cutoff))
+    await session.execute(update(db.AnonThread).where(db.AnonThread.updated_at < cutoff).values(last_text=None))
     # v2.5 FK-SAFE: chats cannot be deleted while chat_messages/reports still
     # point at them (Postgres raised IntegrityError; SQLite silently kept
     # orphans). Delete the children of the expired chats first.
@@ -1002,6 +1004,8 @@ async def delete_account(session, user: User) -> None:
     # Financial quotes / promo uses retain only internal IDs for reconciliation
     # and quota enforcement, like the existing payment/coin ledger. User is soft-deleted.
     # 1) threads / friends / blocks / recent pairs that mention the user
+    await session.execute(delete(db.AnonMessage).where(or_(
+        db.AnonMessage.sender_id == uid, db.AnonMessage.recipient_id == uid)))
     await session.execute(delete(db.AnonThread).where(
         (db.AnonThread.owner_id == uid) | (db.AnonThread.sender_id == uid)))
     await session.execute(delete(db.Friend).where(

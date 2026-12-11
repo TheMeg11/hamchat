@@ -13,6 +13,7 @@ MIGRATION_VERSIONS: tuple[str, ...] = (
     "20261209_overhaul_v1",
     "20261209_overhaul_v2",
     "20261128_hardening_v1",
+    "20261210_anon_history",
 )
 
 INDEXES = [
@@ -66,6 +67,21 @@ async def migrate(engine):
             await conn.execute(text("SELECT pg_advisory_xact_lock(71389203)"))
         await conn.execute(text("CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(64) PRIMARY KEY)"))
         applied = set((await conn.execute(text("SELECT version FROM schema_migrations"))).scalars())
+        if "20261210_anon_history" not in applied:
+            from . import db as _db_anon
+            await conn.run_sync(lambda sync: _db_anon.Base.metadata.create_all(
+                sync, tables=[_db_anon.AnonMessage.__table__]))
+            # Historical threads retained only the latest incoming text. Do not
+            # invent older content or attribute replies to the original sender.
+            await conn.execute(text("""
+                INSERT INTO anon_messages
+                (thread_id, sender_id, recipient_id, text, status, is_reply, legacy_snapshot, created_at)
+                SELECT t.id, t.sender_id, t.owner_id, t.last_text, 'legacy_snapshot',
+                       false, true, t.updated_at
+                FROM anon_threads t WHERE t.last_text IS NOT NULL AND t.last_text <> ''
+                AND NOT EXISTS (SELECT 1 FROM anon_messages m WHERE m.thread_id = t.id)
+            """))
+            await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261210_anon_history')"))
         if "20261128_commerce_v2" not in applied:
             from . import db
             tables = [db.MemberProfile.__table__,db.ShopQuote.__table__,db.MemberGrant.__table__,

@@ -13,13 +13,9 @@ router = APIRouter(prefix="/api/admin/v1/monetization")
 
 class Prices(BaseModel):
     enabled: bool
-    vip30: int = Field(ge=1, le=100000)
-    pass60: int = Field(ge=1, le=100000)
-    starters: int = Field(ge=1, le=100000)
     games: int = Field(ge=1, le=100000)
     theme_ocean: int = Field(ge=1, le=100000)
     theme_garden: int = Field(ge=1, le=100000)
-    links: int = Field(ge=1, le=100000)
     rose: int = Field(ge=1, le=100000)
     coffee: int = Field(ge=1, le=100000)
     book: int = Field(ge=1, le=100000)

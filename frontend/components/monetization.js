@@ -1,13 +1,9 @@
 // Incremental modular screen: real API data, no mock revenue or automatic discounts.
 export function createMonetizationScreen({ b, u, Te, Ke, Ae, ln, Bt }) {
   const labels = {
-    vip30: "اشتراک VIP سی‌روزه",
-    pass60: "پاس پیام ۶۰ دقیقه‌ای",
-    starters: "بسته شروع مکالمه",
     games: "دوز و چالش همکاری",
     theme_ocean: "قالب اقیانوس",
     theme_garden: "قالب باغ",
-    links: "شش لینک موضوعی",
     rose: "هدیه گل",
     coffee: "هدیه قهوه",
     book: "هدیه کتاب",
@@ -82,11 +78,11 @@ export function createMonetizationScreen({ b, u, Te, Ke, Ae, ln, Bt }) {
     return el(
       "div",
       { className: "space-y-5" },
-      el("h1", { className: "text-xl font-bold" }, "محصولات، اشتراک و کدها"),
+      el("h1", { className: "text-xl font-bold" }, "محصولات و کدها"),
       el(
         "p",
         { className: "text-sm leading-7" },
-        "همه قیمت‌ها سکه‌اند، جز پایهٔ اتصال مجدد که تومان است و با نرخ فروشگاه به سکه تبدیل و گرد می‌شود. VIP شامل بازی، شروع مکالمه، لینک و قالب است؛ پیام رایگان فقط با پاس جدا. تمدید خودکار نداریم.",
+        "همه قیمت‌ها سکه‌اند، جز پایهٔ اتصال مجدد که تومان است و با نرخ فروشگاه به سکه تبدیل و گرد می‌شود. خریدها با تأیید کاربر انجام می‌شوند؛ اشتراک و تمدید خودکار وجود ندارد.",
       ),
       error && el("p", { role: "alert", className: "text-rose-300" }, error),
       cfg &&

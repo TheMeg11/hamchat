@@ -968,7 +968,8 @@ async def test_profile_has_no_birthday_button(adapters):
     kb_all = [t_[2] for t_ in tg.sent if t_[2]]
     datas = {b.get("callback_data") for k in kb_all for r in _rows(k) for b in r}
     assert "set_birthday" not in datas
-    assert "language" in datas          # language moved into the profile
+    assert "language" not in datas  # settings now has a dedicated main category
+    assert "profile_edit" in datas and "profile_appearance" in datas
     # legacy old keyboards pressing set_birthday are answered with the profile
     tg.sent.clear()
     await bot_mod.process_update("telegram", {"update_id": 500401, "callback_query": {
@@ -3858,15 +3859,14 @@ async def test_inchat_talk_panel_layout_and_strict_menu(adapters):
     kb_rows = bot_mod.chat_controls("fa")
     flat = [b["callback_data"] for r in kb_rows for b in r]
     # v2.16: 🚪 end moved INTO the glass panel (row 4)
-    assert flat == ["chat_icebreaker", "chat_wyr", "chat_compat", "chat_gift",
-                    "chat_addfriend", "chat_tools", "chat_end"]
+    assert flat == ["chat_icebreaker", "chat_gift", "chat_fun"]
     # …while the always-needed actions sit on the normal keyboard; its old
     # «end» slot now offers adding the partner to the friends list
     from app import keyboards
     chat_kb = keyboards.chat_keyboard("fa")
     assert [[keyboards.action_for(lbl) for lbl in row] for row in chat_kb["keyboard"]] == [
-        ["chat_next", "chat_addfriend"], ["chat_fun", "chat_partner"],
-        ["chat_safety", "chat_more"]]
+        ["chat_next", "chat_partner"], ["chat_fun", "chat_safety"],
+        ["chat_tools", "chat_addfriend"], ["chat_end"]]
     tg.sent.clear()
     _UPD_SEQ[0] += 1
     await bot_mod.process_update("telegram", {"update_id": _UPD_SEQ[0], "message": {
@@ -3875,7 +3875,7 @@ async def test_inchat_talk_panel_layout_and_strict_menu(adapters):
     assert kbs, tg.sent
     raw = kb_datas(kbs[-1])
     assert isinstance(kbs[-1], dict) and kbs[-1]["mode"] == "chat"
-    assert "chat_next" in raw and "chat_more" in raw and "search" not in raw and "store" not in raw
+    assert "chat_next" in raw and "chat_tools" in raw and "search" not in raw and "store" not in raw
     # «☰ امکانات بیشتر» opens the scoped glass extras
     tg.sent.clear()
     _UPD_SEQ[0] += 1
@@ -3983,15 +3983,10 @@ async def test_admin_users_v26_segments_dossier_actions(adapters):
                            headers=h)
         assert r.status_code == 200 and r.json()["delivered"] is True
         assert any("سلام از مدیریت" in str(t_[1]) for t_ in tg.sent)
-        # entitlements
+        # Removed subscriptions cannot be granted through the web API either.
         r = await cli.post(f"/api/admin/v1/users/{a.id}/entitlements",
                            json={"sku": "vip30", "action": "grant"}, headers=h)
-        assert r.status_code == 200 and r.json()["user"]["vipActive"] is True
-        r = await cli.get("/api/admin/v1/users?status=vip")
-        assert [x["id"] for x in r.json()] == [str(a.id)]
-        r = await cli.post(f"/api/admin/v1/users/{a.id}/entitlements",
-                           json={"sku": "vip30", "action": "revoke"}, headers=h)
-        assert r.json()["user"]["vipActive"] is False
+        assert r.status_code in (404, 405)
         # session reset ends the active chat
         r = await cli.post(f"/api/admin/v1/users/{a.id}/session-reset",
                            json={"actions": ["reset_state", "end_chat", "clear_bio"]}, headers=h)
@@ -4136,14 +4131,12 @@ async def test_coin_watch_ignores_rollbacks_free_pass_and_idle_users(adapters):
     await register_via_bot(adapters, "telegram", "9711", "Idle", 25, "male")
     idle = await _user("telegram", 9711)
     tg.sent.clear()
-    async with db.session_scope() as s:  # not in a chat -> only the v2.16 toast
+    async with db.session_scope() as s:  # outside a chat -> no balance messages
         u = await s.get(User, idle.id)
         await svc.debit(s, u, u.coin_balance, "test", "drain")
     await svc.drain_coin_events()
-    # v2.16: the every-deduction toast fires even outside a chat…
-    assert any("سکه هات به" in t for t in _texts(tg))
-    # …while the chat-scoped «coins ran out» notices stay silent
-    assert not any("سکه شما تمام شد" in t for t in _texts(tg))
+    # Balance buttons replace the old every-deduction temporary message.
+    assert not tg.sent
 
     cid = await _matched_pair(adapters)
     a = await _user("telegram", 9701)

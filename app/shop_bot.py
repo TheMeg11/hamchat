@@ -75,9 +75,9 @@ async def error(user, code):
             "Недостаточно монет. Списания нет.",
         ),
         "LOCKED": (
-            "این قابلیت در VIP یا بستهٔ مربوط موجود است؛ نمونه را رایگان ببین.",
-            "Available with VIP or the relevant pack; preview it free.",
-            "Доступно с VIP или пакетом; пробный просмотр бесплатный.",
+            "این قابلیت به خرید بستهٔ مربوط نیاز دارد؛ نمونه را رایگان ببین.",
+            "Requires the relevant pack; preview it free.",
+            "Доступно с пакетом; пробный просмотр бесплатный.",
         ),
         "OWNED": (
             "همین حالا به این قابلیت دسترسی داری؛ دوباره خرید نکن.",
@@ -95,7 +95,7 @@ async def error(user, code):
             "Стартовый пакет доступен до первой покупки.",
         ),
         "LIMIT": (
-            "به سقف این کار رسیدی؛ کمی بعد امتحان کن. برای لینک‌ها، سقف شش لینک است.",
+            "به سقف این کار رسیدی؛ کمی بعد امتحان کن.",
             "Action limit reached. Try later; topic links have a maximum of six.",
             "Достигнут лимит. Повторите позже; максимум шесть ссылок.",
         ),
@@ -140,20 +140,6 @@ async def error(user, code):
 async def home(user):
     async with db.session_scope() as s:
         balance = (await s.get(db.User, user.id)).coin_balance
-        vip = (
-            await s.execute(
-                select(func.max(db.MemberGrant.expires_at)).where(
-                    db.MemberGrant.user_id == user.id, db.MemberGrant.sku == "vip30"
-                )
-            )
-        ).scalar_one()
-        pass_until = (
-            await s.execute(
-                select(func.max(db.MemberGrant.expires_at)).where(
-                    db.MemberGrant.user_id == user.id, db.MemberGrant.sku == "pass60"
-                )
-            )
-        ).scalar_one()
         cfg = await C.config(s)
         first = not (
             await s.execute(
@@ -172,51 +158,10 @@ async def home(user):
         "No automatic purchases or renewal. Final price shown before confirmation.",
         "Без автопокупок и продлений. Итоговая цена до подтверждения.",
     )
-    if vip and vip > db.utcnow():
-        text += "\nVIP: " + vip.strftime("%Y-%m-%d %H:%M UTC")
-    if pass_until and pass_until > db.utcnow():
-        text += "\n🎫 " + pass_until.strftime("%Y-%m-%d %H:%M UTC")
     rows = [
-        [
-            button(
-                L(user, "⭐ VIP و پاس گفتگو", "⭐ VIP & passes", "⭐ VIP и пропуски"),
-                "m:cat:vip",
-            )
-        ],
-        [
-            button(
-                L(
-                    user,
-                    "🎮 بازی و شروع مکالمه",
-                    "🎮 Games & starters",
-                    "🎮 Игры и темы",
-                ),
-                "m:cat:fun",
-            )
-        ],
-        [
-            button(
-                L(
-                    user,
-                    "🎨 کارت معرفی و لینک‌ها",
-                    "🎨 Cards & links",
-                    "🎨 Карточки и ссылки",
-                ),
-                "m:cat:identity",
-            )
-        ],
-        [
-            button(
-                L(user, "🎁 هدیه برای دوست", "🎁 Gift a friend", "🎁 Подарок другу"),
-                "m:gifts",
-            )
-        ],
-        [
-            button(L(user, "🪙 شارژ سکه", "🪙 Top up", "🪙 Пополнить"), "m:coins"),
-            button(
-                L(user, "🎟 کد هدیه / تخفیف", "🎟 Redeem code", "🎟 Ввести код"), "m:promo"
-            ),
-        ],
+        [button(L(user, "🪙 خرید سکه", "🪙 Buy coins", "🪙 Купить монеты"), "m:coins"),
+         button(L(user, "🎟 کد هدیه", "🎟 Redeem code", "🎟 Код"), "m:promo")],
+        [button(L(user, "🎨 ظاهر پروفایل", "🎨 Profile appearance", "🎨 Оформление"), "m:cat:identity")],
     ]
     if first and cfg["enabled"]:
         rows.insert(
@@ -252,15 +197,14 @@ async def home(user):
 
 async def catalog(user, category):
     groups = {
-        "vip": ["vip30", "pass60"],
-        "fun": ["starters", "games"],
-        "identity": ["theme_ocean", "theme_garden", "links"],
+        "fun": ["games"],
+        "identity": ["theme_ocean", "theme_garden"],
     }
     skus = groups.get(category, [])
     async with db.session_scope() as s:
         cfg = await C.config(s)
         ownership = {
-            sku: await C.owns(s, user.id, sku) for sku in skus if sku not in C.TIMED
+            sku: await C.owns(s, user.id, sku) for sku in skus
         }
     rows = []
     for sku in skus:
@@ -287,20 +231,6 @@ async def catalog(user, category):
                 )
             ]
         )
-    if category == "identity":
-        rows.append(
-            [
-                button(
-                    L(
-                        user,
-                        "🔗 مدیریت لینک‌ها",
-                        "🔗 Manage links",
-                        "🔗 Управление ссылками",
-                    ),
-                    "m:links",
-                )
-            ]
-        )
     await say(
         user,
         L(
@@ -314,20 +244,6 @@ async def catalog(user, category):
 
 
 def description(user, sku):
-    if sku == "vip30":
-        return L(
-            user,
-            "۳۰ روز دسترسی به بستهٔ شروع مکالمه، میزبانی بازی‌ها، شش لینک موضوعی و قالب‌های کارت. شامل پیام رایگان، هدیهٔ مصرفی یا اولویت صف نیست. تمدید دستی.",
-            "30 days of starters, hosted games, six topic links and card themes. No free messages, consumable gifts or queue priority. Manual renewal.",
-            "30 дней: темы, игры, шесть ссылок и шаблоны карточек. Без бесплатных сообщений, подарков и приоритета. Продление вручную.",
-        )
-    if sku == "pass60":
-        return L(
-            user,
-            "۶۰ دقیقه از لحظهٔ خرید: هزینهٔ پیام‌های ارسالی در گفتگوی فعال صفر می‌شود؛ محدودیت ضداسپم برقرار است. فیلتر اتصال و سایر خریدها جدا هستند.",
-            "For 60 minutes from purchase: no per-message coin charge in active chats; anti-spam limits remain. Match filters and other products cost extra.",
-            "60 минут с покупки без платы за сообщения в активном чате. Антиспам остаётся. Фильтры и покупки оплачиваются отдельно.",
-        )
     return L(
         user,
         "پیش‌نمایش رایگان است. بسته‌ها و قالب‌ها یک‌بار خریدند؛ هدیهٔ نمایشی یک‌بار ارسال می‌شود. امنیت، گزارش و بلاک همیشه رایگان‌اند.",
@@ -342,7 +258,7 @@ async def item(user, sku):
     async with db.session_scope() as s:
         price = (await C.config(s))[sku]
         owned = (
-            sku not in C.TIMED and sku not in C.VISUAL and await C.owns(s, user.id, sku)
+            sku not in C.VISUAL and await C.owns(s, user.id, sku)
         )
     rows = [
         [
@@ -363,15 +279,6 @@ async def item(user, sku):
                         "К итоговой цене",
                     ),
                     f"m:quote:{sku}",
-                )
-            ]
-        )
-    if sku in C.TIMED:
-        rows.append(
-            [
-                button(
-                    L(user, "🎁 هدیه بده", "🎁 Give as gift", "🎁 Подарить"),
-                    f"m:recipients:{sku}",
                 )
             ]
         )
@@ -674,13 +581,13 @@ def gift_announcement(target, q) -> str:
         f"🎁 {gift}\n\n"
         + note_block
         + "🎊 این هدیه یه یادگاری شیرینه تا لبخندت رو بیشتر کنه! 🧸💖\n"
-        "⚙️ هدیهٔ نمایشی ارزش نقدی نداره؛ اشتراک و پاس از همین لحظه فعال‌اند ⚡",
+        "⚙️ هدیهٔ نمایشی ارزش نقدی ندارد.",
         "🎉🎁 A sweet surprise from HamChat! 🍭💝\n\n"
         "🥳 Great news! A lovely gift just reached you from your partner or a friend! 🎀✨\n"
         f"🎁 {gift}\n\n"
         + note_block
         + "🎊 This gift is a sweet keepsake to keep you smiling! 🧸💖\n"
-        "⚙️ Visual gifts have no cash value; memberships and passes activate right now ⚡",
+        "⚙️ Visual gifts have no cash value.",
         "🎉🎁 Сладкий сюрприз от HamChat! 🍭💝\n\n"
         "🥳 Отличная новость! Вам пришёл подарок от собеседника или друга! 🎀✨\n"
         f"🎁 {gift}\n\n"
@@ -857,7 +764,7 @@ async def deliver_purchase(user, q, fresh):
                     L(user, "🎮 سرگرمی در چت", "🎮 Chat activities", "🎮 Развлечения"),
                     "m:fun",
                 ),
-                button(L(user, "🔗 لینک‌ها", "🔗 Links", "🔗 Ссылки"), "m:links"),
+
             ],
             back(user),
         ],
@@ -918,76 +825,6 @@ async def fun(user):
             + "\n" + state
         )
     await say(user, text, rows)
-
-
-TOPICS = {
-    "questions": ("پرسش‌ها", "Questions", "Вопросы"),
-    "feedback": ("بازخورد", "Feedback", "Отзывы"),
-    "friends": ("دوستان", "Friends", "Друзья"),
-    "work": ("کار", "Work", "Работа"),
-    "ideas": ("ایده‌ها", "Ideas", "Идеи"),
-    "other": ("سایر", "Other", "Другое"),
-}
-
-
-async def links(user):
-    from . import bot
-
-    async with db.session_scope() as s:
-        rows = list(
-            (
-                await s.execute(
-                    select(db.TopicLink)
-                    .where(db.TopicLink.owner_id == user.id)
-                    .limit(6)
-                )
-            ).scalars()
-        )
-        unlocked = await C.owns(s, user.id, "links")
-    text = L(
-        user,
-        "🔗 لینک‌های جدا با موضوع مشخص؛ فرستنده ناشناس می‌ماند. حذف لینک فوراً آن را غیرفعال می‌کند.\n",
-        "🔗 Separate topic links; senders remain anonymous. Deletion disables a link immediately.\n",
-        "🔗 Тематические ссылки; отправители анонимны. Удаление сразу отключает ссылку.\n",
-    )
-    keyboard = []
-    for row in rows:
-        text += (
-            "\n"
-            + L(user, *TOPICS[row.label])
-            + ":\n"
-            + bot.deep_link(user, "t" + row.id)
-            + "\n"
-        )
-        keyboard.append(
-            [
-                button(
-                    L(user, "حذف ", "Delete ", "Удалить ")
-                    + L(user, *TOPICS[row.label]),
-                    f"m:unlink:{row.id}",
-                )
-            ]
-        )
-    if unlocked:
-        keyboard += [
-            [button("＋ " + L(user, *label), f"m:newlink:{key}")]
-            for key, label in TOPICS.items()
-        ]
-    else:
-        keyboard.append(
-            [
-                button(
-                    L(
-                        user,
-                        "بازکردن شش لینک موضوعی",
-                        "Unlock six topic links",
-                        "Открыть шесть ссылок",
-                    ),
-                    "m:item:links",
-                )
-            ]
-        )
-    await say(user, text, keyboard + [back(user)])
 
 
 async def handle(user, data):
@@ -1074,7 +911,7 @@ async def handle(user, data):
                     "Choose a gift; confirm recipient and price before payment.",
                     "Выберите подарок; получатель и цена до оплаты.",
                 ),
-                [[button(C.name(user, sku), f"m:recipients:{sku}")] for sku in C.TIMED]
+                [[button(gifts.gift_name(user, sku), f"m:item:{sku}")] for sku in gifts.CATALOG_ORDER]
                 + [back(user)],
             )
         elif action == "visual":

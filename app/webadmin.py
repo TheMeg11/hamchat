@@ -434,8 +434,10 @@ async def dashboard_metrics(request: Request, period: str = Query("24h", alias="
             Payment.status == "succeeded", Payment.currency == "XTR",
             Payment.created_at >= utcnow() - timedelta(days=30)))).scalar()
         toman = (await s.execute(select(func.coalesce(func.sum(Payment.amount), 0)).where(
-            Payment.status == "succeeded", Payment.currency != "XTR",
+            Payment.status == "succeeded", Payment.currency == "IRR",
             Payment.created_at >= utcnow() - timedelta(days=30)))).scalar()
+        toman = int(toman or 0) // 10
+        wallet_total = int((await s.scalar(select(func.coalesce(func.sum(User.coin_balance), 0)))) or 0)
         coins_issued = (await s.execute(select(func.coalesce(func.sum(CoinTransaction.amount), 0)).where(
             CoinTransaction.amount > 0, CoinTransaction.created_at >= utcnow() - timedelta(days=30)))).scalar()
         coins_spent = (await s.execute(select(func.coalesce(func.sum(-CoinTransaction.amount), 0)).where(
@@ -500,7 +502,7 @@ async def dashboard_metrics(request: Request, period: str = Query("24h", alias="
             .where(ChatMessage.created_at >= since7).group_by(d_msg))).all()}
         rev_by_d = {r[0]: r[1] for r in (await s.execute(select(
             d_pay, func.coalesce(func.sum(Payment.amount), 0)).where(
-            Payment.status == "succeeded", Payment.currency != "XTR",
+            Payment.status == "succeeded", Payment.currency == "IRR",
             Payment.created_at >= since7).group_by(d_pay))).all()}
         ci_by_d = {r[0]: r[1] for r in (await s.execute(select(
             d_txn, func.coalesce(func.sum(CoinTransaction.amount), 0)).where(
@@ -517,7 +519,7 @@ async def dashboard_metrics(request: Request, period: str = Query("24h", alias="
             daily.append({"date": key,
                           "registrations": regs_by_d.get(key, 0),
                           "dau": act_by_d.get(key, 0),
-                          "revenueToman": rev_by_d.get(key, 0),
+                          "revenueToman": int(rev_by_d.get(key, 0)) // 10,
                           "coinsIssued": ci_by_d.get(key, 0),
                           "coinsSpent": cs_by_d.get(key, 0)})
         mod_breakdown = [
@@ -553,9 +555,50 @@ async def dashboard_metrics(request: Request, period: str = Query("24h", alias="
             "messagesPerHour": msgs_hr, "newRegistrations24h": new_reg, "telegramUsers": tg,
             "baleUsers": bal, "revenueToman30d": toman, "revenueStars30d": stars,
             "coinsIssued30d": coins_issued, "coinsSpent30d": coins_spent,
+            "walletCoinsTotal": wallet_total,
             "pendingReports": pending, "autoBans24h": autobans, "manualBans24h": manualbans,
             "filteredMessages24h": filtered, "hourlyActivity": hourly, "dailyGrowth": daily,
             "moderationBreakdown": mod_breakdown}
+
+
+async def _anon_count(s, user_id=None):
+    q = select(func.count(db.AnonMessage.id))
+    if user_id is not None:
+        q = q.where(or_(db.AnonMessage.sender_id == user_id, db.AnonMessage.recipient_id == user_id))
+    return int(await s.scalar(q) or 0)
+
+
+async def _anon_rows(s, user_id=None, limit=50, offset=0):
+    q = select(db.AnonMessage).order_by(db.AnonMessage.id.desc())
+    if user_id is not None:
+        q = q.where(or_(db.AnonMessage.sender_id == user_id, db.AnonMessage.recipient_id == user_id))
+    rows = list(await s.scalars(q.offset(offset).limit(limit)))
+    ids = {m.sender_id for m in rows} | {m.recipient_id for m in rows}
+    users = {u.id: u for u in await s.scalars(select(User).where(User.id.in_(ids)))} if ids else {}
+    def identity(uid):
+        u = users.get(uid)
+        return {"id": str(uid), "name": u.display_name if u else "حساب حذف‌شده",
+                "publicId": u.public_id if u else "", "platform": u.platform if u else ""}
+    return [{"id": str(m.id), "threadId": str(m.thread_id), "sender": identity(m.sender_id),
+             "recipient": identity(m.recipient_id), "text": m.text, "status": m.status,
+             "isReply": m.is_reply, "legacySnapshot": m.legacy_snapshot,
+             "createdAt": iso(m.created_at)} for m in rows]
+
+
+@router.get("/anonymous-messages")
+async def anonymous_messages(request: Request, userId: int | None = None,
+                             page: int = Query(default=1, ge=1),
+                             pageSize: int = Query(default=25, ge=1, le=100)):
+    admin = await require_owner(request)
+    await require(request, "chats.view_all")
+    async with db.session_scope() as s:
+        total = await _anon_count(s, userId)
+        rows = await _anon_rows(s, user_id=userId, limit=pageSize, offset=(page - 1) * pageSize)
+        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action="anonymous.viewed", module="chats",
+                            target_type="user" if userId else "anonymous", target_id=str(userId or "all"),
+                            ip=_ip(request), details=f"page={page};count={len(rows)}")
+        return {"items": rows, "total": total, "page": page, "pageSize": pageSize}
 
 
 @router.get("/notifications")
@@ -620,9 +663,6 @@ def _apply_status_filter(query, status: str):
         return query.where(User.id.in_(select(QueueEntry.user_id)))
     if status == "reported":
         return query.where(User.reports_received > 0)
-    if status == "vip":
-        return query.where(User.id.in_(select(MemberGrant.user_id).where(
-            MemberGrant.sku == "vip30", MemberGrant.expires_at > now)))
     if status == "violations":
         return query.where((User.profanity_count + User.contact_violation_count) > 0)
     if status == "new24h":
@@ -646,8 +686,6 @@ async def _enrich_users(s, rows: list[User]) -> list[dict]:
     searching_ids: set[int] = set()
     ban_map: dict[int, str] = {}
     chat_map: dict[int, int] = {}
-    vip_ids: set[int] = set()
-    pass_ids: set[int] = set()
     now = utcnow()
     if ids:
         searching_ids = {r[0] for r in (await s.execute(select(QueueEntry.user_id).where(
@@ -662,10 +700,6 @@ async def _enrich_users(s, rows: list[User]) -> list[dict]:
                 Chat.user_a_id.in_(ids), Chat.user_b_id.in_(ids))))).scalars():
             chat_map[c.user_a_id] = c.id
             chat_map[c.user_b_id] = c.id
-        for uid, sku in (await s.execute(select(MemberGrant.user_id, MemberGrant.sku).where(
-                MemberGrant.user_id.in_(ids), MemberGrant.sku.in_(("vip30", "pass60")),
-                MemberGrant.expires_at > now))).all():
-            (vip_ids if sku == "vip30" else pass_ids).add(uid)
     out = []
     for u in rows:
         au = app_user(u)
@@ -674,8 +708,6 @@ async def _enrich_users(s, rows: list[User]) -> list[dict]:
         au["searching"] = u.id in searching_ids
         au["inChat"] = u.id in chat_map
         au["activeChatId"] = str(chat_map[u.id]) if u.id in chat_map else None
-        au["vipActive"] = u.id in vip_ids
-        au["passActive"] = u.id in pass_ids
         au["bio"] = u.bio or ""
         au["hasPhoto"] = bool(u.photo_file_id)
         au["botStep"] = str((u.state or {}).get("step") or "") if isinstance(u.state, dict) else ""
@@ -760,12 +792,50 @@ async def users_summary(request: Request):
             "banned": await count(User.status == "banned"),
             "incomplete": await count(User.age == 0, User.status != "deleted"),
             "blockedBot": await count(User.bot_blocked == True),  # noqa
-            "vip": (await s.execute(select(func.count(func.distinct(MemberGrant.user_id))).where(
-                MemberGrant.sku == "vip30", MemberGrant.expires_at > now))).scalar_one(),
             "new24h": await count(User.registered_at >= now - timedelta(hours=24)),
             "violations": await count((User.profanity_count + User.contact_violation_count) > 0,
                                       User.status != "deleted"),
         }
+
+
+@router.get("/users/{user_id}/records")
+async def user_records(user_id: str, request: Request, kind: str = "payments",
+                       page: int = Query(default=1, ge=1),
+                       pageSize: int = Query(default=25, ge=1, le=100)):
+    admin, _ = await require(request, "economy.view")
+    await require(request, "users.view")
+    async with db.session_scope() as s:
+        u = await _get_user(s, user_id)
+        if kind == "payments":
+            model, condition = Payment, Payment.user_id == u.id
+        elif kind == "gifts":
+            model = db.GiftEvent
+            condition = or_(model.sender_id == u.id, model.recipient_id == u.id)
+        elif kind == "transactions":
+            model, condition = CoinTransaction, CoinTransaction.user_id == u.id
+        else:
+            raise ApiErr(400, "نوع سابقه نامعتبر است.", "INVALID_KIND")
+        total = int(await s.scalar(select(func.count()).select_from(model).where(condition)) or 0)
+        rows = list(await s.scalars(select(model).where(condition).order_by(model.id.desc())
+                                   .offset((page - 1) * pageSize).limit(pageSize)))
+        if kind == "payments":
+            items = [{"id": str(p.id), "amount": p.amount, "currency": p.currency,
+                      "coins": p.coins, "status": p.status, "createdAt": iso(p.created_at),
+                      "packageId": p.package_id, "failureReason": p.failure_reason} for p in rows]
+        elif kind == "gifts":
+            ids = {g.sender_id for g in rows} | {g.recipient_id for g in rows}
+            names = {x.id: x.display_name for x in await s.scalars(select(User).where(User.id.in_(ids)))} if ids else {}
+            items = [{"id": str(g.id), "senderId": str(g.sender_id), "recipientId": str(g.recipient_id),
+                      "senderName": names.get(g.sender_id, "—"), "recipientName": names.get(g.recipient_id, "—"),
+                      "sku": g.sku, "coins": g.coins, "status": g.status,
+                      "createdAt": iso(g.created_at)} for g in rows]
+        else:
+            items = [coin_txn(t, u) for t in rows]
+        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action="user.records_viewed", module="users",
+                            target_type="user", target_id=u.public_id, ip=_ip(request),
+                            details=f"{kind};page={page}")
+        return {"items": items, "total": total, "page": page, "pageSize": pageSize}
 
 
 @router.get("/users/{user_id}/dossier")
@@ -833,6 +903,21 @@ async def user_dossier(user_id: str, request: Request):
         # chats: metadata always (users.view), transcript only when allowed
         can_all = admin.role == "owner" and can("chats.view_all")
         can_rep = can("chats.view_reported")
+        anon_count = await _anon_count(s, u.id) if can_all else 0
+        anonymous = await _anon_rows(s, user_id=u.id, limit=50) if can_all else []
+        payments = []
+        gift_events = []
+        if can("economy.view"):
+            payments = [{"id": str(p.id), "amount": p.amount, "currency": p.currency,
+                         "coins": p.coins, "status": p.status, "createdAt": iso(p.created_at)}
+                        for p in (await s.scalars(select(Payment).where(Payment.user_id == u.id)
+                                  .order_by(Payment.id.desc()).limit(100)))]
+            gift_events = [{"id": str(g.id), "senderId": str(g.sender_id),
+                            "recipientId": str(g.recipient_id), "sku": g.sku,
+                            "coins": g.coins, "status": g.status, "createdAt": iso(g.created_at)}
+                           for g in (await s.scalars(select(db.GiftEvent).where(or_(
+                               db.GiftEvent.sender_id == u.id, db.GiftEvent.recipient_id == u.id))
+                               .order_by(db.GiftEvent.id.desc()).limit(100)))]
         chats = []
         chat_rows = list((await s.execute(select(Chat).where(or_(
             Chat.user_a_id == u.id, Chat.user_b_id == u.id)).order_by(Chat.id.desc()).limit(30))).scalars())
@@ -862,16 +947,19 @@ async def user_dossier(user_id: str, request: Request):
                            "ageGroup": queue.age_group} if queue else None),
                 "grants": grants, "transactions": txns, "bans": bans, "appeals": appeals,
                 "reports": reports, "violations": violations, "chats": chats,
+                "anonymousMessages": anonymous, "anonymousTotal": anon_count,
+                "payments": payments, "giftEvents": gift_events,
                 "social": {"friends": friends, "blocksMade": blocks_made, "blockedBy": blocked_by},
                 "permissions": {"edit": can("users.edit"), "coins": can("users.coins"),
                                 "ban": can("users.ban"), "delete": can("users.delete"),
                                 "moderate": can("moderation.manage"),
                                 "message": can("users.edit") or can("support.reply"),
                                 "viewTransactions": can("economy.view") or can("users.coins"),
+                                "viewRecords": can("economy.view"),
                                 "viewReports": can("reports.view"),
                                 "chatsScope": "all" if can_all else ("reported_only" if can_rep else "none"),
                                 # v2.10: full txt export of all messages (audited)
-                                "exportMessages": bool(can_all)},
+                                "exportMessages": bool(can_all), "viewAnonymous": bool(can_all)},
                 "refWallet": ref_info}
 
 
@@ -980,51 +1068,6 @@ async def reset_user_session(user_id: str, body: SessionResetBody, request: Requ
                             details=", ".join(done) + (f" — {body.reason}" if body.reason else ""))
         out = (await _enrich_users(s, [u]))[0]
     return {"done": done, "user": out}
-
-
-class EntitlementBody(BaseModel):
-    sku: str
-    action: str = "grant"           # grant | revoke
-    days: int | None = Field(default=None, ge=1, le=365)
-    minutes: int | None = Field(default=None, ge=1, le=60 * 24 * 30)
-    notify: bool = True
-
-
-@router.post("/users/{user_id}/entitlements")
-async def user_entitlements(user_id: str, body: EntitlementBody, request: Request):
-    from .db import MemberGrant
-    admin, _ = await require(request, "users.coins")
-    if body.sku not in ("vip30", "pass60"):
-        raise ApiErr(400, "نوع اشتراک نامعتبر است.", "INVALID_SKU")
-    now = utcnow()
-    async with db.session_scope() as s:
-        u = await _get_user(s, user_id)
-        if body.action == "revoke":
-            await s.execute(update(MemberGrant).where(
-                MemberGrant.user_id == u.id, MemberGrant.sku == body.sku,
-                MemberGrant.expires_at > now).values(expires_at=now))
-            until = None
-        else:
-            span = (timedelta(days=body.days) if body.days else
-                    timedelta(minutes=body.minutes) if body.minutes else
-                    (timedelta(days=30) if body.sku == "vip30" else timedelta(minutes=60)))
-            latest = (await s.execute(select(func.max(MemberGrant.expires_at)).where(
-                MemberGrant.user_id == u.id, MemberGrant.sku == body.sku))).scalar_one()
-            until = max(latest or now, now) + span
-            s.add(MemberGrant(user_id=u.id, sku=body.sku,
-                              purchase_id=("adm" + uuid.uuid4().hex)[:32], expires_at=until))
-        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
-                            admin_role=admin.role, action=f"user.entitlement_{body.action}",
-                            module="economy", target_type="user", target_id=u.public_id,
-                            ip=_ip(request), details=f"{body.sku} → {iso(until) or 'revoked'}")
-        await s.flush()
-        out = (await _enrich_users(s, [u]))[0]
-    if body.action != "revoke" and body.notify and until:
-        from .i18n import tr
-        label = {"vip30": "⭐ VIP", "pass60": "🎫 پاس پیام"}[body.sku]
-        await _deliver_raw(u, tr(u.language, "admin_vip_granted", label=label,
-                                 until=until.strftime("%Y-%m-%d %H:%M UTC")))
-    return {"user": out, "expiresAt": iso(until)}
 
 
 async def _deliver_raw(u: User, text: str) -> None:
@@ -1767,7 +1810,10 @@ async def economy_all(request: Request):
             CoinTransaction.id.desc()).limit(300))).scalars()
         users = (await s.execute(select(User).order_by(User.id.desc()).limit(300))).scalars()
         umap = {u.id: u for u in users}
-        return {"config": {"initialReward": eco["initialReward"], "messageCost": eco["messageCost"],
+        wallet_total = int(await s.scalar(select(func.coalesce(func.sum(User.coin_balance), 0))) or 0)
+        wallet_holders = int(await s.scalar(select(func.count(User.id)).where(User.coin_balance > 0)) or 0)
+        return {"walletCoinsTotal": wallet_total, "walletHolders": wallet_holders,
+                "config": {"initialReward": eco["initialReward"], "messageCost": eco["messageCost"],
                            "dailyBonus": eco["dailyBonus"],
                            "genderFilterMatchCost": eco["genderFilterMatchCost"],
                            "referralRewardPerParty": eco["referralRewardPerParty"],
@@ -3108,8 +3154,6 @@ def category_of_package(pkg: str) -> str:
         return "coin_packs"
     if pkg in ("starters", "links"):
         return f"retired_{pkg}"
-    if pkg.startswith("vip") or pkg.startswith("pass"):
-        return "memberships_passes"
     return pkg.split(":", 1)[0] or "other"
 
 

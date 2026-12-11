@@ -259,17 +259,17 @@ async def commerce_pair(ended=False):
         return a, b, chat.id
 
 
-async def test_commerce_simultaneous_purchase_and_gift_entitlement():
+async def test_commerce_simultaneous_purchase_grants_one_entitlement():
     from app import commerce as C
 
     a, b, cid = await commerce_pair()
-    q = await C.quote(a.id, "vip30", b.id)
+    q = await C.quote(a.id, "games")
     results = await asyncio.gather(*(C.purchase(a.id, q.id) for _ in range(6)))
     assert sum(fresh for _, fresh in results) == 1
     async with db.session_scope() as s:
-        assert (await s.get(db.User, a.id)).coin_balance == 700
+        assert (await s.get(db.User, a.id)).coin_balance == 975
         assert (await s.get(db.User, b.id)).coin_balance == 1000
-        assert await C.owns(s, b.id, "games")
+        assert await C.owns(s, a.id, "games")
         assert (
             await s.execute(select(func.count(db.MemberGrant.id)))
         ).scalar_one() == 1
@@ -278,8 +278,8 @@ async def test_commerce_simultaneous_purchase_and_gift_entitlement():
 async def test_commerce_simultaneous_distinct_quotes_cannot_overdraw():
     from app import commerce as C
 
-    a = await person("801", 300)
-    qs = [await C.quote(a.id, "vip30") for _ in range(4)]
+    a = await person("801", 25)
+    qs = [await C.quote(a.id, "games") for _ in range(4)]
     results = await asyncio.gather(
         *(C.purchase(a.id, q.id) for q in qs), return_exceptions=True
     )
@@ -372,9 +372,15 @@ async def test_commerce_backup_restore_deletion_and_retention_fks():
     from app import commerce as C, social_games as G, reconnect as R
 
     a, b, cid = await commerce_pair()
-    q = await C.quote(a.id, "vip30")
+    q = await C.quote(a.id, "games")
     await C.purchase(a.id, q.id)
-    link = await C.create_topic(a.id, "work")
+    # Retired topic rows remain historical data, but cannot be created by the bot.
+    async with db.session_scope() as s:
+        link = db.TopicLink(id="legacy-link", owner_id=a.id, label="work")
+        thread = db.AnonThread(owner_id=b.id, sender_id=a.id, last_text="archived original")
+        s.add_all([link, thread]); await s.flush()
+        s.add(db.AnonMessage(thread_id=thread.id, sender_id=a.id, recipient_id=b.id,
+                             text="archived original", status="delivered"))
     gid = await G.invite(a.id, "ttt")
     await G.act(b.id, gid, 0, "accept")
     async with db.session_scope() as s:
@@ -395,6 +401,7 @@ async def test_commerce_backup_restore_deletion_and_retention_fks():
     assert result["status"] == "succeeded", result
     async with db.session_scope() as s:
         assert await s.get(db.TopicLink, link.id)
+        assert await s.scalar(select(func.count(db.AnonMessage.id))) == 1
         assert (await s.get(db.SocialGame, gid)).status == "playing"
         assert await s.get(db.ReconnectRequest, r.id)
         assert await C.owns(s, a.id, "games")
@@ -402,6 +409,7 @@ async def test_commerce_backup_restore_deletion_and_retention_fks():
         await service.delete_account(s, await s.get(db.User, a.id))
     async with db.session_scope() as s:
         assert await s.get(db.SocialGame, gid) is None
+        assert await s.scalar(select(func.count(db.AnonMessage.id))) == 0
         assert await s.get(db.ReconnectRequest, r.id) is None
         assert not await C.owns(s, a.id, "games")
         assert await s.get(db.ShopQuote, q.id)  # Financial reconciliation retained.
@@ -431,7 +439,7 @@ async def test_commerce_upgrade_from_existing_hardening_schema():
     await migrate(db.get_engine())
     await migrate(db.get_engine())
     a, b, cid = await commerce_pair()
-    q = await C.quote(a.id, "vip30")
+    q = await C.quote(a.id, "games")
     assert (await C.purchase(a.id, q.id))[1]
     async with db.session_scope() as s:
         # The upgrade re-records exactly ONE version; the other three rows

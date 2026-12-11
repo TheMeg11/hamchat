@@ -204,8 +204,8 @@ async def test_find_hamchat_button_is_offered_inline():
     assert any(b["callback_data"] == "find_hamchat"
                for row in cta for b in row)
     more = bot_mod.home_more_rows("fa")
-    assert any(b["callback_data"] == "find_hamchat"
-               for row in more for b in row)
+    assert not any(b["callback_data"] == "find_hamchat"
+                   for row in more for b in row)  # lives under Friends now
 
 
 async def test_gift_and_anonymous_message_from_the_found_panel(adapters):
