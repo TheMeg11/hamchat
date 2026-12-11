@@ -114,6 +114,9 @@ async def build(s, user: db.User, actor: str) -> tuple[str, bytes, dict]:
             else:
                 theirs += 1
             content = m.text.replace("\r", "").replace("\n", "\n    ")
+            kind = getattr(m, "msg_type", "text") or "text"
+            if kind != "text":
+                content = (f"[رسانه: {kind}] " + content).rstrip()
             legacy = " · آخرین متن قدیمی" if m.legacy_snapshot else ""
             body.append(f"[{_ts(m.created_at)}] {_who(people.get(m.sender_id))} → "
                         f"{_who(people.get(m.recipient_id))} ({m.status}{legacy}): {content}")

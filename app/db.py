@@ -553,13 +553,17 @@ class AnonThread(Base):
 
 
 class AnonMessage(Base):
-    """Durable per-message anonymous history; identities stay admin-only."""
+    """Durable per-message anonymous history; identities stay admin-only.
+    v2.18: carries the message kind + source file id of media anonymous
+    messages (photo/video/voice/... ) sent through the anon-message hub."""
     __tablename__ = "anon_messages"
     id: Mapped[int] = mapped_column(primary_key=True)
     thread_id: Mapped[int] = mapped_column(ForeignKey("anon_threads.id"), index=True)
     sender_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     text: Mapped[str] = mapped_column(Text())
+    msg_type: Mapped[str] = mapped_column(String(16), default="text")
+    media_file_id: Mapped[Optional[str]] = mapped_column(String(256), default=None)
     status: Mapped[str] = mapped_column(String(24), default="stored")
     is_reply: Mapped[bool] = mapped_column(Boolean, default=False)
     legacy_snapshot: Mapped[bool] = mapped_column(Boolean, default=False)

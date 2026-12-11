@@ -618,8 +618,9 @@ async def friend_message_flow(user: User, friend_id: int) -> None:
 
 async def deliver_friend_message(user: User, target_id: Optional[int], text: str) -> None:
     """Anonymous delivery to a friend — same anonymous thread machinery as the
-    direct-message feature (no identity leak, no delivery status revealed)."""
-    await deliver_direct_message(user, target_id, text)
+    anon-message hub (no identity leak). Friend DMs stay FREE (charge=False),
+    exactly as they have always been."""
+    await deliver_direct_message(user, target_id, text, charge=False)
 
 
 def chat_controls(lang: str, friend: bool = False):
@@ -1363,8 +1364,8 @@ async def handle_command(user: User, command: str, args: str) -> None:
     elif cmd == "/link":
         await show_anon_links(user)
     elif cmd == "/msg":
-        user.state = _st_with_after(user.state, {"step": "direct_msg_target"})
-        await send(user, "direct_msg_intro", keyboard=back_kb(lang))
+        # v2.18: the old mystery flow is gone — /msg opens the anon-message hub
+        await send_anon_hub(user)
     elif cmd == "/gift":
         await start_gift(user)
     elif cmd == "/report":
@@ -1575,73 +1576,198 @@ async def anon_block(owner: User, thread_marker: str = "") -> None:
     await send(owner, "anon_blocked_info")
 
 
-# -------------------------------------------------------- direct msg (14) ----
-async def direct_message_flow(user: User, target_text: str) -> None:
-    """Resolve target by @username or numeric ID, then ask for the message text."""
-    target_text = target_text.strip()
-    target = None
-    if target_text.startswith("@"):
-        uname = target_text[1:]
-        async with session_scope() as s:
-            r = await s.execute(select(User).where(User.username == uname))
-            target = r.scalar_one_or_none()
-    elif target_text.isdigit():
-        async with session_scope() as s:
-            r = await s.execute(select(User).where(
-                (User.platform_user_id == target_text) | (User.public_id == target_text.upper())))
-            target = r.scalar_one_or_none()
+# ------------------------------------------- anon message hub (v2.18) ----
+def anon_hub_rows(lang: str):
+    """The hub question «بفرستی یا دریافت کنی؟» with Send / Receive + back."""
+    return kb([btn(tr(lang, "btn_anon_send"), "anon_send"),
+               btn(tr(lang, "btn_anon_receive"), "anon_recv")],
+              [btn(tr(lang, "btn_back"), "back_home")])
+
+
+async def send_anon_hub(user: User) -> None:
+    await send(user, "anon_hub_title", keyboard=anon_hub_rows(user.language))
+
+
+def anon_dm_media_of(msg: dict) -> tuple[Optional[str], Optional[dict]]:
+    """Message type + media payload of an update — the same kind table the
+    chat relay uses (photo, video, voice, gif, music, file, sticker,
+    video note, location, contact). ``None`` = nothing the flow can send."""
+    if msg.get("photo"):
+        return "photo", msg["photo"][-1]
+    for key in ("voice", "video", "animation", "audio", "document",
+                "sticker", "video_note"):
+        if msg.get(key):
+            return key, msg[key]
+    if msg.get("location"):
+        return "location", None
+    if msg.get("contact"):
+        return "contact", None
+    return None, None
+
+
+async def anon_dm_target_flow(user: User, target_text: str) -> None:
+    """Resolve @username / numeric ID / public id and answer EXPLICITLY —
+    «همچت پیدا شد» or «عضو ربات نیست» (the old flow hid the result)."""
+    from .limits import message_limiter
+    if not message_limiter.allow(f"find:{user.id}", 12, 60):
+        await send(user, "find_hamchat_rate", keyboard=back_kb(user.language))
+        return
+    target = await resolve_member(target_text, user)
     async with session_scope() as s:
         u = await s.get(User, user.id)
-        u.state = _st_with_after(u.state, {"step": "direct_msg_text", "target": target.id if target else None})
-    # deliberately identical prompt whether or not the target exists (mystery!)
-    await send(user, "ask_msg_text", keyboard=back_kb(user.language))
+        if target is not None and target.id != u.id:
+            u.state = _st_with_after(u.state, {"step": "direct_msg_text", "target": target.id})
+        else:
+            # miss / self: stay in the lookup step so a corrected ID can be
+            # typed right away; «بازگشت» and «لغو» still disarm it
+            u.state = _st_with_after(u.state, {"step": "direct_msg_target"})
+    if target is None:
+        await send(user, "anon_target_not_found", keyboard=kb(
+            [btn(tr(user.language, "btn_anon_retry"), "anon_send")],
+            [btn(tr(user.language, "btn_back"), "back_home")]))
+        return
+    if target.id == user.id:
+        await send(user, "direct_msg_self", keyboard=back_kb(user.language))
+        return
+    await send(user, "anon_target_found", keyboard=back_kb(user.language))
 
 
-async def deliver_direct_message(sender: User, target_id: Optional[int], text: str) -> None:
-    """Deliver anonymously; NEVER reveal the outcome to the sender (item 14)."""
+async def deliver_direct_message(sender: User, target_id: Optional[int], text: str = "",
+                                 *, msg: Optional[dict] = None, mtype: str = "text",
+                                 media: Optional[dict] = None, charge: bool = True) -> None:
+    """v2.18: deliver an anonymous direct message — plain text OR any media the
+    chat relay supports (photo/video/voice/gif/music/file/sticker/video note,
+    with caption; location/contact too). The recipient only sees an anonymous
+    message with reply/report/block buttons and NEVER learns the sender.
+
+    Hub sends (the default) charge ``messageCost`` like a chat message and get
+    the explicit result; a failed delivery is always fully refunded. The
+    friend-DM flow reuses this machinery with ``charge=False`` (it stays free,
+    as it has always been)."""
     from .limits import message_limiter
     if not message_limiter.allow(f"dm:{sender.id}", 10, 60):
-        await send(sender, "direct_msg_neutral")
+        await send(sender, "find_hamchat_rate", keyboard=back_kb(sender.language))
         return
+    text = (text or "").strip()[:3000]
+    # 1) moderation of the text/caption BEFORE any charge
+    if text:
+        async with session_scope() as s:
+            ok, reason = await service.check_message(s, text)
+        if not ok:
+            await send(sender, "msg_rejected_profanity" if reason == "profanity"
+                       else "msg_rejected_contact")
+            async with session_scope() as s:
+                uu = await s.get(User, sender.id)
+                await service.apply_violation(s, uu, reason if reason == "profanity" else "contact",
+                                              text[:60])
+            return
+    # 2) target + platform/media rules
+    async with session_scope() as s:
+        target = await s.get(User, target_id) if target_id else None
+        if target is None or target.status != "active":
+            await send(sender, "anon_target_not_found", keyboard=back_kb(sender.language))
+            return
+        if target.id == sender.id:
+            await send(sender, "direct_msg_self", keyboard=back_kb(sender.language))
+            return
+        blocked = (await s.execute(select(Block).where(
+            Block.blocker_id == target.id, Block.blocked_id == sender.id))).scalar_one_or_none()
+        if blocked:
+            # the recipient blocked this sender (thread block included) —
+            # fail politely WITHOUT charging, never revealing the block
+            await send(sender, "anon_dm_failed", keyboard=back_kb(sender.language))
+            return
+        media_key = {"animation": "gif"}.get(mtype, mtype)
+        if media_key not in ("text", "location", "contact"):
+            mt = await s.get(MediaType, media_key)
+            if mt is not None and not mt.enabled:
+                await send(sender, "msg_rejected_media")
+                return
+        if media and target.platform != sender.platform:
+            if int(media.get("file_size") or 0) > settings.cross_media_max_bytes:
+                await send(sender, "msg_rejected_media_big")
+                return
+            if mtype in ("sticker", "video_note") or mtype not in CROSS_OK:
+                await send(sender, "msg_rejected_cross")
+                return
+        anon_notify = await notify_allowed(s, target.id, "anon")
+    # 3) charge like a chat message, then store the durable record
+    cost = 0
+    txn = None
+    record_id = None
+    thread_id = None
     async with session_scope() as s:
         u = await s.get(User, sender.id)
         u.state = None
-        if target_id:
-            target = await s.get(User, target_id)
-            if target and target.status == "active":
-                blocked = await s.execute(select(Block).where(
-                    Block.blocker_id == target.id, Block.blocked_id == u.id))
-                if not blocked.scalar_one_or_none():
-                    # direct messages also create a thread so the target can reply
-                    thread = (await s.execute(select(AnonThread).where(
-                        AnonThread.owner_id == target.id,
-                        AnonThread.sender_id == u.id))).scalar_one_or_none()
-                    if thread is None:
-                        thread = AnonThread(owner_id=target.id, sender_id=u.id,
-                                            status="open", message_count=0, last_text="")
-                        s.add(thread)
-                        await s.flush()
-                    thread.last_text = text[:2000]
-                    thread.message_count = (thread.message_count or 0) + 1
-                    thread.updated_at = utcnow()
-                    record = db.AnonMessage(thread_id=thread.id, sender_id=u.id,
-                                            recipient_id=target.id, text=text[:3000], status="failed")
-                    s.add(record)
-                    adp = adapter(target.platform)
-                    if not await notify_allowed(s, target.id, "anon"):
-                        record.status = "stored"
-                    elif adp:
-                        try:
-                            await adp.send_message(
-                                target.platform_user_id,
-                                tr(target.language, "anon_msg_received", text=text[:3000]),
-                                keyboard=anon_thread_kb(target.language, thread.id))
-                            record.status = "delivered"
-                        except PlatformError as exc:
-                            record.status = "failed"
-                            log.info("direct message delivery failed (hidden): %s", exc)
-    # neutral response — no delivery status revealed
-    await send(sender, "direct_msg_neutral")
+        eco = await service.get_setting(s, "economy")
+        cost = int(eco.get("messageCost", 1))
+        if charge and cost > 0:
+            with service.coin_watch_muted(s):
+                txn = await service.debit(s, u, cost, "anon_dm", "هزینه پیام ناشناس")
+            if txn is None:
+                await s.commit()
+                await send(sender, "anon_dm_no_coins", keyboard=back_kb(sender.language))
+                return
+        thread = (await s.execute(select(AnonThread).where(
+            AnonThread.owner_id == target.id, AnonThread.sender_id == u.id))).scalar_one_or_none()
+        if thread is None:
+            thread = AnonThread(owner_id=target.id, sender_id=u.id,
+                                status="open", message_count=0, last_text="")
+            s.add(thread)
+            await s.flush()
+        thread.last_text = (text[:2000]) or f"[{media_key}]"
+        thread.message_count = (thread.message_count or 0) + 1
+        thread.updated_at = utcnow()
+        record = db.AnonMessage(thread_id=thread.id, sender_id=u.id, recipient_id=target.id,
+                                text=text, msg_type=media_key,
+                                media_file_id=(media or {}).get("file_id") if media else None,
+                                status="failed")
+        s.add(record)
+        await s.flush()
+        record_id, thread_id = record.id, thread.id
+        await s.commit()
+    # 4) deliver anonymously (never include the sender's identity)
+    delivered = False
+    stored_only = False
+    try:
+        tadp = adapter(target.platform)
+        if not anon_notify:
+            stored_only = True      # the recipient keeps anon pings off
+        elif tadp is None:
+            pass
+        elif mtype == "text":
+            await tadp.send_message(
+                target.platform_user_id,
+                tr(target.language, "anon_msg_received", text=text),
+                keyboard=anon_thread_kb(target.language, thread_id))
+            delivered = True
+        else:
+            caption = tr(target.language, "anon_media_received", text=text) if text \
+                else tr(target.language, "anon_media_received", text="")
+            mid = await relay_media(adapter(sender.platform), tadp, target, msg or {},
+                                    mtype, media, caption[:1024],
+                                    sender=sender, keyboard=anon_thread_kb(target.language, thread_id))
+            delivered = mid is not None
+    except PlatformError as exc:
+        log.info("anon dm delivery failed: %s", exc)
+    except Exception:  # network/timeouts/download errors — refund, never crash
+        log.exception("anon dm delivery crashed")
+    final_status = "delivered" if delivered else ("stored" if stored_only else "failed")
+    # 5) persist the outcome; an undelivered paid message is always refunded
+    async with session_scope() as s:
+        rec = await s.get(db.AnonMessage, record_id)
+        if rec is not None:
+            rec.status = final_status
+        if final_status != "delivered" and txn is not None and cost > 0:
+            with service.coin_watch_muted(s):
+                await service.credit(s, await s.get(User, sender.id), cost, "refund",
+                                     "بازگشت هزینه پیام ناشناس",
+                                     idempotency_key=f"refund:anon_dm:{record_id}")
+        await s.commit()
+    if delivered:
+        await send(sender, "anon_dm_sent", keyboard=back_kb(sender.language))
+    else:
+        await send(sender, "anon_dm_failed", keyboard=back_kb(sender.language))
 
 
 # --------------------------------------------- find a hamchat (v2.15) ----
@@ -3411,18 +3537,26 @@ async def handle_message(platform: str, msg: dict) -> None:
             await anon_reply_flow(user, text, state.get("thread"))
             return
         if step == "direct_msg_target":
+            # v2.18: explicit resolution — «کاربر پیدا شد / عضو ربات نیست»
             await s.commit()
-            await direct_message_flow(user, text)
+            await anon_dm_target_flow(user, text)
             return
         if step == "direct_msg_text":
-            ok, reason = await service.check_message(s, text)
-            if not ok:
-                await send(user, "msg_rejected_profanity" if reason == "profanity"
-                           else "msg_rejected_contact")
-                await service.apply_violation(s, user, reason, text[:60])
-                return
+            # v2.18: the anon message may be plain text OR any chat-supported
+            # media (photo/video/voice/… with caption). Moderation, the media
+            # rules, the charge and the result live in deliver_direct_message.
+            media_t, media_payload = (None, None)
+            if not msg.get("text"):
+                media_t, media_payload = anon_dm_media_of(msg)
+                if media_t is None:
+                    # dice / polls / stories / service messages — same answer
+                    # as the chat relay, and nothing is charged.
+                    await send(user, "msg_rejected_type")
+                    return
             await s.commit()
-            await deliver_direct_message(user, state.get("target"), text)
+            await deliver_direct_message(user, state.get("target"), msg=msg,
+                                         mtype=media_t or "text", media=media_payload,
+                                         text=text)
             return
         if step == "find_target":
             # 🔍 «پیدا کردن همچت» — @username / numeric id lookup
@@ -3819,12 +3953,14 @@ def _msg_id(res) -> Optional[int]:
 
 async def relay_media(src, dst, partner: User, msg: dict, mtype: str,
                       media: Optional[dict], caption: str, *, reply_to: Optional[int] = None,
-                      sender: Optional[User] = None) -> Optional[int]:
+                      sender: Optional[User] = None, keyboard=None) -> Optional[int]:
     """Deliver a media message; returns the partner-side message id.
 
     Same platform: re-send by file_id (no download, any size). If the
     platform refuses that (unsupported method, odd file id…), copyMessage
-    copies the original message as-is. Cross-platform: download + upload."""
+    copies the original message as-is. Cross-platform: download + upload.
+    v2.18: optional ``keyboard`` rides on the delivered media (used by the
+    anonymous-message hub so received media carries Reply/Report/Block)."""
     pid = partner.platform_user_id
     if mtype == "location":
         loc = msg["location"]
@@ -3839,7 +3975,8 @@ async def relay_media(src, dst, partner: User, msg: dict, mtype: str,
     if partner.platform == src.platform:
         try:
             return _msg_id(await _with_reply(lambda r: dst.send_media(
-                pid, mtype, media.get("file_id"), caption=caption, reply_to=r), reply_to))
+                pid, mtype, media.get("file_id"), caption=caption, reply_to=r,
+                keyboard=keyboard), reply_to))
         except (UnsupportedMethod, PlatformError) as exc:
             if isinstance(exc, PlatformError) and partner_unreachable_error(exc):
                 raise
@@ -3853,7 +3990,8 @@ async def relay_media(src, dst, partner: User, msg: dict, mtype: str,
     data = await src.download_file(media["file_id"], settings.cross_media_max_bytes)
     filename = (media.get("file_name") or f"hamchat_{mtype}")
     return _msg_id(await _with_reply(lambda r: dst.send_media(
-        pid, mtype, bytes_data=data, filename=filename, caption=caption, reply_to=r), reply_to))
+        pid, mtype, bytes_data=data, filename=filename, caption=caption, reply_to=r,
+        keyboard=keyboard), reply_to))
 
 
 # -------------------------------------------------------------- callbacks ----
@@ -4113,9 +4251,20 @@ async def handle_callback(platform: str, query: dict) -> None:
             await s.commit()
             await show_anon_links(user)
             return
-        if data == "direct_msg":
+        if data in ("anon_hub", "direct_msg"):
+            # v2.18: the anon-message hub — «بفرستی یا دریافت کنی؟»
+            # (data "direct_msg" kept as an alias for stale old buttons)
+            await s.commit()
+            await send_anon_hub(user)
+            return
+        if data == "anon_send":
             user.state = _st_with_after(user.state, {"step": "direct_msg_target"})
-            await send(user, "direct_msg_intro", keyboard=back_kb(user.language))
+            await send(user, "anon_send_ask_target", keyboard=back_kb(user.language))
+            return
+        if data == "anon_recv":
+            # «دریافت» — the user's own anonymous links with copy buttons
+            await s.commit()
+            await show_anon_links(user)
             return
         # --- v2.15: «پیدا کردن همچت» — lookup by @username, then gift / anon DM
         if data == "find_hamchat":
@@ -4129,7 +4278,7 @@ async def handle_callback(platform: str, query: dict) -> None:
             # target already verified by the lookup screen — skip the ID step
             user.state = _st_with_after(user.state, {"step": "direct_msg_text",
                                                      "target": int(tid)})
-            await send(user, "ask_msg_text", keyboard=back_kb(user.language))
+            await send(user, "anon_target_found", keyboard=back_kb(user.language))
             return
         if data == "wallet":
             await s.commit()

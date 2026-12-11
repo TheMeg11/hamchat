@@ -83,10 +83,12 @@ def test_home_keyboard_layout_matches_the_approved_design():
     acts = [[keyboards.action_for(lbl) for lbl in row] for row in home["keyboard"]]
     # Overhaul §15: the top-level «game with friends» entry is consolidated
     # into 👥 دوستان; the friends button owns that space alone.
-    assert acts == [["search"], ["friends_list", "profile"], ["wallet", "rewards"],
+    # v2.18: the anon-message hub sits next to «شروع گفت‌وگو» on row 1.
+    assert acts == [["search", "anon_hub"], ["friends_list", "profile"], ["wallet", "rewards"],
                     ["settings_help"]]
     searching = keyboards.home_keyboard("fa", searching=True)
     assert keyboards.action_for(searching["keyboard"][0][0]) == "stop_search"
+    assert keyboards.action_for(searching["keyboard"][0][1]) == "anon_hub"
     admin = keyboards.home_keyboard("fa", admin=True)
     assert keyboards.action_for(admin["keyboard"][-1][0]) == "admin_open"
     room = keyboards.chat_keyboard("fa", friend=True)

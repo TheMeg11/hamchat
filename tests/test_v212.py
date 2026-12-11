@@ -212,7 +212,7 @@ def test_normal_keyboard_highlights_only_key_buttons_on_telegram():
 
     home = styles(keyboards.home_keyboard("fa"))
     # Overhaul §15: «بازی با دوستان» is consolidated into 👥 دوستان.
-    assert home == {"search": "primary", "friends_list": None, "profile": None,
+    assert home == {"search": "primary", "anon_hub": None, "friends_list": None, "profile": None,
                     "wallet": "success", "rewards": "success", "settings_help": None}
     assert styles(keyboards.home_keyboard("en", searching=True))["stop_search"] == "danger"
     chat = styles(keyboards.chat_keyboard("fa"))
