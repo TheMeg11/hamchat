@@ -122,6 +122,29 @@ class FakeAdapter:
             return files[file_id]
         return b"fakedata" * 10
 
+    async def get_file(self, file_id):
+        """v2.21: mirrors BaseAdapter.getFile — only registered ids resolve.
+
+        Register an id with ``adp.known_files = {id: "photos/x.jpg"}``; ids in
+        ``adp.files`` (uploaded bytes) resolve too, with a documents/ path.
+        """
+        known = getattr(self, "known_files", {})
+        files = getattr(self, "files", {})
+        if file_id in known or file_id in files:
+            return {"file_id": file_id,
+                    "file_path": known.get(file_id, f"documents/{file_id}"),
+                    "file_size": len(files.get(file_id, b"")) or 1024}
+        from app.platform import PlatformError
+        raise PlatformError("getFile", 400, "Bad Request: file not found")
+
+    async def fetch_file(self, file_id, max_bytes):
+        info = await self.get_file(file_id)
+        data = await self.download_file(file_id, max_bytes)
+        if len(data) > max_bytes:
+            from app.platform import UnsupportedMethod
+            raise UnsupportedMethod("download", f"file exceeds {max_bytes} bytes limit")
+        return data, info
+
     async def send_invoice(self, chat_id, title, description, payload, prices,
                            provider_token=""):
         self.sent.append((chat_id, "invoice", payload, prices))

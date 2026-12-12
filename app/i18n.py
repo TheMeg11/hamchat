@@ -805,6 +805,26 @@ S = {
         "ru": "Вы точно хотите добавить {name} в друзья?"},
     "btn_friend_yes": {"fa": "بله", "en": "Yes", "ru": "Да"},
     "btn_friend_no": {"fa": "خیر", "en": "No", "ru": "Нет"},
+
+    # ==================== v2.21 super-admin file lookup ===================
+    # The web panel prints the FULL file_id of a stored photo/video/voice;
+    # pasting it here (or /file <id>) resolves it and the bot shows the content.
+    "file_lookup_found": {
+        "fa": "🔍 شناسه پیدا شد\nنوع: {kind}\nپلتفرم: {platform}\nحجم: {size}\n\n{file_id}",
+        "en": "🔍 file_id resolved\nType: {kind}\nPlatform: {platform}\nSize: {size}\n\n{file_id}",
+        "ru": "🔍 file_id найден\nТип: {kind}\nПлатформа: {platform}\nРазмер: {size}\n\n{file_id}"},
+    "file_lookup_failed": {
+        "fa": "❌ این شناسه قابل بازیابی نیست.\n\nبه نظر می‌رسد file_id باشد، ولی هیچ‌کدام از ربات‌های تلگرام/بله آن را نمی‌شناسند (منقضی، حذف شده یا متعلق به ربات دیگری است).\n\n💡 شناسهٔ کامل را از پنل وب کپی کن و همین‌جا بفرست — نیازی به دستور نیست.",
+        "en": "❌ This id cannot be resolved.\n\nIt looks like a file_id, but neither bot recognizes it (expired, deleted or owned by another bot).\n\n💡 Copy the full id from the web panel and paste it right here — no command needed.",
+        "ru": "❌ Не удалось получить файл.\n\nПохоже на file_id, но ни один бот его не знает (истёк, удалён или принадлежит другому боту).\n\n💡 Скопируйте полный id из веб-панели и вставьте сюда — команда не нужна."},
+    "file_lookup_denied": {
+        "fa": "⛔ این دستور فقط برای سوپرادمین است.",
+        "en": "⛔ This command is for the super admin only.",
+        "ru": "⛔ Эта команда только для суперадмина."},
+    "file_lookup_usage": {
+        "fa": "📎 شناسهٔ فایل (file_id) را بعد از دستور بفرست:\n/file <file_id>\n\nیا همان شناسه را بدون دستور، مستقیم همین‌جا پیست کن.",
+        "en": "📎 Send the file_id after the command:\n/file <file_id>\n\nOr paste the id right here without any command.",
+        "ru": "📎 Отправьте file_id после команды:\n/file <file_id>\n\nИли просто вставьте id сюда без команды."},
 }
 
 
