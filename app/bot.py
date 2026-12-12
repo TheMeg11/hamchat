@@ -2154,10 +2154,20 @@ async def run_match_cycle() -> None:
             ua, ub, _charged = matched
             chat = await service.active_chat_for(s, ua.id)
             chat_id = chat.id
-            # v2.8: a half-finished input step must not follow anyone into a chat
+            # v2.8: a half-finished input step must not follow anyone into a chat.
+            # v2.20: EXCEPT an armed bot-admin step (broadcast text, store
+            # rate, ticket reply, …). This loop runs on the scheduler while the
+            # admin is doing nothing at all — it used to wipe the broadcast
+            # step the moment a match arrived, so the message they typed next
+            # was relayed to the chat partner and the panel answered nothing.
+            # Admin steps are handled FIRST in handle_message (before the
+            # in-chat decision) and main_menu() keeps them too; the policy is
+            # consistent: an explicit admin input survives until it is
+            # consumed, cancelled («لغو») or fails.
             for person in (ua, ub):
                 row = await s.get(User, person.id)
-                if row is not None and (row.state or {}).get("step"):
+                step = str((row.state or {}).get("step") or "") if row is not None else ""
+                if row is not None and step and not step.startswith("adm"):
                     row.state = None
         delivered = []
         for me, other in ((ua,ub),(ub,ua)):
@@ -3320,6 +3330,49 @@ async def handle_message(platform: str, msg: dict) -> None:
             await growth.restore_from_blocklist(user.id)
             user.bot_blocked = False
 
+        # --- registration FSM ---
+        state = user.state or {}
+        step = state.get("step")
+
+        # --- v2.20: an armed bot-admin input step is handled FIRST ---------
+        # The broadcast text, store rate, ticket reply … step used to run AFTER
+        # the two guards below, and both could swallow it silently:
+        #   * the reply-keyboard intercept fired when the admin's text equaled
+        #     a button label («👤 پروفایل من» …): the step was wiped and the
+        #     label ran as a button instead — no broadcast, no explanation;
+        #   * inside an active chat `chat_input_decision` could return
+        #     "stale" (state older than the chat) which cleared the step with
+        #     NO reply at all, and the text was then relayed to the partner.
+        # `admin_text_flow` returns False for senders without a role (a
+        # leftover adm_* state on a demoted/plain account), so those fall
+        # through to the ordinary path below — the v2.8 «a stale input state
+        # never hijacks a chat» contract is unchanged for everyone else.
+        # Commands keep their priority: /help during a step still shows help.
+        if (step and str(step).startswith("adm")
+                and (not text.startswith("/") or text.strip().lower() == "/cancel")):
+            from .bot_admin import admin_step_failed, admin_text_flow
+            uid, uplat, upid = user.id, user.platform, user.platform_user_id
+            try:
+                if await admin_text_flow(user, text, msg):
+                    await s.commit()
+                    return
+            except Exception:
+                # v2.20: an exception here used to escape into the inbox,
+                # which re-queues the row with an exponential backoff. Because
+                # one actor's updates are claimed in order, EVERY later press
+                # of that admin then waited behind it — «the bot hangs and
+                # answers nobody» while the rest of the bot kept working.
+                # Recover in-process instead: log, roll back, disarm the step
+                # and tell the admin, so their stream keeps flowing.
+                log.exception("admin text step %s crashed (user %s %s:%s)",
+                              step, uid, uplat, upid)
+                try:
+                    await s.rollback()
+                except Exception:
+                    log.exception("rollback after admin step crash failed")
+                await admin_step_failed(uid, uplat, upid, f"step={step}")
+                return
+
         # --- v2.11: normal-keyboard buttons ---
         # A tap on a bottom-of-screen button arrives as plain text. It is a
         # command for the bot — never relayed to the partner, never stored as
@@ -3334,9 +3387,6 @@ async def handle_message(platform: str, msg: dict) -> None:
             await dispatch_keyboard_action(platform, user, from_u, rk_action)
             return
 
-        # --- registration FSM ---
-        state = user.state or {}
-        step = state.get("step")
         # v2.8: chat messages always win over a forgotten/unfitting input step
         if (step and user.status == "active" and not needs_registration(user)
                 and (not text.startswith("/") or text.strip().lower() == "/cancel")):
@@ -3402,12 +3452,9 @@ async def handle_message(platform: str, msg: dict) -> None:
                 return
             await handle_command(user, cmd, args.strip())
             return
-        # --- admin chat flows ---
-        if step and str(step).startswith("adm"):
-            from .bot_admin import admin_text_flow
-            if await admin_text_flow(user, text, msg):
-                return
         # v2.5 UX: every text-entry step can be abandoned with «لغو» / cancel.
+        # (v2.20: bot-admin steps were already handled at the top of this
+        # function — see the `adm` block above.)
         if step in TEXT_ENTRY_STEPS and text.strip().lower() in CANCEL_WORDS:
             user.state = None
             await s.commit()
@@ -4793,12 +4840,27 @@ async def handle_callback(platform: str, query: dict) -> None:
         # v2.4 BUGFIX: the ban/coin action buttons (admub_/admuc_) were never
         # wired — clicking them silently re-rendered the admin menu. They are
         # handled first; each action now also notifies the target user's PV.
-        if data.startswith(("admub_", "admuc_", "admux_")):
-            await s.commit()
-            await admin_inline_action(user, data)
-            return
+        # v2.20: same policy as the admin TEXT steps — a crash inside a panel
+        # button must answer visibly and keep this admin's inbox stream alive
+        # instead of escaping to the requeue/backoff path («فقط برای من جواب
+        # نمی‌دهد»).
+        uid, uplat, upid = user.id, user.platform, user.platform_user_id
         await s.commit()
-        await admin_callback(user, data, chat_id)
+        try:
+            if data.startswith(("admub_", "admuc_", "admux_")):
+                await admin_inline_action(user, data)
+            else:
+                await admin_callback(user, data, chat_id)
+        except Exception:
+            log.exception("admin callback %s crashed (user %s %s:%s)",
+                          str(data)[:32], uid, uplat, upid)
+            try:
+                await s.rollback()
+            except Exception:
+                log.exception("rollback after admin callback crash failed")
+            from .bot_admin import admin_step_failed
+            await admin_step_failed(uid, uplat, upid, f"callback={str(data)[:48]}",
+                                    disarm=False)
 
 
 # ------------------------------------------------------------------ update ----

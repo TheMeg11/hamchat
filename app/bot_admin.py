@@ -34,9 +34,9 @@ from sqlalchemy import delete, func, select
 from . import backup as backup_mod
 from . import db, panels, service
 from .config import RUNTIME, settings
-from .db import (Appeal, AllowlistPhrase, AuditLog, Ban, BotAdmin, DictionaryWord,
-                 MediaType, Payment, Referral, Report, StorePackage, SupportMessage,
-                 SupportTicket, User, session_scope, utcnow)
+from .db import (AdminNotification, Appeal, AllowlistPhrase, AuditLog, Ban, BotAdmin,
+                 DictionaryWord, MediaType, Payment, Referral, Report, StorePackage,
+                 SupportMessage, SupportTicket, User, session_scope, utcnow)
 from .platform import PlatformError
 
 log = logging.getLogger("kanar.botadmin")
@@ -158,14 +158,69 @@ async def admin_entry(user: User) -> None:
     await _menu(user, role)
 
 
+# v2.20: one panel reply must never hold an update open past the inbox lease
+# (``inbox.process_one`` caps a whole update at 90 s and then RE-QUEUES it —
+# because one actor's updates run in order, that parks every later press of
+# that admin for up to a minute: «the bot hangs and answers nobody»).
+PANEL_SEND_TIMEOUT = 30.0
+
+
 async def _say(user: User, text: str, keyboard=None):
     adp = adapter(user.platform)
     if not adp:
+        # Never fail silently: a missing adapter used to look exactly like
+        # «I pressed the button / sent the message and nothing happened».
+        log.warning("panel reply skipped: no %s adapter for admin %s",
+                    user.platform, user.platform_user_id)
         return
     try:
-        await panels.send(adp, user.platform, user.platform_user_id, text, keyboard=keyboard)
+        await asyncio.wait_for(
+            panels.send(adp, user.platform, user.platform_user_id, text, keyboard=keyboard),
+            timeout=PANEL_SEND_TIMEOUT)
+    except asyncio.TimeoutError:
+        log.warning("panel reply timed out after %.0fs (%s:%s)",
+                    PANEL_SEND_TIMEOUT, user.platform, user.platform_user_id)
     except PlatformError as exc:
         log.warning("admin send failed: %s", exc)
+    except Exception:
+        # A non-PlatformError here (bad markup, unexpected API shape …) used
+        # to escape the update and stall the admin's whole inbox stream.
+        log.exception("panel reply crashed (%s:%s)", user.platform, user.platform_user_id)
+
+
+async def admin_step_failed(uid: int, platform: str, platform_user_id: str,
+                            detail: str, *, disarm: bool = True) -> None:
+    """v2.20: recover when a bot-admin input step or panel button raises.
+
+    The caller has already rolled the update session back. Without this the
+    exception reached the inbox, which re-queues the row with an exponential
+    backoff — and the «no older open row of the same actor» claim rule then
+    blocks EVERY later message and button press of that admin, so the panel
+    looks dead while the rest of the bot keeps working.
+
+    ``disarm=True`` also clears the FSM step: a step that just crashed must
+    not stay armed and crash again on the next message. Button presses pass
+    ``disarm=False`` — a crash while picking an audience must not throw away
+    the message the admin already composed.
+    """
+    me = None
+    try:
+        async with session_scope() as s:
+            me = await s.get(User, uid)
+            if me is not None and disarm:
+                me.state = None          # never leave a crashing step armed
+            s.add(AdminNotification(
+                title="خطای پنل مدیریت",
+                body=f"{detail} · {platform}:{platform_user_id} · user={uid}",
+                severity="critical", route="/"))
+    except Exception:
+        log.exception("admin recovery failed for user %s", uid)
+        return
+    if me is not None:
+        await _say(me, "❌ این عملیات با خطای غیرمنتظره متوقف شد؛ جزئیات خطا در "
+                       "اعلان‌های پنل مدیریت ثبت شد.\n"
+                       "دوباره تلاش کن؛ اگر ادامه داشت از منوی پنل بیا بیرون.",
+                   keyboard=kb([[btn("🏠 بازگشت به منوی اصلی", "back_home")]]))
 
 
 # ===================================================================== menu ===
@@ -1501,8 +1556,7 @@ async def _dispatch(user: User, role: str, perms: list, data: str, chat_id) -> b
         from . import broadcast_media
         content = st.get("content") or {"type": "text", "text": st.get("text", "")}
         mode = st.get("mode") if st.get("mode") in ("forward", "copy") else "copy"
-        valid = {"all", "telegram", "bale", "incomplete", "active_7d", "inactive_7d", "low_balance"}
-        if audience not in valid:
+        if audience not in BCAST_AUDIENCES:
             await _say(user, "مخاطب نامعتبر است.")
             return True
         async with session_scope() as s:
@@ -1788,14 +1842,29 @@ async def _refund_payment(user: User, role: str, pid: int) -> None:
 
 
 # ================================================================ text flow ===
+# v2.20: every audience the inline picker can offer. The bot handler rejects
+# anything outside this set (the web API builds campaigns directly, but the
+# same labels/queries serve both).
+BCAST_AUDIENCES = (
+    "all", "vip", "non_vip", "new_24h", "new_7d", "new_30d",
+    "telegram", "bale", "incomplete", "active_7d", "inactive_7d", "low_balance",
+)
+
+
 async def _bcast_audience(user: User, note: str) -> None:
-    rows = [[btn("👥 همه کاربران", "adm_baud_all")],
+    """Inline audience picker — the segment buttons are the point of the flow."""
+    rows = [[btn("👥 همه کاربران", "adm_baud_all"),
+             btn("⭐ VIP", "adm_baud_vip")],
+            [btn("👤 غیر VIP", "adm_baud_non_vip"),
+             btn("🆕 جدیدِ امروز", "adm_baud_new_24h")],
+            [btn("🌱 تازهٔ این هفته", "adm_baud_new_7d"),
+             btn("📅 جدیدِ این ماه", "adm_baud_new_30d")],
             [btn("🔵 فقط تلگرام", "adm_baud_telegram"),
              btn("🟢 فقط بله", "adm_baud_bale")],
-            [btn("🧩 ثبت‌نام‌های ناتمام", "adm_baud_incomplete")],
+            [btn("🧩 ثبت‌نام‌های ناتمام", "adm_baud_incomplete"),
+             btn("🪙 موجودی کم", "adm_baud_low_balance")],
             [btn("🟢 فعال ۷ روز اخیر", "adm_baud_active_7d"),
              btn("😴 غایب ۷+ روز", "adm_baud_inactive_7d")],
-            [btn("🪙 موجودی کم", "adm_baud_low_balance")],
             [btn("❌ لغو", "adm_bcast_cancel")],
             [btn("🏠 بازگشت به منوی اصلی", "back_home")]]
     await _say(user, f"{note} حالا مخاطب (سگمنت) پیام را انتخاب کن:", keyboard=kb(*rows))
@@ -1914,8 +1983,12 @@ async def admin_text_flow(user: User, text: str, msg: Optional[dict] = None) -> 
                          "یا «لغو» بفرستید.")
         return True
 
-    if step == "adm_bcast_text" and "broadcast.send" in perms:
+    # v2.20: a SECOND message while the audience picker is open replaces the
+    # composed one (previously `adm_bcast_aud` had no text branch at all: the
+    # input fell through to the generic menu path with the step still armed).
+    if step in ("adm_bcast_text", "adm_bcast_aud") and "broadcast.send" in perms:
         from . import broadcast_media
+        replacing = step == "adm_bcast_aud"
         content = broadcast_media.extract_content(user.platform, msg or {"text": text})
         if content is None or (content.get("type") == "text" and not content.get("text", "").strip()):
             await _say(user, "❌ این نوع پیام قابل ارسال همگانی نیست.\n"
@@ -1934,8 +2007,9 @@ async def admin_text_flow(user: User, text: str, msg: Optional[dict] = None) -> 
                                     [btn("❌ لغو", "adm_bcast_cancel")]]))
             return True
         user.state = {"step": "adm_bcast_aud", "content": content, "mode": "copy"}
-        await _bcast_audience(user, "✅ " + ("متن" if content["type"] == "text" else
-                                             broadcast_media.TYPE_LABELS.get(content["type"], "پیام"))
+        lead = "🔁 پیام جدید جایگزین شد — " if replacing else "✅ "
+        await _bcast_audience(user, lead + ("متن" if content["type"] == "text" else
+                                            broadcast_media.TYPE_LABELS.get(content["type"], "پیام"))
                               + " ذخیره شد.")
         return True
 
@@ -2136,7 +2210,19 @@ async def admin_text_flow(user: User, text: str, msg: Optional[dict] = None) -> 
         await _admins_list(user, 0)
         return True
 
-    return False
+    # ---- v2.20: never fall through silently -------------------------------
+    # The step is armed and the role exists, but nothing above consumed the
+    # input (a step left by an older revision, a role that lost the permission,
+    # typed text where buttons were expected). Returning False here let the
+    # message continue as ordinary chat text: outside a chat it reached the
+    # «not in chat»/menu path with the step still armed, inside a chat it was
+    # RELAYED TO THE PARTNER — and the "stale" branch of the in-chat decision
+    # dropped it with no reply at all.
+    user.state = None
+    await _say(user, "⚠️ این ورودی برای مرحلهٔ بازِ پنل پذیرفته نشد و مرحله لغو شد.\n"
+                     "از منوی پنل مدیریت دوباره شروع کن.",
+               keyboard=kb([[btn("🏠 بازگشت به منوی اصلی", "back_home")]]))
+    return True
 
 
 # ================================================================ documents ===

@@ -1106,6 +1106,20 @@ async def delete_account(session, user: User) -> None:
 
 
 # ------------------------------------------------------------ broadcast ----
+# v2.20: the VIP segments. A VIP is a user holding an UNEXPIRED membership
+# grant for one of these SKUs (see docs/MONETIZATION.md — vip30 is the 30-day
+# subscription). Permanent packs (emoji sets, themes …) are NOT VIP.
+VIP_SKUS: tuple[str, ...] = ("vip30",)
+
+
+def _vip_user_ids():
+    """Subquery of user ids with a live VIP grant (NULL expires_at = lifetime)."""
+    return select(db.MemberGrant.user_id).where(
+        db.MemberGrant.sku.in_(VIP_SKUS),
+        or_(db.MemberGrant.expires_at.is_(None),
+            db.MemberGrant.expires_at > utcnow())).scalar_subquery()
+
+
 def _broadcast_query(audience: str):
     q = select(User).where(User.status == "active", User.bot_blocked == False)  # noqa
     if audience == "telegram":
@@ -1123,6 +1137,20 @@ def _broadcast_query(audience: str):
     elif audience == "incomplete":
         # v2.4 segmented broadcast: users whose registration never completed
         q = q.where(User.age == 0)
+    elif audience == "vip":
+        # v2.20: active VIP subscribers only
+        q = q.where(User.id.in_(_vip_user_ids()))
+    elif audience == "non_vip":
+        # v2.20: everyone else (still active, still not bot-blocked)
+        q = q.where(~User.id.in_(_vip_user_ids()))
+    elif audience == "new_24h":
+        # v2.20: rolling windows, same convention as the panel's new24h /
+        # new7d / new30d user filters (registered_at is stored in UTC).
+        q = q.where(User.registered_at >= utcnow() - timedelta(hours=24))
+    elif audience == "new_7d":
+        q = q.where(User.registered_at >= utcnow() - timedelta(days=7))
+    elif audience == "new_30d":
+        q = q.where(User.registered_at >= utcnow() - timedelta(days=30))
     return q
 
 
@@ -1143,6 +1171,14 @@ AUDIENCE_LABELS = {
     "language_ru": "کاربران روسی‌زبان", "active_7d": "کاربران فعال ۷ روز اخیر",
     "inactive_7d": "کاربران غایب بیش از ۷ روز", "low_balance": "کاربران با موجودی کمتر از ۱۰ سکه",
     "incomplete": "ثبت‌نام‌های ناتمام",
+    # v2.20: the segments asked for in the bot's inline audience picker.
+    # Time windows are ROLLING (24 h / 7 d / 30 d), matching the panel's
+    # new24h / new7d / new30d filters.
+    "vip": "کاربران VIP (اشتراک فعال)",
+    "non_vip": "کاربران غیر VIP",
+    "new_24h": "کاربران جدیدِ امروز (۲۴ ساعت اخیر)",
+    "new_7d": "کاربران تازهٔ این هفته (۷ روز اخیر)",
+    "new_30d": "کاربران جدیدِ این ماه (۳۰ روز اخیر)",
 }
 
 
