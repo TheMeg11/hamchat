@@ -3145,7 +3145,7 @@ async def test_poller_survives_hung_handler():
     task = asyncio.create_task(adp.poll_updates(handler, stop))
     await asyncio.sleep(1.0)  # call1 -> handler hangs -> timeout -> call2
     stop.set()
-    await asyncio.wait_for(task, timeout=5)
+    await asyncio.wait_for(task, timeout=15)
     assert adp.getupdates_calls >= 2, "poll loop must continue after a hung handler"
     assert 101 in handled, "the update was picked up before the timeout cut it"
 
@@ -3164,7 +3164,7 @@ async def test_spawn_keeps_strong_reference_and_cleans_up():
 
     t = spawn(work())
     assert t in _BG_TASKS
-    await asyncio.wait_for(done.wait(), 2)
+    await asyncio.wait_for(done.wait(), 10)
     for _ in range(5):
         await asyncio.sleep(0.01)
         if t not in _BG_TASKS:

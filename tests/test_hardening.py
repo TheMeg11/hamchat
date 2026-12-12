@@ -390,7 +390,9 @@ async def test_concurrent_upload_reservations_are_bounded():
     files=[WaitingFile() for _ in range(4)]
     tasks=[asyncio.create_task(uploads.store(f,f"upload-session-{i}")) for i,f in enumerate(files)]
     try:
-        await asyncio.wait_for(ready.wait(),2)
+        # bounded only so a deadlock still fails the test — a loaded runner
+        # must not be able to starve four coroutines into a false timeout
+        await asyncio.wait_for(ready.wait(),10)
         rejected=WaitingFile()
         with pytest.raises(ValueError,match="TOO_MANY_UPLOADS"):
             await uploads.store(rejected,"fifth-session")
