@@ -17,12 +17,14 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
       - run: python -m pip install --require-hashes -r requirements.txt
-      - run: python -m pip install pytest==9.2.0 pytest-asyncio==1.5.0
+      - run: python -m pip install pytest==9.2.0 pytest-asyncio==1.5.0 pytest-timeout==2.4.0
       - run: python -m pip check
       # -eo pipefail is the default shell: tee keeps pytest's exit code while
-      # keeping the full output for the annotation step below.
+      # keeping the full output for the annotation step below. pytest-timeout
+      # turns a hung test (the 6-hour unit (3.12) incident) into a fast,
+      # named failure instead of eating the job-timeout budget.
       - name: Run unit tests
-        run: python -m pytest tests/ -q 2>&1 | tee /tmp/pytest_full.log
+        run: python -m pytest tests/ -q --timeout=120 --timeout-method=thread 2>&1 | tee /tmp/pytest_full.log
       # Logs older than a few minutes are hard to fetch later; the FAILED
       # lines are surfaced as workflow annotations (readable via the API)
       # and the tail lands in the run summary.
