@@ -39,6 +39,9 @@ class WindowLimiter:
 
 login_limiter = WindowLimiter()
 message_limiter = WindowLimiter()
+# v2.21: one-shot media previews in the web panel. Every hit costs a real
+# platform download (getFile + a bounded fetch), so it is metered per admin.
+media_limiter = WindowLimiter()
 
 
 def client_ip(request):

@@ -1,4 +1,5 @@
 import {createAdminActivity} from "./components/admin-activity.js";
+import {createMediaPreview} from "./components/media-preview.js";
 import {createMonetizationScreen} from "./components/monetization.js";
 import {createPasswordChangeForm} from "./components/password-change.js";
 import {createAccessibility, isTypingTarget} from "./components/accessibility.js";
@@ -57979,6 +57980,9 @@ function xme() {
     [j, S] = b.useState("all"),
     [_, A] = b.useState(null),
     [E, k] = b.useState(!1),
+    // v2.21: id of the ONE message whose media has been fetched. Nothing is
+    // loaded until an admin presses «نمایش», and only one at a time.
+    [openMedia, setOpenMedia] = b.useState(null),
     M = async () => {
       h(!0);
       try {
@@ -58457,7 +58461,13 @@ function xme() {
                                                   "mt-1.5 space-y-0.5 font-mono text-[10px] text-[#949db3]",
                                                 dir: "ltr",
                                                 children: [
+                                                  // v2.21: the FULL file_id —
+                                                  // it used to be cut at 24
+                                                  // chars, which made it
+                                                  // impossible to copy into
+                                                  // the bot for inspection.
                                                   u.jsxs("p", {
+                                                    className: "break-all",
                                                     children: [
                                                       "file_id: ",
                                                       O.mediaMeta.fileId,
@@ -58478,7 +58488,23 @@ function xme() {
                                                         : "",
                                                     ],
                                                   }),
+                                                  O.mediaMeta.platform &&
+                                                    u.jsx("p", {
+                                                      children: [
+                                                        "platform: ",
+                                                        O.mediaMeta.platform,
+                                                      ],
+                                                    }),
                                                 ],
+                                              }),
+                                              u.jsx(MediaPreview, {
+                                                meta: O.mediaMeta,
+                                                type: O.type,
+                                                open: openMedia === O.id,
+                                                onToggle: () =>
+                                                  setOpenMedia(
+                                                    openMedia === O.id ? null : O.id,
+                                                  ),
                                               }),
                                             ],
                                           }),
@@ -65646,6 +65672,7 @@ function Vme() {
     : u.jsx(en, {});
 }
 const {AnonymousMessages, WalletSupply, UserRecords} = createAdminActivity({b,u,Te,Bt});
+const {MediaPreview} = createMediaPreview({u});
 function AnonymousMessagesScreen() {
   const { isOwner, hasPermission } = Bt();
   if (!isOwner || !hasPermission("chats.view_all")) return u.jsx(en, {});

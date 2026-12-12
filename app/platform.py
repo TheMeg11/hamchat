@@ -371,7 +371,14 @@ class BaseAdapter:
     async def get_file(self, file_id: str) -> dict:
         return await self.call("getFile", {"file_id": file_id})
 
-    async def download_file(self, file_id: str, max_bytes: int) -> bytes:
+    async def fetch_file(self, file_id: str, max_bytes: int) -> tuple[bytes, dict]:
+        """v2.21: bounded download that ALSO returns the ``getFile`` result.
+
+        The info carries ``file_path``/``file_size``; callers need it to pick a
+        MIME type (and therefore a rendering kind) for a file_id whose original
+        message type was never recorded — without paying for a second
+        ``getFile`` round-trip.
+        """
         info = await self.get_file(file_id)
         path = info.get("file_path")
         if not path:
@@ -389,7 +396,11 @@ class BaseAdapter:
                 buf.extend(chunk)
                 if len(buf) > max_bytes:
                     raise UnsupportedMethod("download", f"stream exceeded {max_bytes} bytes")
-        return bytes(buf)
+        return bytes(buf), info
+
+    async def download_file(self, file_id: str, max_bytes: int) -> bytes:
+        data, _info = await self.fetch_file(file_id, max_bytes)
+        return data
 
     async def set_webhook(self, url: str) -> Any:
         raise NotImplementedError

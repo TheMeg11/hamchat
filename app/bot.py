@@ -16,6 +16,7 @@ from .db import (AnonThread, Block, Chat, ChatMessage, Friend, MediaType, Paymen
 from .i18n import (GENDER_LABEL, GREGORIAN_MONTHS, JALALI_MONTHS, LANG_NAMES,
                    PLATFORM_LABEL, tr)
 from .platform import CROSS_OK, PlatformError, UnsupportedMethod
+from .media_inspect import looks_like_file_id
 from .moderation import check_display_name
 from . import growth
 
@@ -1411,6 +1412,26 @@ async def handle_command(user: User, command: str, args: str) -> None:
     elif cmd == "/admin":
         from .bot_admin import admin_entry
         await admin_entry(user)
+    elif cmd in ("/file", "/fileid"):
+        # v2.21: explicit form of the auto-detected super-admin file lookup —
+        # same resolver, same «show me the content» answer.
+        from . import fee_policy as _fee_policy
+        async with session_scope() as s:
+            allowed = await _fee_policy.is_superadmin(s, user.id)
+        if not allowed:
+            await send(user, "file_lookup_denied")
+            return
+        arg = args.strip()
+        if not arg:
+            await send(user, "file_lookup_usage")
+            return
+        try:
+            handled = await send_file_lookup(user, arg)
+        except Exception:
+            log.exception("file_id lookup crashed for user %s", user.id)
+            handled = False
+        if not handled:
+            await send(user, "file_lookup_failed")
     else:
         await main_menu(user)
 
@@ -3305,6 +3326,107 @@ async def handle_successful_payment(platform: str, msg: dict) -> None:
             log.exception("referral commission notice failed")
 
 
+# ------------------------------------------------- v2.21 file_id lookup ----
+def _human_size(n: int) -> str:
+    n = int(n or 0)
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+async def send_file_lookup(user: User, raw: str) -> bool:
+    """v2.21: resolve a pasted ``file_id`` and send the actual content back.
+
+    The web panel now prints the FULL file_id of every stored photo / video /
+    voice (it used to be cut at 24 characters, which made it useless). The
+    super admin copies it out of the panel and pastes it here; the bot answers
+    with a one-line description plus the file itself.
+
+    Nothing is persisted: one ``getFile`` per platform tried, a bounded
+    download only when the id belongs to the OTHER platform (a file_id is
+    meaningless to the other bot), then the send. Returns False only when no
+    bot recognizes the id — the caller decides how to say so.
+    """
+    from .broadcast_media import TYPE_LABELS
+    from .media_inspect import SEND_KINDS, kind_for
+
+    file_id = (raw or "").strip()
+    if not file_id:
+        return False
+    dst = adapter(user.platform)
+    if dst is None:
+        return False
+    src = None
+    info: dict = {}
+    for plat in (user.platform, "telegram", "bale"):
+        adp = adapter(plat)
+        if adp is None:
+            continue
+        try:
+            res = await adp.get_file(file_id)
+        except PlatformError:
+            continue
+        if isinstance(res, dict) and res.get("file_path"):
+            src, info = adp, res
+            break
+    if src is None:
+        return False
+
+    path = str(info.get("file_path") or "")
+    kind = kind_for(path)
+    filename = path.rsplit("/", 1)[-1] or "file"
+    label = PLATFORM_LABEL.get(user.platform, {}).get(user.language) \
+        or PLATFORM_LABEL.get(user.platform, {}).get("fa") or user.platform
+    try:
+        await send(user, "file_lookup_found", kind=TYPE_LABELS.get(kind, kind),
+                   platform=label, size=_human_size(int(info.get("file_size") or 0)),
+                   file_id=file_id)
+    except Exception:                      # a notice must never abort the lookup
+        log.exception("file lookup header failed for user %s", user.id)
+
+    target = user.platform_user_id
+    kinds = SEND_KINDS.get(kind, ("document",))
+    delivered = False
+    if src is dst:
+        # Same platform: the file_id is directly reusable — no download at all.
+        for k in kinds:
+            try:
+                await dst.send_media(target, k, file_id=file_id)
+                delivered = True
+                break
+            except PlatformError:
+                continue
+            except Exception:
+                log.exception("file lookup send failed (%s) for user %s", k, user.id)
+                break
+    if not delivered:
+        # Other platform (or the API refused the id) — download ONCE, upload.
+        data = None
+        try:
+            data, _ = await src.fetch_file(file_id, settings.cross_media_max_bytes)
+        except Exception as exc:
+            log.warning("file lookup download failed for user %s: %r", user.id, exc)
+        if data is not None:
+            for k in kinds:
+                try:
+                    await dst.send_media(target, k, bytes_data=data, filename=filename)
+                    delivered = True
+                    break
+                except PlatformError:
+                    continue
+                except Exception:
+                    log.exception("file lookup upload failed (%s) for user %s", k, user.id)
+                    break
+    if not delivered:
+        try:
+            await send(user, "file_lookup_failed")
+        except Exception:
+            log.exception("file lookup failure notice failed for user %s", user.id)
+    return True
+
+
 # ------------------------------------------------------------ text/media ----
 async def handle_message(platform: str, msg: dict) -> None:
     adp = adapter(platform)
@@ -3371,6 +3493,30 @@ async def handle_message(platform: str, msg: dict) -> None:
                 except Exception:
                     log.exception("rollback after admin step crash failed")
                 await admin_step_failed(uid, uplat, upid, f"step={step}")
+                return
+
+        # --- v2.21: super-admin file_id lookup ---------------------------
+        # The web panel prints the FULL file_id of every stored photo/video/
+        # voice; pasting it here resolves it and the bot sends the content
+        # back. Three hard gates: no input step is armed (a half-finished
+        # flow owns its own text), the text is a bare file_id-shaped token
+        # (never prose, never a command), and the sender is a configured
+        # super admin. Everything else falls through untouched — and a failed
+        # lookup answers «not valid» instead of silently swallowing the line.
+        if text and not step and not text.startswith("/") and looks_like_file_id(text):
+            from . import fee_policy as _fee_policy
+            if await _fee_policy.is_superadmin(s, user.id):
+                try:
+                    handled = await send_file_lookup(user, text)
+                except Exception:            # never leak into the inbox path
+                    log.exception("file_id lookup crashed for user %s", user.id)
+                    handled = False
+                if not handled:
+                    try:
+                        await send(user, "file_lookup_failed")
+                    except Exception:
+                        log.exception("file lookup notice failed for user %s", user.id)
+                await s.commit()
                 return
 
         # --- v2.11: normal-keyboard buttons ---
