@@ -460,7 +460,7 @@ async def test_shared_lane_keeps_per_actor_order_and_runs_actors_in_parallel(ada
                 "message_id": uid, "chat": {"id": actor}, "from": {"id": actor}, "text": str(k)}})
     workers = [asyncio.create_task(inbox.worker(None)) for _ in range(4)]
     try:
-        for _ in range(200):
+        for _ in range(750):        # 15 s budget: only a real deadlock fails this
             if len(order) == 12:
                 break
             await asyncio.sleep(0.02)
@@ -516,7 +516,10 @@ async def test_scoped_drain_waits_only_for_its_own_update():
     slow_done, fast_done = asyncio.Event(), asyncio.Event()
 
     async def slow():
-        await asyncio.sleep(0.5)
+        # Long enough that a loaded runner's scheduling delay cannot make it
+        # finish inside the scoped drain's own budget (that is the whole point
+        # of the assertion below), yet well inside drain(timeout=5).
+        await asyncio.sleep(2.0)
         slow_done.set()
 
     async def fast():
@@ -537,6 +540,9 @@ async def test_scoped_drain_waits_only_for_its_own_update():
 
     await asyncio.create_task(update_a())
     took = await asyncio.create_task(update_b())
-    assert fast_done.is_set() and not slow_done.is_set() and took < 0.3
+    # Scopedness is proven by `not slow_done` (slow needs 2 s); `took` only
+    # guards against a hang, so its bound sits well under slow's duration
+    # instead of at a stopwatch guess.
+    assert fast_done.is_set() and not slow_done.is_set() and took < 1.0
     await panels.drain(timeout=5)       # outside a scope: waits for everything
     assert slow_done.is_set()

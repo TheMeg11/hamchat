@@ -1,6 +1,8 @@
 // Private anonymous history is fetched only for the owner, never for a public bot user.
+import {createMediaPreview} from "./media-preview.js";
 export function createAdminActivity({ b, u, Te, Bt }) {
   const el = (tag, props, ...children) => u.jsx(tag, { ...props, children });
+  const {MediaPreview, mediaKindLabel} = createMediaPreview({u});
   const num = (n) => new Intl.NumberFormat('fa-IR').format(n || 0);
   const when = (s) => s ? new Date(s).toLocaleString('fa-IR') : '—';
   const status = { succeeded: 'موفق', pending: 'در انتظار', refunded: 'بازپرداخت‌شده', paid: 'پرداخت‌شده', cancelled: 'لغوشده', delivered: 'تحویل‌شده', failed: 'تحویل ناموفق', stored: 'ذخیره‌شده؛ اعلان غیرفعال', legacy_snapshot: 'آخرین متن قدیمی' };
@@ -11,6 +13,9 @@ export function createAdminActivity({ b, u, Te, Bt }) {
     const [error, setError] = b.useState('');
     const [busy, setBusy] = b.useState(false);
     const [refresh, setRefresh] = b.useState(0);
+    // v2.21: id of the ONE anonymous message whose media has been fetched —
+    // a page of 25 performs zero media requests until a click happens.
+    const [openMedia, setOpenMedia] = b.useState(null);
     b.useEffect(() => { setPage(1); }, [userId]);
     b.useEffect(() => {
       if (!isOwner || !hasPermission('chats.view_all')) return;
@@ -33,7 +38,17 @@ export function createAdminActivity({ b, u, Te, Bt }) {
       !busy && data?.items.length === 0 && el('p', null, 'پیامی ثبت نشده است.'),
       ...(data?.items || []).map(m => el('article', { className: 'um-chat-card', key: m.id },
         el('div', { className: 'um-chat-head' }, el('span', null, 'از: ', person(m.sender)), el('span', null, 'به: ', person(m.recipient))),
-        el('p', { className: 'um-msg-text', dir: 'auto' }, m.text),
+        // v2.21: a photo/voice used to render as a blank card — the API now
+        // returns msgType + the FULL file_id, and «نمایش» fetches the bytes
+        // once, on click, with nothing stored anywhere.
+        m.mediaMeta && el('p', { className: 'um-muted', dir: 'ltr', style: { wordBreak: 'break-all' } },
+          `${mediaKindLabel(m.msgType)} · ${m.mediaMeta.platform || ''} · ${m.mediaMeta.fileId}`),
+        el('p', { className: 'um-msg-text', dir: 'auto' }, m.text || (m.mediaMeta ? '' : '—')),
+        m.mediaMeta && el(MediaPreview, {
+          meta: m.mediaMeta, type: m.msgType,
+          open: openMedia === m.id,
+          onToggle: () => setOpenMedia(openMedia === m.id ? null : m.id),
+        }),
         el('p', { className: 'um-muted' }, `${when(m.createdAt)} · ${status[m.status] || m.status}${m.isReply ? ' · پاسخ' : ''}`))),
       data && el('div', { className: 'um-row-actions' },
         el('button', { className: 'um-chip', disabled: busy || page <= 1, onClick: () => setPage(x => x - 1) }, 'قبلی'),

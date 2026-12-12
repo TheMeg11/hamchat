@@ -71,6 +71,20 @@ def app_user(u: User) -> dict:
         "banCount": u.ban_count, "botBlocked": bool(u.bot_blocked)}
 
 
+def chat_media_url(chat_id, message_id) -> str:
+    """One-shot URL of the bytes behind a stored chat message (v2.21).
+
+    Keyed by message id — never by file_id — so the endpoint can check the
+    same transcript permission as the messages API before it downloads
+    anything from the platform.
+    """
+    return f"/api/admin/v1/chats/{chat_id}/messages/{message_id}/media"
+
+
+def anon_media_url(message_id) -> str:
+    return f"/api/admin/v1/anonymous-messages/{message_id}/media"
+
+
 def _ban_status(u: User) -> str:
     # refine status using active bans
     return app_user(u)["status"]
@@ -101,9 +115,18 @@ def chat_session(c: Chat, uas: dict[int, User], msgs: list[ChatMessage], has_rep
             "expiresAt": iso((c.started_at or utcnow()) + timedelta(days=30)),
             "messages": [{"id": str(m.id), "senderId": str(m.sender_id), "type": m.msg_type,
                           "text": m.text or "",
-                          "mediaMeta": ({"fileId": (m.media_file_id or "")[:24] + "…",
+                          # v2.21: the FULL file_id (it used to be cut at 24
+                          # chars, which made it useless — a super admin
+                          # copies it out of the panel to inspect the file in
+                          # the bot), plus the platform it belongs to and a
+                          # one-shot streaming URL for the actual bytes.
+                          "mediaMeta": ({"fileId": m.media_file_id or "",
+                                         "platform": (uas.get(m.sender_id).platform
+                                                      if uas.get(m.sender_id) else ""),
                                          "fileSizeKb": (m.media_size or 0) // 1024,
-                                         "mimeType": m.mime or ""} if m.media_file_id else None),
+                                         "mimeType": m.mime or "",
+                                         "mediaUrl": chat_media_url(m.chat_id, m.id)
+                                         } if m.media_file_id else None),
                           "flagged": m.flagged, "flagReason": m.flag_reason or "",
                           "sentAt": iso(m.created_at)} for m in msgs]}
 
@@ -579,10 +602,22 @@ async def _anon_rows(s, user_id=None, limit=50, offset=0):
         u = users.get(uid)
         return {"id": str(uid), "name": u.display_name if u else "حساب حذف‌شده",
                 "publicId": u.public_id if u else "", "platform": u.platform if u else ""}
-    return [{"id": str(m.id), "threadId": str(m.thread_id), "sender": identity(m.sender_id),
-             "recipient": identity(m.recipient_id), "text": m.text, "status": m.status,
-             "isReply": m.is_reply, "legacySnapshot": m.legacy_snapshot,
-             "createdAt": iso(m.created_at)} for m in rows]
+    def anon_row(m):
+        # v2.21: an anonymous PHOTO used to render as an empty card — the row
+        # carries msg_type + media_file_id but neither was serialized. Same
+        # shape as the chat transcript's mediaMeta.
+        sender = users.get(m.sender_id)
+        return {"id": str(m.id), "threadId": str(m.thread_id),
+                "sender": identity(m.sender_id), "recipient": identity(m.recipient_id),
+                "text": m.text, "msgType": m.msg_type,
+                "mediaMeta": ({"fileId": m.media_file_id or "",
+                               "platform": sender.platform if sender else "",
+                               "mediaUrl": anon_media_url(m.id)
+                               } if m.media_file_id else None),
+                "status": m.status, "isReply": m.is_reply,
+                "legacySnapshot": m.legacy_snapshot,
+                "createdAt": iso(m.created_at)}
+    return [anon_row(m) for m in rows]
 
 
 @router.get("/anonymous-messages")
@@ -599,6 +634,32 @@ async def anonymous_messages(request: Request, userId: int | None = None,
                             target_type="user" if userId else "anonymous", target_id=str(userId or "all"),
                             ip=_ip(request), details=f"page={page};count={len(rows)}")
         return {"items": rows, "total": total, "page": page, "pageSize": pageSize}
+
+
+@router.get("/anonymous-messages/{message_id}/media")
+async def anonymous_message_media(message_id: int, request: Request):
+    """One-shot bytes of one anonymous media message (v2.21).
+
+    Anonymous media is owner-only (``require_owner`` + ``chats.view_all``),
+    exactly like the list it comes from.
+    """
+    admin = await require_owner(request)
+    await require(request, "chats.view_all")
+    if _media_limited(admin):
+        raise ApiErr(429, "تعداد درخواست‌های نمایش رسانه زیاد است؛ کمی بعد دوباره تلاش کن.",
+                     "RATE_LIMITED")
+    async with db.session_scope() as s:
+        m = await s.get(db.AnonMessage, message_id)
+        if m is None or not m.media_file_id:
+            raise ApiErr(404, "رسانه‌ای برای این پیام ثبت نشده است.", "MEDIA_NOT_FOUND")
+        sender = await s.get(User, m.sender_id)
+        sender_platform = sender.platform if sender else ""
+        file_id, kind = m.media_file_id, m.msg_type or ""
+        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action="anonymous.media_viewed", module="chats",
+                            target_type="message", target_id=str(message_id), ip=_ip(request),
+                            details=f"thread={m.thread_id};type={m.msg_type}")
+    return await _one_shot_media(sender_platform, file_id, kind)
 
 
 @router.get("/notifications")
@@ -1381,6 +1442,99 @@ async def chat_messages(chat_id: int, request: Request, before: int | None = Non
             action="chats.messages_viewed",module="chats",target_type="chat",target_id=str(chat_id),ip=_ip(request))
         return {"messages":chat_session(chat,people,messages,chat.has_report,None)["messages"],
             "hasMore":has_more,"before":messages[0].id if messages else None}
+
+
+# ---------------------------------------------------- v2.21 one-shot ----
+# The panel shows a stored file_id in full so a super admin can copy it into
+# the bot; these two endpoints show the ACTUAL bytes instead — but only on an
+# explicit click, only for someone who may already read the transcript, and
+# only once per request. Nothing is written: the download is bounded, the
+# response is `Cache-Control: no-store`, and neither a file on disk nor a row
+# in the database is created. The browser fetches it when «نمایش» is pressed
+# and the server forgets it the moment the response is flushed.
+_MEDIA_RATE = (30, 60)   # (hits, seconds) per admin
+
+
+def _media_limited(admin) -> bool:
+    from .limits import media_limiter
+    return not media_limiter.allow(f"media:{admin.id}", *_MEDIA_RATE)
+
+
+async def _one_shot_media(primary_platform: str, file_id: str,
+                           kind_hint: str = "") -> Response:
+    """Download a file_id once and stream it back with no caching.
+
+    ``primary_platform`` is the platform the id was recorded on (the sender's);
+    the other platform is tried as a fallback because a relayed message may
+    carry an id minted on the other bot.
+    """
+    from . import bot as bot_mod
+    from .media_inspect import kind_for, mime_for
+    from .platform import PlatformError, UnsupportedMethod
+    tried: set[str] = set()
+    last: Exception | None = None
+    for plat in (primary_platform, "telegram", "bale"):
+        if not plat or plat in tried:
+            continue
+        tried.add(plat)
+        adp = bot_mod.adapter(plat)
+        if adp is None:
+            continue
+        try:
+            data, info = await adp.fetch_file(file_id, settings.cross_media_max_bytes)
+        except UnsupportedMethod as exc:
+            raise ApiErr(413, "حجم رسانه از سقف مجاز نمایش بیشتر است.", "MEDIA_TOO_LARGE") from exc
+        except PlatformError as exc:
+            last = exc
+            continue
+        except Exception as exc:      # network / HTTP status — try the other bot
+            last = exc
+            log.warning("media preview failed on %s: %r", plat, exc)
+            continue
+        path = str(info.get("file_path") or "")
+        kind = kind_hint or kind_for(path)
+        return Response(content=data, media_type=mime_for(kind, path), headers={
+            # «یک‌بارمصرف»: no cache, no revalidation, no stored copy.
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+        })
+    raise ApiErr(404, "رسانه در دسترس نیست (حذف/منقضی شده یا متعلق به ربات دیگری است).",
+                 "MEDIA_UNAVAILABLE") from last
+
+
+@router.get("/chats/{chat_id}/messages/{message_id}/media")
+async def chat_message_media(chat_id: int, message_id: int, request: Request):
+    """One-shot bytes of one stored chat message (v2.21).
+
+    Same transcript permission as ``chat_messages`` — checked BEFORE any
+    platform call — and every access is audited, exactly like reading the text.
+    """
+    admin, _ = await current_admin(request)
+    if _media_limited(admin):
+        raise ApiErr(429, "تعداد درخواست‌های نمایش رسانه زیاد است؛ کمی بعد دوباره تلاش کن.",
+                     "RATE_LIMITED")
+    async with db.session_scope() as s:
+        perms = await service.role_permissions(s, admin.role)
+        chat = await s.get(Chat, chat_id)
+        if not chat:
+            raise ApiErr(404, "گفتگو یافت نشد.", "NOT_FOUND")
+        all_access = admin.role == "owner" and service.has_perm(admin.role, perms, "chats.view_all")
+        if not all_access and not (chat.has_report
+                                   and service.has_perm(admin.role, perms, "chats.view_reported")):
+            raise ApiErr(403, "دسترسی به متن گفتگو ندارید.", "FORBIDDEN")
+        msg = await s.get(ChatMessage, message_id)
+        if msg is None or msg.chat_id != chat.id or not msg.media_file_id:
+            raise ApiErr(404, "رسانه‌ای برای این پیام ثبت نشده است.", "MEDIA_NOT_FOUND")
+        sender = await s.get(User, msg.sender_id)
+        sender_platform = sender.platform if sender else ""
+        file_id, kind = msg.media_file_id, msg.msg_type or ""
+        await service.audit(s, actor_type="web", admin_id=admin.id, admin_name=admin.username,
+                            admin_role=admin.role, action="chats.media_viewed", module="chats",
+                            target_type="message", target_id=str(message_id), ip=_ip(request),
+                            details=f"chat={chat.id};type={msg.msg_type}")
+    return await _one_shot_media(sender_platform, file_id, kind)
 
 
 class TerminateBody(BaseModel):

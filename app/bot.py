@@ -16,6 +16,7 @@ from .db import (AnonThread, Block, Chat, ChatMessage, Friend, MediaType, Paymen
 from .i18n import (GENDER_LABEL, GREGORIAN_MONTHS, JALALI_MONTHS, LANG_NAMES,
                    PLATFORM_LABEL, tr)
 from .platform import CROSS_OK, PlatformError, UnsupportedMethod
+from .media_inspect import looks_like_file_id
 from .moderation import check_display_name
 from . import growth
 
@@ -1411,6 +1412,26 @@ async def handle_command(user: User, command: str, args: str) -> None:
     elif cmd == "/admin":
         from .bot_admin import admin_entry
         await admin_entry(user)
+    elif cmd in ("/file", "/fileid"):
+        # v2.21: explicit form of the auto-detected super-admin file lookup —
+        # same resolver, same «show me the content» answer.
+        from . import fee_policy as _fee_policy
+        async with session_scope() as s:
+            allowed = await _fee_policy.is_superadmin(s, user.id)
+        if not allowed:
+            await send(user, "file_lookup_denied")
+            return
+        arg = args.strip()
+        if not arg:
+            await send(user, "file_lookup_usage")
+            return
+        try:
+            handled = await send_file_lookup(user, arg)
+        except Exception:
+            log.exception("file_id lookup crashed for user %s", user.id)
+            handled = False
+        if not handled:
+            await send(user, "file_lookup_failed")
     else:
         await main_menu(user)
 
@@ -2038,6 +2059,23 @@ async def send_gift_invoice(user: User, coins: int) -> None:
             return
         partner = await partner_of(s, chat, user)
         from . import gifts as _gifts
+        if coins not in _gifts.GIFT_COIN_PACKAGES:
+            await send(user, "invalid_input")
+            return
+        # v2.22: coins the super admin GIFT cost no money too. The recipient is
+        # resolved server-side from the live chat, never from the payload, and
+        # `grant_free` re-checks the owner-id configuration itself.
+        free = partner is not None and await orders.grant_free(
+            s, user, coins, package_id=f"gift_coins:{coins}", recipient=partner)
+        if free:
+            target, granted = free
+            await s.commit()
+            # the recipient is told exactly as after a paid gift; the gifting
+            # super admin gets their own confirmation (nothing was invoiced)
+            await send(target, "pay_ok", coins=granted)
+            if target.id != user.id:
+                await send(user, "free_gift_ok", coins=granted)
+            return
         try:
             payload = await _gifts.gift_coin_invoice(s, user, partner, coins)
         except _gifts.GiftError:
@@ -3166,6 +3204,22 @@ async def show_xpay_menu(user: User) -> None:
 async def send_xpay_link(user: User, *, package_id: Optional[str] = None,
                          coins: Optional[int] = None) -> None:
     from . import xpay
+    # v2.22: the super admin's Rial top-ups (a package or a custom amount)
+    # cost no money too — granted before any one-time link is ever minted, so
+    # no CrossPayLink exists to claim or refund.
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        grant_coins, grant_pkg = coins, package_id
+        if package_id is not None:
+            pkg = await s.get(StorePackage, package_id)
+            grant_coins = pkg.coins if pkg and pkg.active else None
+            grant_pkg = pkg.id if pkg and pkg.active else None
+        free = u is not None and grant_coins and await orders.grant_free(
+            s, u, grant_coins, package_id=grant_pkg or f"custom:{grant_coins}")
+        if free:
+            await s.commit()
+            await send(u, "free_topup_ok", coins=grant_coins)
+            return
     try:
         token, coins, toman = await xpay.create_link(user, package_id=package_id, coins=coins)
     except xpay.XPayError as exc:
@@ -3207,6 +3261,14 @@ async def start_custom_invoice(user: User, coins: int) -> None:
         pay_tg = app_cfg.get("paymentsTelegramEnabled", True) and bool(settings.telegram_bot_token)
         pay_bale = app_cfg.get("paymentsBaleEnabled", False) and bool(settings.bale_provider_token)
         u.state = None  # v2.8: never leave the user stuck in the amount step
+        # v2.22: the super admin's custom top-ups cost no money. Decided here,
+        # before the payment-capability gates — those only exist for invoices.
+        if store_cfg.get("customMinCoins", 10) <= coins <= store_cfg.get("customMaxCoins", 5000):
+            free = await orders.grant_free(s, u, coins, package_id=f"custom:{coins}")
+            if free:
+                await s.commit()
+                await send(u, "free_topup_ok", coins=coins)
+                return
         if (user.platform == "telegram" and not pay_tg) or (user.platform == "bale" and not pay_bale):
             live = await service.active_chat_for(s, u.id)
             await s.commit()
@@ -3248,6 +3310,14 @@ async def start_purchase(user: User, package_id: str) -> None:
         pkg = await s.get(StorePackage, package_id)
         u = await s.get(User, user.id)
         if not pkg or not pkg.active:
+            return
+        # v2.22: the super admin's OWN coin packages cost no money. The gate is
+        # re-derived server-side inside `grant_free`; everybody else falls
+        # through to the normal priced invoice below.
+        free = await orders.grant_free(s, u, pkg.coins, package_id=pkg.id)
+        if free:
+            await s.commit()
+            await send(u, "free_topup_ok", coins=pkg.coins)
             return
         # v2.4.4: price is computed from the store rate so the configured
         # Toman/coin (and coins-per-Star) rate applies to ALL packages.
@@ -3303,6 +3373,107 @@ async def handle_successful_payment(platform: str, msg: dict) -> None:
                 sp.get("telegram_payment_charge_id") or sp.get("provider_payment_charge_id"))
         except Exception:  # noqa: BLE001 — a notice must never fail settlement
             log.exception("referral commission notice failed")
+
+
+# ------------------------------------------------- v2.21 file_id lookup ----
+def _human_size(n: int) -> str:
+    n = int(n or 0)
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+async def send_file_lookup(user: User, raw: str) -> bool:
+    """v2.21: resolve a pasted ``file_id`` and send the actual content back.
+
+    The web panel now prints the FULL file_id of every stored photo / video /
+    voice (it used to be cut at 24 characters, which made it useless). The
+    super admin copies it out of the panel and pastes it here; the bot answers
+    with a one-line description plus the file itself.
+
+    Nothing is persisted: one ``getFile`` per platform tried, a bounded
+    download only when the id belongs to the OTHER platform (a file_id is
+    meaningless to the other bot), then the send. Returns False only when no
+    bot recognizes the id — the caller decides how to say so.
+    """
+    from .broadcast_media import TYPE_LABELS
+    from .media_inspect import SEND_KINDS, kind_for
+
+    file_id = (raw or "").strip()
+    if not file_id:
+        return False
+    dst = adapter(user.platform)
+    if dst is None:
+        return False
+    src = None
+    info: dict = {}
+    for plat in (user.platform, "telegram", "bale"):
+        adp = adapter(plat)
+        if adp is None:
+            continue
+        try:
+            res = await adp.get_file(file_id)
+        except PlatformError:
+            continue
+        if isinstance(res, dict) and res.get("file_path"):
+            src, info = adp, res
+            break
+    if src is None:
+        return False
+
+    path = str(info.get("file_path") or "")
+    kind = kind_for(path)
+    filename = path.rsplit("/", 1)[-1] or "file"
+    label = PLATFORM_LABEL.get(user.platform, {}).get(user.language) \
+        or PLATFORM_LABEL.get(user.platform, {}).get("fa") or user.platform
+    try:
+        await send(user, "file_lookup_found", kind=TYPE_LABELS.get(kind, kind),
+                   platform=label, size=_human_size(int(info.get("file_size") or 0)),
+                   file_id=file_id)
+    except Exception:                      # a notice must never abort the lookup
+        log.exception("file lookup header failed for user %s", user.id)
+
+    target = user.platform_user_id
+    kinds = SEND_KINDS.get(kind, ("document",))
+    delivered = False
+    if src is dst:
+        # Same platform: the file_id is directly reusable — no download at all.
+        for k in kinds:
+            try:
+                await dst.send_media(target, k, file_id=file_id)
+                delivered = True
+                break
+            except PlatformError:
+                continue
+            except Exception:
+                log.exception("file lookup send failed (%s) for user %s", k, user.id)
+                break
+    if not delivered:
+        # Other platform (or the API refused the id) — download ONCE, upload.
+        data = None
+        try:
+            data, _ = await src.fetch_file(file_id, settings.cross_media_max_bytes)
+        except Exception as exc:
+            log.warning("file lookup download failed for user %s: %r", user.id, exc)
+        if data is not None:
+            for k in kinds:
+                try:
+                    await dst.send_media(target, k, bytes_data=data, filename=filename)
+                    delivered = True
+                    break
+                except PlatformError:
+                    continue
+                except Exception:
+                    log.exception("file lookup upload failed (%s) for user %s", k, user.id)
+                    break
+    if not delivered:
+        try:
+            await send(user, "file_lookup_failed")
+        except Exception:
+            log.exception("file lookup failure notice failed for user %s", user.id)
+    return True
 
 
 # ------------------------------------------------------------ text/media ----
@@ -3371,6 +3542,30 @@ async def handle_message(platform: str, msg: dict) -> None:
                 except Exception:
                     log.exception("rollback after admin step crash failed")
                 await admin_step_failed(uid, uplat, upid, f"step={step}")
+                return
+
+        # --- v2.21: super-admin file_id lookup ---------------------------
+        # The web panel prints the FULL file_id of every stored photo/video/
+        # voice; pasting it here resolves it and the bot sends the content
+        # back. Three hard gates: no input step is armed (a half-finished
+        # flow owns its own text), the text is a bare file_id-shaped token
+        # (never prose, never a command), and the sender is a configured
+        # super admin. Everything else falls through untouched — and a failed
+        # lookup answers «not valid» instead of silently swallowing the line.
+        if text and not step and not text.startswith("/") and looks_like_file_id(text):
+            from . import fee_policy as _fee_policy
+            if await _fee_policy.is_superadmin(s, user.id):
+                try:
+                    handled = await send_file_lookup(user, text)
+                except Exception:            # never leak into the inbox path
+                    log.exception("file_id lookup crashed for user %s", user.id)
+                    handled = False
+                if not handled:
+                    try:
+                        await send(user, "file_lookup_failed")
+                    except Exception:
+                        log.exception("file lookup notice failed for user %s", user.id)
+                await s.commit()
                 return
 
         # --- v2.11: normal-keyboard buttons ---
@@ -3829,8 +4024,10 @@ async def handle_message(platform: str, msg: dict) -> None:
                 await s.commit()
                 await notify_coins_out(user, partner, cid)
                 return
-            # The ledger is authoritative, including waived owner fees. Never
-            # refund the nominal fee or show depletion for a free test message.
+            # The ledger is authoritative: `cost` is what was ACTUALLY charged,
+            # i.e. 0 only when the fee was waived. v2.22 removed `message_cost`
+            # from the exemptions, so for a chat message this is always a real
+            # amount — for the owner exactly like for everybody else.
             cost = max(0, -txn.amount)
             depleted = cost > 0 and txn.balance_after < cost
 
