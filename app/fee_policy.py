@@ -3,6 +3,13 @@
 Only explicit platform-scoped bot OWNER IDs from server configuration qualify.
 BotAdmin/WebAdmin roles, linked accounts, callback payloads and profile fields
 are intentionally not consulted. Unknown operations fail closed (normal price).
+
+v2.22: `message_cost` is deliberately NOT exempt. A chat message is charged to
+everybody, the owner included, so the partner watching the wallet sees a real
+deduction instead of an obviously-waived zero. The owner's supply of coins
+comes from free coin top-ups instead — see `orders.grant_free`, which is a
+separate, single-call-site money path and NOT a fee waiver (that is why it
+does not live here).
 """
 from sqlalchemy import and_, or_, select
 
@@ -10,8 +17,9 @@ from .config import settings
 from .db import User
 
 # Do not add monetary adjustments, transfers, refunds or payment settlement here.
+# Do not re-add `message_cost`: a visible chat balance must actually move.
 FREE_FEE_TYPES = frozenset({
-    "message_cost", "gender_filter_cost", "name_change", "age_change",
+    "gender_filter_cost", "name_change", "age_change",
     "game_entry", "reconnect_cost", "shop_purchase",
 })
 FREE_PRODUCTS = frozenset({"games", "theme_ocean", "theme_garden"})

@@ -155,6 +155,8 @@ S = {
     "xpay_invoice_desc": {"fa": "شارژ حساب تلگرام {account}", "en": "Top-up of Telegram account {account}", "ru": "Пополнение аккаунта Telegram {account}"},
     "xpay_paid_payer": {"fa": "✅ پرداخت انجام شد؛ {coins} سکه به حساب تلگرام اضافه شد. می‌تونی به تلگرام برگردی 🙏", "en": "✅ Paid — {coins} coins were added to the Telegram account. You can go back to Telegram 🙏", "ru": "✅ Оплачено — {coins} монет зачислено на аккаунт Telegram 🙏"},
     "pay_ok": {"fa": "✅🎉 پرداخت با موفقیت انجام شد و {coins} سکه به کیف پولت اضافه شد!\n🛍 از خریدت سپاسگزاریم! 🙏", "en": "✅🎉 Payment successful — {coins} coins added to your wallet!\n🛍 Thank you for your purchase! 🙏", "ru": "✅🎉 Оплата успешна — {coins} монет зачислено!\n🛍 Спасибо за покупку! 🙏"},
+    "free_topup_ok": {"fa": "✅ {coins} سکه بدون پرداخت به کیف پولت اضافه شد (سوپر ادمین).", "en": "✅ {coins} coins added to your wallet with no payment (super admin).", "ru": "✅ {coins} монет зачислено без оплаты (супер админ)."},
+    "free_gift_ok": {"fa": "🎁 {coins} سکه رایگان به هم‌چتت هدیه داده شد.", "en": "🎁 {coins} coins were gifted to your chat partner for free.", "ru": "🎁 {coins} монет подарено вашему собеседнику бесплатно."},
     "store_custom": {"fa": "✏️ مقدار دلخواه", "en": "✏️ Custom amount", "ru": "✏️ Своя сумма"},
     "store_custom_ask": {"fa": "✍️🔢 تعداد سکه‌های مورد نظرت رو به عدد بفرست (حداقل {min}، حداکثر {max}).\n💰 نرخ: هر سکه {toman} تومان | هر ⭐ استارز = {cps} سکه",
                          "en": "✍️🔢 Send the number of coins as a number (min {min}, max {max}).\n💰 Rate: {toman} Toman per coin | 1 ⭐ Star = {cps} coins",

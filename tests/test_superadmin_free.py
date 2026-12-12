@@ -1,4 +1,11 @@
-"""Owner-only digital fee exemptions must never mint coins or confer roles."""
+"""Owner-only digital fee exemptions must never mint coins or confer roles.
+
+v2.22 splits the two privileges: chat messages are NO LONGER exempt (the
+owner's wallet really moves and the partner sees it), while real-money coin
+top-ups — the owner's own and the ones they gift — are granted free by
+`orders.grant_free`. Both remain gated on nothing but the configured,
+platform-scoped owner ids.
+"""
 import pytest
 from sqlalchemy import select, func
 
@@ -165,8 +172,11 @@ async def test_unfunded_game_acceptance_rechecks_revoked_owner(monkeypatch):
         await social_games.act(b.id, gid, 0, "accept")
 
 
-async def test_failed_owner_message_does_not_refund_nominal_fee(adapters, monkeypatch):
-    a, b, _ = await pair(coins_a=0, coins_b=10)
+async def test_owner_undelivered_message_is_refunded_exactly_like_everyone_else(adapters, monkeypatch):
+    """v2.22: the owner's message fee is a REAL fee, so the standing v2.8 rule
+    (an undelivered message is refunded) applies to them too — no more
+    zero-amount «nominal» rows that could never be refunded anyway."""
+    a, b, _ = await pair(coins_a=7, coins_b=10)
     monkeypatch.setattr(settings, "admin_telegram_ids", a.platform_user_id)
     tg, _ = adapters
     original = tg.send_message
@@ -178,9 +188,13 @@ async def test_failed_owner_message_does_not_refund_nominal_fee(adapters, monkey
     persona = Persona(a.platform, int(a.platform_user_id), a.display_name)
     await persona.say("hello friend")
     async with db.session_scope() as s:
-        assert (await s.get(db.User, a.id)).coin_balance == 0
-        assert not await s.scalar(select(db.CoinTransaction.id).where(db.CoinTransaction.amount > 0))
-        assert (await s.scalar(select(db.CoinTransaction).where(db.CoinTransaction.type == "message_cost"))).amount == 0
+        rows = list(await s.scalars(select(db.CoinTransaction).where(
+            db.CoinTransaction.user_id == a.id,
+            db.CoinTransaction.type.in_(("message_cost", "refund")))))
+        # charged for real first, then refunded because nothing was delivered
+        assert {t.type: t.amount for t in rows} == {"message_cost": -1, "refund": 1}
+        assert (await s.get(db.User, a.id)).coin_balance == 7
+        assert (await s.get(db.User, b.id)).coin_balance == 10
 
 
 async def test_owner_reconnect_failure_after_revocation_refunds_zero(adapters, monkeypatch):
@@ -220,18 +234,42 @@ async def test_gender_filter_only_owner_can_match_with_empty_wallet(monkeypatch)
         assert sorted(t.amount for t in txns) == [-5, 0]
 
 
-async def test_owner_successful_message_is_free_and_partner_pays_normally(adapters, monkeypatch):
-    a, b, _ = await pair(coins_a=0, coins_b=10)
+async def test_owner_successful_message_costs_coins_and_partner_pays_normally(adapters, monkeypatch):
+    """v2.22: the owner's chat balance really moves, so the partner watching
+    the wallet sees a normal deduction instead of an obviously-waived zero."""
+    a, b, _ = await pair(coins_a=5, coins_b=10)
     monkeypatch.setattr(settings, "admin_telegram_ids", a.platform_user_id)
     await Persona(a.platform, int(a.platform_user_id), a.display_name).say("hello friend")
     await Persona(b.platform, int(b.platform_user_id), b.display_name).say("hello there")
     async with db.session_scope() as s:
-        assert (await s.get(db.User, a.id)).coin_balance == 0
+        owner_fee = (await s.scalar(select(db.CoinTransaction).where(
+            db.CoinTransaction.user_id == a.id,
+            db.CoinTransaction.type == "message_cost"))).amount
+        partner_fee = (await s.scalar(select(db.CoinTransaction).where(
+            db.CoinTransaction.user_id == b.id,
+            db.CoinTransaction.type == "message_cost"))).amount
+        assert owner_fee == -1 and partner_fee == -1
+        assert (await s.get(db.User, a.id)).coin_balance == 4
         assert (await s.get(db.User, b.id)).coin_balance == 9
         assert await s.scalar(select(func.count(db.ChatMessage.id))) == 2
 
 
-async def test_real_money_coin_orders_are_not_free_even_for_owner(monkeypatch):
+async def test_owner_without_coins_gets_no_free_ride(adapters, monkeypatch):
+    """Zero wallet ⇒ the owner is refused exactly like everybody else."""
+    a, b, _ = await pair(coins_a=0, coins_b=10)
+    monkeypatch.setattr(settings, "admin_telegram_ids", a.platform_user_id)
+    await Persona(a.platform, int(a.platform_user_id), a.display_name).say("hello friend")
+    async with db.session_scope() as s:
+        assert (await s.get(db.User, a.id)).coin_balance == 0
+        assert not await s.scalar(select(db.CoinTransaction.id).where(
+            db.CoinTransaction.type == "message_cost"))
+        assert await s.scalar(select(func.count(db.ChatMessage.id))) == 0
+
+
+async def test_orders_create_still_prices_every_real_money_order(monkeypatch):
+    """v2.22: the free owner grants never reach this layer. `orders.create`
+    still snapshots a real price for anybody, and an unpaid order credits
+    nothing — free coins come from `orders.grant_free` instead."""
     from app import orders
     monkeypatch.setattr(settings, "admin_telegram_ids", "90606")
     a = await mk_user(pid="90606", coins=0)

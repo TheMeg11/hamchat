@@ -115,6 +115,52 @@ async def settle(platform, msg):
         return target, order.coins
 
 
+async def grant_free(session, payer, coins, *, package_id=None, recipient=None):
+    """v2.22: hand a coin package to the configured super admin for 0 money.
+
+    The super admin's OWN top-ups and the coins they GIFT both cost nothing —
+    and only theirs. The gate is `fee_policy.is_superadmin`, re-derived inside
+    this function from the platform owner-id configuration on every call, so
+    no callback payload, role, linked account or caller-supplied flag can
+    reach it: an unrecognised payer simply gets `None` back and the caller
+    carries on with the normal paid invoice (fail closed).
+
+    Money side: nothing was paid, so NO `InvoiceOrder` is written (its CHECK
+    requires amount > 0) and NO `Payment` is written either — a zero-amount
+    payment would corrupt revenue and open a refund path for money that never
+    existed. The grant is audited exactly where coins are: a `CoinTransaction`
+    carrying a unique `free:` reference, plus the gift-history row when the
+    coins are gifted.
+
+    Returns ``(target, coins)`` when granted, ``None`` otherwise.
+    """
+    from . import fee_policy, gifts
+    # Emoji sets are permanent entitlements, never coins: never short-circuit
+    # them through this helper.
+    if (package_id or "").startswith("emoji:"):
+        return None
+    if not 1 <= coins <= 100000:
+        raise ValueError("INVALID_ORDER")
+    if not await fee_policy.is_superadmin(session, payer.id):
+        return None
+    target = recipient or payer
+    charge = "free:" + secrets.token_urlsafe(18)
+    own = target.id == payer.id
+    await service.credit(
+        session, target, coins,
+        "store_purchase" if own else "gift_received",
+        "خرید سکه (رایگان — سوپر ادمین)" if own else "هدیه سکه (رایگان — سوپر ادمین)",
+        reference_id=charge,
+        idempotency_key=f"pay:{payer.platform}:{charge}")
+    if not own:
+        await gifts.record_coin_gift(
+            session, sender_id=payer.id, recipient_id=target.id, coins=coins,
+            paid_amount=0,
+            paid_currency="XTR" if payer.platform == "telegram" else "IRR",
+            charge=charge)
+    return target, coins
+
+
 class RefundError(Exception):
     def __init__(self, code, message):
         self.code=code

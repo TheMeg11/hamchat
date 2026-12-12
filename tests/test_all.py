@@ -2210,7 +2210,10 @@ async def test_send_throttle_and_429_cooldown():
     results = await aio.gather(timed(1), timed(2), timed(3))
     assert all(r["message_id"] for r in results)
     assert done[1] >= 1.0, done              # the flooded chat waited retry_after
-    assert done[2] < 0.5 and done[3] < 0.5   # …the other chats did not
+    # …the other chats did not: they never entered a cooldown at all, which is
+    # what `global_cooldowns == 0` proves. The bound is retry_after itself, not
+    # a stopwatch guess, so a loaded runner cannot fail this.
+    assert done[2] < 1.0 and done[3] < 1.0, done
     assert tg.stats["429"] == 1 and tg.stats["global_cooldowns"] == 0
     # after its cooldown chat 1 needs a fresh token before it may send again
     t0 = time.monotonic()
@@ -2222,7 +2225,10 @@ async def test_send_throttle_and_429_cooldown():
     t0 = time.monotonic()
     for _ in range(3):
         await tg.send_message(9, "x")
-    assert time.monotonic() - t0 < 0.2
+    # The burst must be free. What waiting would cost is 2 gaps at chat_rate
+    # (2 / 4.0 = 0.5 s), so anything below that proves no rate wait happened —
+    # a tighter stopwatch bound would only flake on a loaded runner.
+    assert time.monotonic() - t0 < 0.4
     for _ in range(2):
         await tg.send_message(9, "x")
     assert time.monotonic() - t0 >= 2 / 4.0 - 0.05

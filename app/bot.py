@@ -2059,6 +2059,23 @@ async def send_gift_invoice(user: User, coins: int) -> None:
             return
         partner = await partner_of(s, chat, user)
         from . import gifts as _gifts
+        if coins not in _gifts.GIFT_COIN_PACKAGES:
+            await send(user, "invalid_input")
+            return
+        # v2.22: coins the super admin GIFT cost no money too. The recipient is
+        # resolved server-side from the live chat, never from the payload, and
+        # `grant_free` re-checks the owner-id configuration itself.
+        free = partner is not None and await orders.grant_free(
+            s, user, coins, package_id=f"gift_coins:{coins}", recipient=partner)
+        if free:
+            target, granted = free
+            await s.commit()
+            # the recipient is told exactly as after a paid gift; the gifting
+            # super admin gets their own confirmation (nothing was invoiced)
+            await send(target, "pay_ok", coins=granted)
+            if target.id != user.id:
+                await send(user, "free_gift_ok", coins=granted)
+            return
         try:
             payload = await _gifts.gift_coin_invoice(s, user, partner, coins)
         except _gifts.GiftError:
@@ -3187,6 +3204,22 @@ async def show_xpay_menu(user: User) -> None:
 async def send_xpay_link(user: User, *, package_id: Optional[str] = None,
                          coins: Optional[int] = None) -> None:
     from . import xpay
+    # v2.22: the super admin's Rial top-ups (a package or a custom amount)
+    # cost no money too — granted before any one-time link is ever minted, so
+    # no CrossPayLink exists to claim or refund.
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        grant_coins, grant_pkg = coins, package_id
+        if package_id is not None:
+            pkg = await s.get(StorePackage, package_id)
+            grant_coins = pkg.coins if pkg and pkg.active else None
+            grant_pkg = pkg.id if pkg and pkg.active else None
+        free = u is not None and grant_coins and await orders.grant_free(
+            s, u, grant_coins, package_id=grant_pkg or f"custom:{grant_coins}")
+        if free:
+            await s.commit()
+            await send(u, "free_topup_ok", coins=grant_coins)
+            return
     try:
         token, coins, toman = await xpay.create_link(user, package_id=package_id, coins=coins)
     except xpay.XPayError as exc:
@@ -3228,6 +3261,14 @@ async def start_custom_invoice(user: User, coins: int) -> None:
         pay_tg = app_cfg.get("paymentsTelegramEnabled", True) and bool(settings.telegram_bot_token)
         pay_bale = app_cfg.get("paymentsBaleEnabled", False) and bool(settings.bale_provider_token)
         u.state = None  # v2.8: never leave the user stuck in the amount step
+        # v2.22: the super admin's custom top-ups cost no money. Decided here,
+        # before the payment-capability gates — those only exist for invoices.
+        if store_cfg.get("customMinCoins", 10) <= coins <= store_cfg.get("customMaxCoins", 5000):
+            free = await orders.grant_free(s, u, coins, package_id=f"custom:{coins}")
+            if free:
+                await s.commit()
+                await send(u, "free_topup_ok", coins=coins)
+                return
         if (user.platform == "telegram" and not pay_tg) or (user.platform == "bale" and not pay_bale):
             live = await service.active_chat_for(s, u.id)
             await s.commit()
@@ -3269,6 +3310,14 @@ async def start_purchase(user: User, package_id: str) -> None:
         pkg = await s.get(StorePackage, package_id)
         u = await s.get(User, user.id)
         if not pkg or not pkg.active:
+            return
+        # v2.22: the super admin's OWN coin packages cost no money. The gate is
+        # re-derived server-side inside `grant_free`; everybody else falls
+        # through to the normal priced invoice below.
+        free = await orders.grant_free(s, u, pkg.coins, package_id=pkg.id)
+        if free:
+            await s.commit()
+            await send(u, "free_topup_ok", coins=pkg.coins)
             return
         # v2.4.4: price is computed from the store rate so the configured
         # Toman/coin (and coins-per-Star) rate applies to ALL packages.
@@ -3975,8 +4024,10 @@ async def handle_message(platform: str, msg: dict) -> None:
                 await s.commit()
                 await notify_coins_out(user, partner, cid)
                 return
-            # The ledger is authoritative, including waived owner fees. Never
-            # refund the nominal fee or show depletion for a free test message.
+            # The ledger is authoritative: `cost` is what was ACTUALLY charged,
+            # i.e. 0 only when the fee was waived. v2.22 removed `message_cost`
+            # from the exemptions, so for a chat message this is always a real
+            # amount — for the owner exactly like for everybody else.
             cost = max(0, -txn.amount)
             depleted = cost > 0 and txn.balance_after < cost
 

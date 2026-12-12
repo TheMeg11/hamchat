@@ -52,8 +52,12 @@ async def test_one_flooded_chat_never_stalls_the_others():
     t0 = time.monotonic()
     for chat in range(2, 12):              # ten other chats keep flowing
         await tg.send_message(chat, "hi")
-    assert time.monotonic() - t0 < 0.5
-    assert (await slow)["message_id"]      # …and the flooded one is not lost
+    # Other chats must keep flowing DURING chat 1's 2 s flood cooldown. The
+    # proof is that the flooded send is still pending — a wall-clock bound
+    # alone would flake on a loaded runner.
+    assert time.monotonic() - t0 < 1.5
+    assert not slow.done(), "other chats must not be blocked by chat 1's cooldown"
+    assert (await slow)["message_id"]       # …and the flooded one is not lost
     assert tg.stats["global_cooldowns"] == 0
     await tg.close()
 
