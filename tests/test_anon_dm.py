@@ -25,6 +25,13 @@ from app.db import AnonMessage, Block
 from app.i18n import tr
 
 
+def _last_says(t, fragment: str) -> bool:
+    """The bot's most recent text contains ``fragment`` (the found/miss copy
+    is parameterised with the searched platform, so exact-key got() fails)."""
+    texts = t.texts()
+    return bool(texts) and fragment in texts[-1]
+
+
 async def _latest_record() -> AnonMessage:
     async with db.session_scope() as s:
         return (await s.execute(
@@ -76,7 +83,8 @@ async def test_receive_shows_own_anon_links_with_copy_buttons(adapters):
 
 
 # -------------------------------------------------------- target lookup ----
-async def test_send_step_resolves_target_explicitly(adapters):
+async def test_send_step_asks_platform_then_resolves_explicitly(adapters):
+    """v2.19: ID step → «بله یا تلگرام؟» → search ONLY that platform."""
     t = Persona("telegram", 9903, "Bahar", 24, "female")
     await t.register(adapters)
     target = await mk_user(pid="9909", coins=50, name="Kourosh")
@@ -86,20 +94,32 @@ async def test_send_step_resolves_target_explicitly(adapters):
     t.mark()
     await t.press("anon_send")
     assert t.got("anon_send_ask_target")
-    # unknown → explicit miss + a retry button; the lookup step STAYS armed so
-    # a corrected ID can be typed right away («بازگشت»/«لغو» disarm it)
+    # garbage never reaches the platform question — ask again, step stays armed
+    await t.say("سلام سلام")
+    assert t.got("invalid_input")
+    async with db.session_scope() as s:
+        st = (await s.get(db.User, (await t.user()).id)).state or {}
+        assert st.get("step") == "direct_msg_target"
+    # unknown → the platform question first, then the explicit miss
     await t.say("@does_not_exist")
-    assert t.got("anon_target_not_found")
+    assert t.got("anon_plat_q")
+    assert {"anon_plat:telegram", "anon_plat:bale", "anon_send"} <= datas(t.last_glass())
+    await t.press("anon_plat:telegram")
+    assert _last_says(t, "عضو ربات نیست")
+    assert "تلگرام" in t.texts()[-1]
     assert "anon_send" in datas(t.last_glass())
     async with db.session_scope() as s:
         st = (await s.get(db.User, (await t.user()).id)).state or {}
         assert st.get("step") == "direct_msg_target"
-    # a corrected ID typed directly re-enters the flow without re-pressing
+    # a corrected ID typed directly re-enters the flow (ID → platform → found)
     await t.say("@kourosh")
-    assert t.got("anon_target_found")
+    assert t.got("anon_plat_q")
+    await t.press("anon_plat:telegram")
+    assert _last_says(t, "همچت پیدا شد")
     # self → the funny refusal, still no message step
     await t.press("anon_send")
     await t.say("9903")
+    await t.press("anon_plat:telegram")
     assert t.got("direct_msg_self")
     async with db.session_scope() as s:
         st = (await s.get(db.User, (await t.user()).id)).state or {}
@@ -107,10 +127,66 @@ async def test_send_step_resolves_target_explicitly(adapters):
     # known user → explicit hit + the message step armed with the target
     await t.press("anon_send")
     await t.say("@kourosh")
-    assert t.got("anon_target_found")
+    await t.press("anon_plat:telegram")
     async with db.session_scope() as s:
         st = (await s.get(db.User, (await t.user()).id)).state or {}
         assert st.get("step") == "direct_msg_text" and st.get("target") == target.id
+
+
+async def test_platform_choice_disambiguates_duplicate_ids(adapters):
+    """THE reason for the platform step: the same numeric ID (or username) can
+    exist on BOTH platforms — the choice picks the right human."""
+    t = Persona("telegram", 9951, "Golnar", 25, "female")
+    await t.register(adapters)
+    tg_user = await mk_user(platform="telegram", pid="8899", coins=0, name="TgTwin")
+    bale_user = await mk_user(platform="bale", pid="8899", coins=0, name="BaleTwin")
+    async with db.session_scope() as s:
+        (await s.get(db.User, tg_user.id)).username = "twin"
+        (await s.get(db.User, bale_user.id)).username = "twin"
+    async def _target_id():
+        async with db.session_scope() as s:
+            st = (await s.get(db.User, (await t.user()).id)).state or {}
+            return st.get("target")
+    # numeric ID → telegram twin on 🔵, bale twin on 🟢
+    await t.press("anon_send")
+    await t.say("8899")
+    assert t.got("anon_plat_q")
+    await t.press("anon_plat:telegram")
+    assert await _target_id() == tg_user.id
+    await t.press("anon_send")          # re-arm the lookup (drops the msg step)
+    await t.say("8899")
+    await t.press("anon_plat:bale")
+    assert await _target_id() == bale_user.id
+    # @username → same disambiguation
+    await t.press("anon_send")
+    await t.say("@twin")
+    await t.press("anon_plat:telegram")
+    assert await _target_id() == tg_user.id
+    await t.press("anon_send")
+    await t.say("@twin")
+    await t.press("anon_plat:bale")
+    assert await _target_id() == bale_user.id
+
+
+async def test_wrong_platform_miss_then_right_platform_found(adapters):
+    t = Persona("telegram", 9953, "Shabnam", 24, "female")
+    await t.register(adapters)
+    bale_target = await mk_user(platform="bale", pid="9954", coins=0, name="Parham")
+    await t.press("anon_send")
+    await t.say("9954")
+    await t.press("anon_plat:telegram")
+    assert _last_says(t, "عضو ربات نیست")
+    async with db.session_scope() as s:
+        st = (await s.get(db.User, (await t.user()).id)).state or {}
+        assert st.get("step") == "direct_msg_target"
+    await t.press("anon_send")
+    await t.say("9954")
+    await t.press("anon_plat:bale")
+    assert _last_says(t, "همچت پیدا شد")
+    assert "بله" in t.texts()[-1]
+    async with db.session_scope() as s:
+        st = (await s.get(db.User, (await t.user()).id)).state or {}
+        assert st.get("step") == "direct_msg_text" and st.get("target") == bale_target.id
 
 
 # -------------------------------------------------------- text delivery ----
@@ -121,7 +197,8 @@ async def test_text_dm_is_delivered_charged_and_confirmed(adapters):
     before = await sender.coins()
     await sender.press("anon_send")
     await sender.say(str(target.platform_user_id))
-    assert sender.got("anon_target_found")
+    await sender.press("anon_plat:telegram")
+    assert _last_says(sender, "همچت پیدا شد")
     sender.mark()
     await sender.say("یه پیام ناشناس محرمانه")
     assert sender.got("anon_dm_sent")
@@ -147,6 +224,7 @@ async def test_photo_dm_is_delivered_with_anon_header_and_thread_buttons(adapter
     before = await sender.coins()
     await sender.press("anon_send")
     await sender.say(str(target.platform_user_id))
+    await sender.press("anon_plat:telegram")
     sender.mark()
     await sender.send(photo=[{"file_id": "ph-1", "file_size": 1234,
                               "width": 10, "height": 10}],
@@ -173,7 +251,8 @@ async def test_voice_dm_cross_platform_by_download(adapters):
     sender.mark()
     await sender.press("anon_send")
     await sender.say(str(target.platform_user_id))
-    assert sender.got("anon_target_found")
+    await sender.press("anon_plat:bale")
+    assert _last_says(sender, "همچت پیدا شد")
     sender.mark()
     await sender.send(voice={"duration": 3, "file_id": "vc-9", "file_size": 5000})
     assert sender.got("anon_dm_sent")
@@ -194,6 +273,7 @@ async def test_blocked_recipient_fails_politely_without_charging(adapters):
     before = await sender.coins()
     await sender.press("anon_send")
     await sender.say("9932")
+    await sender.press("anon_plat:telegram")
     sender.mark()
     await sender.say("این پیام نباید برسه")
     assert sender.got("anon_dm_failed")
@@ -210,6 +290,7 @@ async def test_send_refuses_when_out_of_coins(adapters):
     await sender.set_coins(0)
     await sender.press("anon_send")
     await sender.say(str(target.platform_user_id))
+    await sender.press("anon_plat:telegram")
     sender.mark()
     await sender.say("پیام بدون سکه")
     assert sender.got("anon_dm_no_coins")
@@ -226,6 +307,7 @@ async def test_unsupported_type_is_rejected_without_charging(adapters):
     before = await sender.coins()
     await sender.press("anon_send")
     await sender.say(str(target.platform_user_id))
+    await sender.press("anon_plat:telegram")
     sender.mark()
     await sender.send(poll={"question": "؟", "options": []})
     assert sender.got("msg_rejected_type")
@@ -245,6 +327,7 @@ async def test_profanity_caption_is_rejected_without_charging(adapters):
     before = await sender.coins()
     await sender.press("anon_send")
     await sender.say(str(target.platform_user_id))
+    await sender.press("anon_plat:telegram")
     sender.mark()
     await sender.send(photo=[{"file_id": "ph-2", "file_size": 10,
                               "width": 1, "height": 1}], caption="AHMAQ")

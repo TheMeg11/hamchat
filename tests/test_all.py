@@ -843,18 +843,27 @@ async def test_anon_message_hub_explicit_flow(adapters):
     await bot_mod.process_update("telegram", {"update_id": 3101, "callback_query": {
         "id": "c1", "from": {"id": 960}, "message": {"chat": {"id": 960}}, "data": "anon_send"}})
     assert any(m[0] == "960" and "@username" in str(m[1]) for m in tg.sent)
-    # unknown user → explicit miss, no message step is armed
+    # unknown user → the platform question (bale or telegram), then the miss
     await bot_mod.process_update("telegram", {"update_id": 3102, "message": {
         "message_id": 2, "chat": {"id": 960}, "from": {"id": 960}, "text": "@nobody_here"}})
+    plat_kb = [m for m in tg.sent if m[0] == "960" and m[2]][-1][2]
+    assert {"anon_plat:telegram", "anon_plat:bale"} <= {
+        b.get("callback_data") for row in plat_kb for b in row}
+    await bot_mod.process_update("telegram", {"update_id": 3103, "callback_query": {
+        "id": "c2", "from": {"id": 960}, "message": {"chat": {"id": 960}}, "data": "anon_plat:telegram"}})
     assert any(m[0] == "960" and "عضو ربات نیست" in str(m[1]) for m in tg.sent)
     async with db.session_scope() as s:
         st = (await s.get(User, (await s.execute(
             select(User).where(User.platform_user_id == "960"))).scalar_one().id)).state
         assert not st or st.get("step") != "direct_msg_text"
-    # known user → explicit hit + the message step
-    await bot_mod.process_update("telegram", {"update_id": 3103, "message": {
+    # known user → platform choice → explicit hit + the message step
+    await bot_mod.process_update("telegram", {"update_id": 3104, "message": {
         "message_id": 3, "chat": {"id": 960}, "from": {"id": 960}, "text": "@known_target"}})
+    await bot_mod.process_update("telegram", {"update_id": 3105, "callback_query": {
+        "id": "c3", "from": {"id": 960}, "message": {"chat": {"id": 960}}, "data": "anon_plat:telegram"}})
     assert any(m[0] == "960" and "همچت پیدا شد" in str(m[1]) for m in tg.sent)
+    await bot_mod.process_update("telegram", {"update_id": 3106, "message": {
+        "message_id": 4, "chat": {"id": 960}, "from": {"id": 960}, "text": "پیام محرمانه"}})
     await bot_mod.process_update("telegram", {"update_id": 3104, "message": {
         "message_id": 4, "chat": {"id": 960}, "from": {"id": 960}, "text": "پیام محرمانه"}})
     # target received the anonymous message (never any sender identity)
