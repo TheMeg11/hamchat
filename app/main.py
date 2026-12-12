@@ -520,6 +520,14 @@ async def process_broadcasts() -> None:
         spawn(_run_broadcast(bid, active))
 
 
+# v2.20: one recipient must never wedge a campaign. A single send can burn
+# minutes in flood-control retries (6 × up to 60 s) or in a slow cross-platform
+# download/upload; while the task lives, RUNTIME["broadcast_active"] stays
+# non-empty and `process_broadcasts` refuses to start ANY further campaign —
+# the whole broadcast feature looked dead until the process restarted.
+BROADCAST_TARGET_TIMEOUT = 90.0
+
+
 async def _run_broadcast(bid: int, active: set) -> None:
     from . import bot as bot_mod
     media_cache: dict = {}   # v2.11: cross-platform file ids / bytes of this campaign
@@ -547,12 +555,22 @@ async def _run_broadcast(bid: int, active: set) -> None:
                     if content.get("type"):
                         # v2.11: media / forwarded broadcast
                         from . import broadcast_media
-                        await broadcast_media.deliver(adp, user.platform, user.platform_user_id,
-                                                      content, mode, media_cache)
+                        await asyncio.wait_for(
+                            broadcast_media.deliver(adp, user.platform, user.platform_user_id,
+                                                    content, mode, media_cache),
+                            timeout=BROADCAST_TARGET_TIMEOUT)
                     else:
                         # bulk lane: live chats keep part of the send budget
-                        await adp.send_message(user.platform_user_id,message,bulk=True)
+                        await asyncio.wait_for(
+                            adp.send_message(user.platform_user_id, message, bulk=True),
+                            timeout=BROADCAST_TARGET_TIMEOUT)
                     delivered += 1
+                except asyncio.TimeoutError:
+                    # count it and MOVE ON — a stuck recipient must not hold
+                    # the campaign (and every future campaign) hostage
+                    failed += 1
+                    log.warning("broadcast %s: target %s timed out after %.0fs",
+                                bid, user.id, BROADCAST_TARGET_TIMEOUT)
                 except PlatformError as exc:
                     failed += 1
                     if exc.error_code == 403:
