@@ -1621,30 +1621,83 @@ def anon_dm_media_of(msg: dict) -> tuple[Optional[str], Optional[dict]]:
 
 
 async def anon_dm_target_flow(user: User, target_text: str) -> None:
-    """Resolve @username / numeric ID / public id and answer EXPLICITLY —
-    «همچت پیدا شد» or «عضو ربات نیست» (the old flow hid the result)."""
+    """First phase of the v2.19 lookup: validate the @username / numeric ID
+    and ask WHICH PLATFORM to search (Bale or Telegram). Numeric IDs and
+    usernames belong to one platform each, so the sender must pick — no
+    cross-platform guessing."""
     from .limits import message_limiter
     if not message_limiter.allow(f"find:{user.id}", 12, 60):
         await send(user, "find_hamchat_rate", keyboard=back_kb(user.language))
         return
-    target = await resolve_member(target_text, user)
+    raw = (target_text or "").strip().translate(_ANY_DIGITS)
+    if not ((raw.startswith("@") and len(raw) > 1) or raw.isdigit()):
+        await send(user, "invalid_input", keyboard=back_kb(user.language))
+        return  # the lookup step stays armed for a corrected ID
+    async with session_scope() as s:
+        u = await s.get(User, user.id)
+        u.state = _st_with_after(u.state, {"step": "anon_dm_platform", "query": raw[:64]})
+    await send(user, "anon_plat_q", keyboard=kb(
+        [btn(tr(user.language, "btn_platform_telegram"), "anon_plat:telegram"),
+         btn(tr(user.language, "btn_platform_bale"), "anon_plat:bale")],
+        [btn(tr(user.language, "btn_anon_edit_id"), "anon_send")]))
+
+
+async def resolve_member_on(query: str, platform: str) -> Optional[User]:
+    """Resolve @username / numeric ID WITHIN one platform (v2.19). Usernames
+    are matched case-insensitively; only ACTIVE members count; the first
+    match wins (never raises on duplicates)."""
+    raw = (query or "").strip()
+    if not raw:
+        return None
+    async with session_scope() as s:
+        if raw.startswith("@"):
+            uname = raw[1:].strip().lstrip("@")
+            if not uname:
+                return None
+            rows = list((await s.execute(select(User).where(
+                func.lower(User.username) == uname.lower(),
+                User.platform == platform))).scalars())
+        elif raw.isdigit():
+            rows = list((await s.execute(select(User).where(
+                User.platform == platform,
+                (User.platform_user_id == raw) | (User.public_id == raw.upper())))).scalars())
+        else:
+            return None
+        rows = [u for u in rows if u.status == "active"]
+        return rows[0] if rows else None
+
+
+def _plat_name(lang: str, platform: str) -> str:
+    key = "plat_name_telegram" if platform == "telegram" else "plat_name_bale"
+    return tr(lang, key)
+
+
+async def anon_dm_platform_chosen(user: User, query: str, platform: str) -> None:
+    """Second phase of the v2.19 lookup: search ONLY the chosen platform and
+    answer explicitly — «پیدا شد» or «عضو ربات نیست یا آی‌دی اشتباهه»."""
+    from .limits import message_limiter
+    if not message_limiter.allow(f"find:{user.id}", 12, 60):
+        await send(user, "find_hamchat_rate", keyboard=back_kb(user.language))
+        return
+    target = await resolve_member_on(query, platform)
     async with session_scope() as s:
         u = await s.get(User, user.id)
         if target is not None and target.id != u.id:
             u.state = _st_with_after(u.state, {"step": "direct_msg_text", "target": target.id})
         else:
-            # miss / self: stay in the lookup step so a corrected ID can be
-            # typed right away; «بازگشت» and «لغو» still disarm it
+            # miss / self: back to the ID step so a corrected value can be
+            # sent right away; «بازگشت» and «لغو» still disarm it
             u.state = _st_with_after(u.state, {"step": "direct_msg_target"})
     if target is None:
-        await send(user, "anon_target_not_found", keyboard=kb(
-            [btn(tr(user.language, "btn_anon_retry"), "anon_send")],
-            [btn(tr(user.language, "btn_back"), "back_home")]))
+        await send(user, "anon_target_not_found", platform=_plat_name(user.language, platform),
+                   keyboard=kb([btn(tr(user.language, "btn_anon_retry"), "anon_send")],
+                               [btn(tr(user.language, "btn_back"), "back_home")]))
         return
     if target.id == user.id:
         await send(user, "direct_msg_self", keyboard=back_kb(user.language))
         return
-    await send(user, "anon_target_found", keyboard=back_kb(user.language))
+    await send(user, "anon_target_found", platform=_plat_name(user.language, platform),
+               keyboard=back_kb(user.language))
 
 
 async def deliver_direct_message(sender: User, target_id: Optional[int], text: str = "",
@@ -4295,6 +4348,22 @@ async def handle_callback(platform: str, query: dict) -> None:
         if data == "anon_send":
             user.state = _st_with_after(user.state, {"step": "direct_msg_target"})
             await send(user, "anon_send_ask_target", keyboard=back_kb(user.language))
+            return
+        if data.startswith("anon_plat:"):
+            # v2.19: the platform answer of the anon-message lookup — search
+            # ONLY that platform (a stale tap without a pending query re-opens
+            # the ID step instead of guessing)
+            plat = data.split(":", 1)[1]
+            if plat not in ("telegram", "bale"):
+                return
+            state_now = user.state or {}
+            query = state_now.get("query")
+            if state_now.get("step") != "anon_dm_platform" or not query:
+                user.state = _st_with_after(user.state, {"step": "direct_msg_target"})
+                await send(user, "anon_send_ask_target", keyboard=back_kb(user.language))
+                return
+            await s.commit()
+            await anon_dm_platform_chosen(user, query, plat)
             return
         if data == "anon_recv":
             # «دریافت» — the user's own anonymous links with copy buttons

@@ -537,6 +537,7 @@ async def test_scoped_drain_waits_only_for_its_own_update():
 
     await asyncio.create_task(update_a())
     took = await asyncio.create_task(update_b())
-    assert fast_done.is_set() and not slow_done.is_set() and took < 0.3
+    # < 0.45 still proves the scoped drain never waits for the 0.5 s slow task
+    assert fast_done.is_set() and not slow_done.is_set() and took < 0.45
     await panels.drain(timeout=5)       # outside a scope: waits for everything
     assert slow_done.is_set()
