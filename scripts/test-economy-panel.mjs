@@ -31,9 +31,10 @@ try {
   await page.getByPlaceholder('جستجو در همه چت‌ها: شناسه، نام، کد عمومی یا متن…').fill('no-synthetic-match-abcxyz');
   await page.getByText('مکالمه‌ای با این فیلترها یافت نشد',{exact:true}).waitFor();
   await page.goto(base+'/backups');
-  await page.getByRole('heading',{name:'🗂 آرشیو مستقل تاریخچه (HTML بدون رمز)',exact:true}).waitFor();
+  await page.getByRole('heading',{name:'پشتیبان‌گیری و بازیابی پایگاه‌داده',exact:true}).waitFor();
+  await page.getByText('سیاست بکاپ:',{exact:false}).first().waitFor();
   await page.setViewportSize({width:390,height:844});await page.goto(base+'/economy-health');
   await page.getByRole('heading',{name:'دفتر تراکنش‌ها',exact:true}).waitFor();
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Mobile horizontal overflow');
-  assert.deepEqual(errors,[]);console.log('Economy, CSV, chat pagination/search, history card and mobile checks passed');
+  assert.deepEqual(errors,[]);console.log('Economy, CSV, chat pagination/search, backup policy and mobile checks passed');
 } finally {await browser.close();}

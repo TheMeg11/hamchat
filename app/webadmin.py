@@ -2756,6 +2756,7 @@ async def backups_all(request: Request):
                         "sha256": b.sha256, "sha256Verified": False, "encrypted": b.encrypted,
                         "encryptionCipher": b.cipher, "deliveryTarget": b.delivery_target,
                         "deliveryStatus": b.delivery_status, "schemaVersion": b.schema_version,
+                        "readableArchive": b.schema_version == "readable-v1",
                         "createdBy": b.created_by, "createdAt": iso(b.created_at),
                         "errorMessage": b.error_message or ""})
         last_delivered = ""
@@ -2772,34 +2773,6 @@ async def backups_all(request: Request):
                                  "id": "tg-owner", "name": "بازوی تلگرام هم‌چت → مالک",
                                  "type": "telegram_vault", "status": ("connected" if last_delivered else "warning") if RUNTIME.get("adapter_telegram") else "disconnected",
                                  "lastDeliveredAt": last_delivered}]}}
-
-
-@router.get("/backups/history/status")
-async def history_backup_status(request: Request):
-    await require_owner(request)
-    async with db.session_scope() as s:
-        cfg = await service.get_setting(s, "history_backup")
-        return {**cfg, "inProgress": bool(RUNTIME.get("history_backup_in_progress")),
-                "fullIntervalDays": 10, "incrementalIntervalDays": 1, "encrypted": False}
-
-
-@router.post("/backups/history/manual")
-async def history_backup_manual(request: Request):
-    admin = await require_owner(request)
-    from . import history_archive
-    if RUNTIME.get("history_backup_in_progress") or RUNTIME.get("backup_in_progress") or RUNTIME.get("restore_in_progress"):
-        raise ApiErr(409, "فرآیند پشتیبان‌گیری یا بازیابی در حال اجراست.", "BACKUP_BUSY")
-    bot = RUNTIME.get("adapter_telegram")
-    if not bot:
-        raise ApiErr(503, "بازوی تلگرام در دسترس نیست.", "BACKUP_BOT_UNAVAILABLE")
-    # Run in the platform's tracked task registry, never hold the HTTP request
-    # open for a multi-part export or acknowledge an untracked fire-and-forget.
-    from .main import spawn
-    spawn(history_archive.run_job(bot, full=True, trigger="manual", force=True))
-    async with db.session_scope() as s:
-        await service.audit(s, admin_id=admin.id, admin_name=admin.username, admin_role=admin.role,
-            action="backup.history_requested", module="backups", ip=_ip(request))
-    return {"status": "queued", "message": "ارسال آرشیو کامل در پس‌زمینه آغاز شد؛ نتیجه در وضعیت آرشیو و تلگرام ثبت می‌شود."}
 
 
 @router.post("/backups/manual")
@@ -2888,6 +2861,8 @@ async def restore_validate(request: Request, body: ValidateBody | None = None):
             "BOT_UNAVAILABLE": "بازوی تلگرام در دسترس نیست؛ فایل را دستی آپلود کنید.",
             "CHECKSUM_MISMATCH": "فایل دریافت‌شده از تلگرام با هش ثبت‌شده یکی نیست؛ از این نسخه بازیابی نکنید.",
             "ARCHIVE_SIZE_LIMIT": "حجم آرشیو از سقف بازیابی بیشتر است.",
+            "READABLE_NOT_RESTORABLE": "این رکورد آرشیو خوانای تاریخچه (HTML بدون رمز) است و قابل بازیابی نیست؛ "
+                                       "بازیابی فقط از پشتیبان رمزنگاری‌شده (.json.gz.enc) انجام می‌شود.",
         }.get(code, "دریافت فایل از تلگرام ممکن نشد."))
         if code == "CHECKSUM_MISMATCH":
             base["checksumMatch"] = False
@@ -2903,9 +2878,7 @@ async def restore_validate(request: Request, body: ValidateBody | None = None):
     except ValueError as exc:
         raise ApiErr(429, "چند بازیابی دیگر در صف است؛ کمی بعد دوباره امتحان کنید.", str(exc))
     result = await asyncio.to_thread(backup_mod.validate_blob, blob,
-        "" if rec.schema_version == "history-html-v1" else rec.sha256, settings.backup_password)
-    if rec.schema_version == "history-html-v1":
-        result["checksumMatch"] = True
+                                     rec.sha256, settings.backup_password)
     result["uploadId"] = token
     result["verified"] = result["valid"]
     return result

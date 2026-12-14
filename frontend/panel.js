@@ -1,4 +1,3 @@
-import {createHistoryBackupCard} from "./components/history-backup.js";
 import {createEconomyHealthScreen} from "./components/economy-health.js";
 import {createAdminActivity} from "./components/admin-activity.js";
 import {createMediaPreview} from "./components/media-preview.js";
@@ -63951,7 +63950,6 @@ function fmtBytes(n) {
   if (n < 1024 * 1024) return `${ve(Math.max(1, Math.round(n / 1024)))} KB`;
   return `${ve(Number((n / (1024 * 1024)).toFixed(1)))} MB`;
 }
-const HistoryBackupCard = createHistoryBackupCard({b,u,Te,Bt});
 function Lme() {
   const { hasPermission: e, isOwner: t } = Bt(),
     n = ln(),
@@ -63977,7 +63975,7 @@ function Lme() {
     Zo.getAll()
       .then((te) => {
         (o(te.backups), f(te.settings));
-        const ke = te.backups.find((ce) => ce.status === "success");
+        const ke = te.backups.find((ce) => ce.status === "success" && !ce.readableArchive);
         // v2.13: nothing on the server yet → start on «upload» (not an empty list)
         ke ? _(ke.id) : j("upload");
       })
@@ -64052,7 +64050,7 @@ function Lme() {
     };
   if (!e("backups.view")) return u.jsx(en, {});
   if (h || !d) return u.jsx(nn, {});
-  const Le = l.find((te) => te.status === "success"),
+  const Le = l.find((te) => te.status === "success" && !te.readableArchive),
     Ee = l.find((te) => te.status === "failed"),
     ht = l.find((te) => te.id === S),
     be = [
@@ -64073,9 +64071,11 @@ function Lme() {
                 children: [
                   tt(te.createdAt),
                   " · ",
-                  te.trigger === "scheduled_daily"
-                    ? "زمان‌بندی ۰۳:۰۰ تهران"
-                    : `دستی (${te.createdBy})`,
+                  te.readableArchive
+                    ? "آرشیو خوانای تاریخچه (HTML.gz)"
+                    : te.trigger === "scheduled_daily"
+                      ? "زمان‌بندی ۰۳:۰۰ تهران"
+                      : `دستی (${te.createdBy})`,
                 ],
               }),
               te.errorMessage &&
@@ -64159,15 +64159,20 @@ function Lme() {
         header: "نتیجه",
         render: (te) =>
           u.jsx(fe, {
-            tone: te.status === "success" ? "mint" : "rose",
-            children: te.status === "success" ? "موفق" : "ناموفق",
+            tone:
+              te.status === "success" || te.status === "archived" ? "mint" : "rose",
+            children:
+              te.status === "success"
+                ? "موفق"
+                : te.status === "archived"
+                  ? "بایگانی‌شده"
+                  : "ناموفق",
           }),
       },
     ];
   return u.jsxs("div", {
     className: "space-y-6",
     children: [
-      u.jsx(HistoryBackupCard, {}),
       u.jsx(tn, {
         title: "پشتیبان‌گیری و بازیابی پایگاه‌داده",
         description:
@@ -64199,7 +64204,7 @@ function Lme() {
             className: "flex items-center gap-2 font-semibold text-[#86dcb8]",
             children: [
               u.jsx(zr, { className: "size-4 shrink-0" }),
-              "سیاست بکاپ عملیاتی (آرشیو HTML تاریخچه بدون رمز است): گذرواژه پشتیبان‌گیری منحصراً در متغیرهای محیطی امن سرور نگهداری شده و هرگز در رابط کاربری یا پاسخ‌های API نمایش داده نمی‌شود.",
+              "سیاست بکاپ: تا وقتی حجم تاریخچه از سقف عبور نکرده، پیام‌های گفتگو و ناشناس هم داخل همان بکاپ رمزنگاری‌شده روزانه‌اند. فقط اگر بکاپ کامل از سقف بازیابی (~۶۰ مگابایت فشرده یا ۳۲ مگابایت JSON) عبور کند، پیام‌ها از بکاپ خارج و در یک فایل خوانای HTML فشرده (.html.gz) به پی‌وی سوپرادمین ارسال می‌شوند و بکاپ اصلی عملیاتی و همچنان قابل بازیابی می‌ماند. فایل خوانا قابل بازیابی نیست. گذرواژه پشتیبان‌گیری منحصراً در متغیرهای محیطی امن سرور نگهداری شده و هرگز در رابط کاربری یا پاسخ‌های API نمایش داده نمی‌شود.",
             ],
           }),
           u.jsx(fe, { tone: "mint", children: "Zero Secret Exposure" }),
@@ -64337,7 +64342,7 @@ function Lme() {
                               },
                               {
                                 value: "upload",
-                                label: "آپلود بکاپ (.enc) یا تاریخچه (.html)",
+                                label: "آپلود بکاپ (.enc یا .html.gz فقط برای بررسی)",
                               },
                             ],
                           }),
@@ -64351,7 +64356,7 @@ function Lme() {
                               (_(te.target.value), C(null));
                             },
                             children: l
-                              .filter((te) => te.status === "success")
+                              .filter((te) => te.status === "success" && !te.readableArchive)
                               .map((te) =>
                                 u.jsxs(
                                   "option",
@@ -64380,7 +64385,7 @@ function Lme() {
                                   "mt-2 text-xs font-bold text-[#e7eaf3]",
                                 children: A
                                   ? A.name
-                                  : "بکاپ عملیاتی (.enc) یا همه بخش‌های یک آرشیو تاریخچه (.html) را انتخاب کنید",
+                                  : "فایل بکاپ رمزنگاری‌شده (.enc) یا همه بخش‌های یک بکاپ چندبخشی را انتخاب کنید",
                               }),
                               u.jsx("p", {
                                 className: "mt-1 text-[11px] text-[#949db3]",

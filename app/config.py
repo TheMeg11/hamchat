@@ -46,6 +46,18 @@ class Settings(BaseSettings):
     restore_max_bytes: int = 64 * 1024 * 1024
     restore_expanded_max_bytes: int = 32 * 1024 * 1024
     backup_max_bytes: int = 64 * 1024 * 1024
+    # History size thresholds for the encrypted daily backup (whichever is
+    # reached first): once crossed, chats + anonymous messages are NOT stored
+    # in the backup file; they go to ONE readable archive (.html.gz) that is
+    # sent to the owner's PV for archiving instead. The main backup stays
+    # restorable (without message bodies).
+    # Fallback thresholds (option A, 2026-12-14): the encrypted backup stays
+    # FULL and restorable until it would no longer fit the restore budget.
+    # Compressed limit sits below backup_max_bytes (64 MiB) so the fallback
+    # triggers before the hard size error; expanded limit equals
+    # restore_expanded_max_bytes so every full backup is restorable.
+    backup_history_compressed_max_bytes: int = 60 * 1024 * 1024
+    backup_history_expanded_max_bytes: int = 32 * 1024 * 1024
     update_workers: int = 2           # hash partitions (keep stable while rows are queued)
     # v2.11 (speed): parallel update workers sharing those partitions. Updates
     # of ONE person still run strictly in order; different people no longer
