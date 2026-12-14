@@ -652,3 +652,22 @@ async def test_parallel_anonymous_open_is_once_across_database_transactions(monk
         rec=await s.scalar(select(db.AnonMessage))
     await asyncio.gather(*(bot.open_anon_envelope(b,rec.id) for _ in range(3)))
     assert sum('once' in str(m[1]) for m in tg.sent)==1
+
+
+async def test_reply_envelope_and_reverse_thread_receipt(monkeypatch):
+    from app import bot
+    from app.i18n import tr
+    from test_all import FakeAdapter
+    tg=FakeAdapter();monkeypatch.setitem(RUNTIME,'adapter_telegram',tg)
+    a,b=await person('10101'),await person('10102')
+    async with db.session_scope() as s:
+        assert await bot.deliver_anon_message(s,a,b,'original text')
+        incoming=await s.scalar(select(db.AnonMessage))
+    await bot.anon_reply_flow(b,'sealed reply',incoming.thread_id)
+    async with db.session_scope() as s:
+        reply=await s.scalar(select(db.AnonMessage).where(db.AnonMessage.is_reply.is_(True)))
+        assert reply.recipient_id==a.id and reply.thread_id!=incoming.thread_id
+    assert not any('sealed reply' in str(m[1]) for m in tg.sent)
+    await asyncio.gather(*(bot.open_anon_envelope(a,reply.id) for _ in range(3)))
+    assert sum('sealed reply' in str(m[1]) for m in tg.sent)==1
+    assert sum(m[1]==tr('fa','anon_read_receipt') for m in tg.sent)==1
