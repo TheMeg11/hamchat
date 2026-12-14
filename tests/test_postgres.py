@@ -614,33 +614,36 @@ async def test_live_balance_upgrade_and_persisted_latest_message_pointer(monkeyp
         await assert_migration_state(s)
 
 
-async def test_history_html_snapshot_merge_and_light_restore_under_real_fks(tmp_path):
-    from app import history_archive, economy_health
-    a,b=await person('history-a',0),await person('history-b',0)
+async def test_operational_backup_keeps_history_under_real_fks():
+    """The encrypted backup normally carries messages; an operational backup
+    (messages moved to the readable archive) still preserves newer history on
+    restore and never breaks foreign keys."""
+    from app import economy_health
+    a, b = await person('history-a', 0), await person('history-b', 0)
     async with db.session_scope() as s:
-        chat=db.Chat(user_a_id=a.id,user_b_id=b.id,age_group='18-60',message_count=1)
-        s.add(chat);await s.flush()
-        s.add(db.ChatMessage(chat_id=chat.id,sender_id=a.id,msg_type='text',text='pg history'))
-        await service.credit(s,await s.get(db.User,a.id),10,'test')
+        chat = db.Chat(user_a_id=a.id, user_b_id=b.id, age_group='18-60', message_count=1)
+        s.add(chat); await s.flush()
+        s.add(db.ChatMessage(chat_id=chat.id, sender_id=a.id, msg_type='text', text='pg history'))
+        await service.credit(s, await s.get(db.User, a.id), 10, 'test')
     async with db.session_scope() as s:
-        parts,_=await history_archive.export_parts(s,tmp_path)
-    payload=history_archive.decode_archive(b''.join(p['path'].read_bytes() for p in parts))
+        _, full_blob = await backup.create_backup(s, 'manual')
+    payload, _ = backup._load_payload(full_blob, settings.backup_password)
+    assert payload['manifest']['scope'] == 'full'
+    assert any(m['text'] == 'pg history' for m in payload['data']['chat_messages'])
     async with db.session_scope() as s:
-        _,blob=await backup.create_backup(s,'manual')
-    operational,_=backup._load_payload(blob,settings.backup_password)
+        await backup._restore_into(s, payload)
+        assert await s.scalar(select(func.count(db.ChatMessage.id))) == 1
     async with db.session_scope() as s:
-        await backup._restore_into(s,operational)
-        assert await s.scalar(select(func.count(db.ChatMessage.id)))==1
+        _, operational_blob = await backup.create_backup(s, 'manual', include_history=False)
+    operational, _ = backup._load_payload(operational_blob, settings.backup_password)
+    assert operational['manifest']['scope'] == 'operational'
     async with db.session_scope() as s:
-        await s.execute(db.ChatMessage.__table__.delete())
-        assert (await history_archive.merge_archive(s,payload))['rows']==1
+        await backup._restore_into(s, operational)
+        assert await s.scalar(select(func.count(db.ChatMessage.id))) == 1
     async with db.session_scope() as s:
-        report=await economy_health.report(s,None,None,'','',None,1,50)
-        assert report['totals']['inflow']==10
-        assert report['checks']['walletMismatches']==0
-        # Explicit archive IDs do not leave a stale sequence behind.
-        s.add(db.ChatMessage(chat_id=chat.id,sender_id=a.id,msg_type='text',text='after recovery'))
-
+        report = await economy_health.report(s, None, None, '', '', None, 1, 50)
+        assert report['totals']['inflow'] == 10
+        assert report['checks']['walletMismatches'] == 0
 
 async def test_parallel_anonymous_open_is_once_across_database_transactions(monkeypatch):
     from app import bot

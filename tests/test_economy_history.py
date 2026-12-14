@@ -1,11 +1,11 @@
-"""Owner observability, complete pagination and independent HTML recovery."""
+"""Owner observability, complete pagination, readable history archive and daily backup."""
 
 from datetime import timedelta
 import pytest
 from sqlalchemy import select, func, delete
 from test_all import clean_db, adapters, mk_user  # noqa: F401
 from test_hardening import client
-from app import db, service, backup, history_archive
+from app import db, service, backup, readable_archive
 from app.config import settings, RUNTIME
 
 
@@ -130,12 +130,10 @@ async def test_economy_totals_checks_filters_pagination_and_csv(adapters):
 
 async def test_sensitive_economy_and_archives_are_owner_only(adapters):
     async with client("senior_admin") as c:
-        for path in (
-            "/economy/health",
-            "/economy/ledger.csv",
-            "/backups/history/status",
-        ):
+        for path in ("/economy/health", "/economy/ledger.csv"):
             assert (await c.get("/api/admin/v1" + path)).status_code == 403
+        # the old separate history-archive endpoints are gone for good
+        assert (await c.get("/api/admin/v1/backups/history/status")).status_code == 404
 
 
 async def history_fixture():
@@ -166,181 +164,211 @@ async def history_fixture():
     return a, b, cid
 
 
-async def test_offline_html_is_escaped_complete_split_and_recoverable(
+def _read_rows(blob: bytes) -> list[dict]:
+    """Parse the inert application/json records of a .html.gz archive."""
+    import gzip as _gzip, json as _json, re as _re
+    text = _gzip.decompress(blob).decode("utf-8")
+    out = []
+    for kind, payload in _re.findall(
+            r'<script type="application/json" class="([^"]+)">(.*?)</script>', text, _re.S):
+        out.append({"kind": kind, "value": _json.loads(payload)})
+    return out
+
+
+async def test_readable_archive_is_escaped_complete_split_and_shows_panel_fields(
     adapters, tmp_path, monkeypatch
 ):
+    import gzip as _gzip
     a, b, cid = await history_fixture()
-    # Force small, independent HTML parts without loading the whole DB.
-    monkeypatch.setattr(
-        history_archive,
-        "PART_BYTES",
-        len(history_archive.header("آرشیو تاریخچه هم‌چت").encode()) + 600,
-    )
     async with db.session_scope() as s:
-        parts, manifest = await history_archive.export_parts(s, tmp_path)
-    assert len(parts) > 1
-    blob = b"".join(p["path"].read_bytes() for p in parts)
-    assert b"<script>alert(1)" not in blob
-    assert b"&lt;script&gt;" in blob and b"\\u003cscript" in blob
-    assert (
-        "anon secret" in blob.decode() and manifest["totalCounts"]["chat_messages"] == 1
-    )
-    payload = history_archive.decode_archive(blob)
-    assert backup.validate_blob(blob)["valid"]
-    with pytest.raises(ValueError, match="MISSING_PARTS"):
-        history_archive.decode_archive(parts[0]["path"].read_bytes())
+        msg = await s.scalar(select(db.ChatMessage))
+        msg.media_file_id = "FILE-CHAT-1"
+        msg.media_size = 4096
+        msg.mime = "image/jpeg"
+        msg.flagged = True
+        msg.flag_reason = "url"
+        amsg = await s.scalar(select(db.AnonMessage))
+        amsg.media_file_id = "FILE-ANON-1"
+        amsg.is_reply = True
+    monkeypatch.setattr(readable_archive, "PART_BYTES", 600)
     async with db.session_scope() as s:
-        await s.execute(delete(db.ChatMessage))
-        await s.execute(delete(db.AnonMessage))
-        stats = await history_archive.merge_archive(s, payload)
-        assert stats["rows"] == 2
-    async with db.session_scope() as s:
-        assert (await history_archive.merge_archive(s, payload))["rows"] == 0
-        assert await s.scalar(select(func.count(db.ChatMessage.id))) == 1
-        assert (await s.get(db.User, a.id)).coin_balance == 0
+        parts, manifest = await readable_archive.export_parts(s, tmp_path)
+    assert len(parts) > 1, "bounded PART_BYTES must split the archive"
+    assert manifest["parts"] == len(parts)
+    assert manifest["messages"] == 2 and manifest["restorable"] is False
+    assert manifest["counts"]["chat"] == 1 and manifest["counts"]["anon_thread"] == 1
+    raw = b""
+    for p in parts:
+        raw += _gzip.decompress(p["path"].read_bytes())
+    text = raw.decode("utf-8")
+    # XSS payload is escaped both in HTML and in the inert JSON record.
+    assert "<script>alert(1)" not in text
+    assert "&lt;script&gt;" in text and "\\u003cscript" in text
+    rows = _read_rows(_gzip.compress(raw))
+    tables = {}
+    for item in rows:
+        if item["kind"] == "history-row":
+            tables.setdefault(item["value"]["table"], []).append(item["value"]["row"])
+    chat = tables["chat"][0]
+    assert chat["participants"][0]["displayName"] == "Test"
+    assert chat["participants"][0]["publicId"] and chat["participants"][0]["platform"]
+    assert chat["participants"][0]["ageGroup"] and chat["participants"][0]["gender"]
+    assert {"kind", "status", "messageCount", "hasReport", "startedAt"} <= set(chat)
+    m = tables["chat_message"][0]
+    assert m["senderName"] == "Test" and m["type"] == "text" and m["sentAt"]
+    assert m["flagged"] is True and m["flagReason"] == "url"
+    assert m["mediaMeta"] == {"fileId": "FILE-CHAT-1", "platform": "telegram",
+                              "fileSizeKb": 4, "mimeType": "image/jpeg"}
+    assert "mediaUrl" not in m["mediaMeta"], "session-bound URL must be omitted"
+    thread = tables["anon_thread"][0]
+    assert thread["owner"]["name"] and thread["sender"]["name"]
+    am = tables["anon_message"][0]
+    assert am["text"] == "anon secret" and am["sender"]["publicId"]
+    assert am["recipient"]["platform"] == "telegram"
+    assert am["isReply"] is True and am["mediaMeta"] == {"fileId": "FILE-ANON-1",
+                                                         "platform": "telegram"}
+    assert "mediaUrl" not in am["mediaMeta"]
+    # the archive is NOT restorable — validation says so clearly.
+    blob = b"".join(p["path"].read_bytes() for p in parts[:1])
+    v = backup.validate_blob(blob)
+    assert v["valid"] is False and v["encrypted"] is False
+    assert any("قابل بازیابی نیست" in w for w in v["warnings"])
+    with pytest.raises(ValueError, match="READABLE_NOT_RESTORABLE"):
+        backup._load_payload(blob, "")
 
 
-async def test_operational_backup_omits_content_and_preserves_existing_history(
-    adapters,
-):
+async def test_daily_backup_carries_messages_while_small(adapters):
     a, b, cid = await history_fixture()
     async with db.session_scope() as s:
         _, blob = await backup.create_backup(s, "manual")
-    payload, _ = backup._load_payload(blob, settings.backup_password)
+    payload, encrypted = backup._load_payload(blob, settings.backup_password)
+    assert encrypted is True
+    assert payload["manifest"]["scope"] == "full"
+    assert {"chat_messages", "anon_messages"} <= payload["data"].keys()
+    assert payload["data"]["chat_messages"][0]["text"].startswith("<script>")
+    assert payload["data"]["anon_messages"][0]["text"] == "anon secret"
+    assert payload["data"]["anon_threads"][0]["last_text"] == "anon secret"
+
+
+async def test_backup_job_stays_single_encrypted_document_below_threshold(adapters):
+    tg, _ = adapters
+    await history_fixture()
+    rec = await backup.run_backup_job(tg, "manual", created_by="test")
+    docs = [c for c in tg.calls if c[0] == "sendDocument"]
+    assert len(docs) == 1
+    assert docs[0][2]["document"][0] == rec.filename
+    assert rec.filename.endswith(".json.gz.enc")
+    assert rec.delivery_status == "delivered" and rec.schema_version == "1.0.0"
+    payload, _ = backup._load_payload(
+        tg.files[rec.parts[0]["file_id"]], settings.backup_password)
+    assert payload["manifest"]["scope"] == "full"
+    assert "chat_messages" in payload["data"]
+
+
+async def test_threshold_sends_readable_archive_and_operational_restorable_backup(
+    adapters, monkeypatch
+):
+    import gzip as _gzip
+    from sqlalchemy import delete as _delete
+    tg, _ = adapters
+    a, b, cid = await history_fixture()
+    # Force the compressed-size threshold to trip on small data.
+    monkeypatch.setattr(settings, "backup_history_compressed_max_bytes", 64)
+    rec = await backup.run_backup_job(tg, "manual", created_by="test")
+    docs = [c for c in tg.calls if c[0] == "sendDocument"]
+    assert len(docs) == 2, "one encrypted backup + one readable archive document"
+    enc_name = docs[0][2]["document"][0]
+    readable_name = docs[1][2]["document"][0]
+    assert enc_name.endswith(".json.gz.enc") and enc_name == rec.filename
+    assert readable_name.endswith(".html.gz")
+    assert "بدون رمز" in docs[1][1]["caption"] and "قابل بازیابی نیست" in docs[1][1]["caption"]
+    # encrypted backup is operational (no message bodies) and still restorable
+    enc_blob = tg.files[rec.parts[0]["file_id"]]
+    payload, _ = backup._load_payload(enc_blob, settings.backup_password)
     assert payload["manifest"]["scope"] == "operational"
     assert not {"chat_messages", "anon_messages"} & payload["data"].keys()
     assert payload["data"]["anon_threads"][0]["last_text"] is None
+    assert backup.validate_blob(enc_blob, password=settings.backup_password)["valid"]
+    # readable archive carries the messages and is recorded as archived
+    readable_rec = None
     async with db.session_scope() as s:
-        await backup._restore_into(s, payload)
+        rows = list(await s.scalars(select(db.BackupRecord)))
+        readable_rec = [r for r in rows if r.schema_version == "readable-v1"][0]
+    assert readable_rec.status == "archived"
+    assert readable_rec.delivery_status == "delivered"
+    assert readable_rec.filename == readable_name
+    assert readable_rec.trigger == "readable_manual"
+    assert readable_rec.parts and readable_rec.parts[0]["file_id"]
+    html_text = _gzip.decompress(tg.files[readable_rec.parts[0]["file_id"]]).decode()
+    assert "anon secret" in html_text and "&lt;script&gt;" in html_text
+    # the readable archive is rejected from restore (server-history path)
+    with pytest.raises(ValueError, match="READABLE_NOT_RESTORABLE"):
+        await backup.fetch_record_blob(tg, readable_rec)
+    # restore of the encrypted operational backup keeps the (newer) messages
     async with db.session_scope() as s:
-        assert await s.scalar(select(func.count(db.ChatMessage.id))) == 1
-        assert await s.scalar(select(func.count(db.AnonMessage.id))) == 1
-        assert (await s.scalar(select(db.AnonThread))).last_text == "anon secret"
+        await s.execute(_delete(db.ChatMessage))
+        await s.execute(_delete(db.AnonMessage))
+    result = await backup.execute_restore(enc_blob, settings.backup_password)
+    assert result["status"] == "succeeded", result
+    async with db.session_scope() as s:
+        assert await s.scalar(select(func.count(db.ChatMessage.id))) == 0
+        assert (await s.get(db.User, a.id)) is not None
 
 
-async def test_history_delivery_caption_watermarks_and_failed_retry(
-    adapters, monkeypatch
-):
+async def test_expanded_threshold_also_triggers_split(adapters, monkeypatch):
     tg, _ = adapters
     await history_fixture()
-    assert await history_archive.run_job(tg, full=True, force=True)
-    calls = [c for c in tg.calls if c[0] == "sendDocument"]
-    assert calls and calls[-1][2]["document"][0].endswith(".html")
-    assert "2 پیام" in calls[-1][1]["caption"]
-    async with db.session_scope() as s:
-        cfg = await service.get_setting(s, "history_backup")
-        original = dict(cfg["watermarks"])
-        rec = await s.scalar(
-            select(db.BackupRecord).where(
-                db.BackupRecord.schema_version == "history-html-v1"
-            )
-        )
-    downloaded = await backup.fetch_record_blob(tg, rec)
-    assert backup.validate_blob(downloaded)["valid"]
-
-    # Failed delivery does not claim success or move the recovery cursor.
-    async def fail(*args, **kwargs):
-        raise RuntimeError("offline")
-
-    monkeypatch.setattr(tg, "call", fail)
-    assert not await history_archive.run_job(tg, full=False, force=True)
-    async with db.session_scope() as s:
-        cfg = await service.get_setting(s, "history_backup")
-        assert cfg["watermarks"] == original and cfg["lastError"] == "offline"
-    assert not RUNTIME.get("history_backup_in_progress")
+    monkeypatch.setattr(settings, "backup_history_expanded_max_bytes", 512)
+    monkeypatch.setattr(settings, "backup_history_compressed_max_bytes", 64 * 1024 * 1024)
+    rec = await backup.run_backup_job(tg, "manual", created_by="test")
+    docs = [c for c in tg.calls if c[0] == "sendDocument"]
+    assert len(docs) == 2
+    assert docs[1][2]["document"][0].endswith(".html.gz")
+    payload, _ = backup._load_payload(
+        tg.files[rec.parts[0]["file_id"]], settings.backup_password)
+    assert payload["manifest"]["scope"] == "operational"
 
 
-async def test_html_recovery_through_owner_upload_flow(adapters, tmp_path):
+async def test_readable_delivery_failure_is_reported_and_not_restorable(adapters, monkeypatch):
+    from app.platform import PlatformError
+    tg, _ = adapters
     await history_fixture()
+    monkeypatch.setattr(settings, "backup_history_compressed_max_bytes", 64)
+    real_call = tg.call
+    state = {"fail_readable": False}
+
+    async def flaky(method, payload=None, files=None):
+        if (method == "sendDocument" and files and "document" in files
+                and str(files["document"][0]).endswith(".html.gz")):
+            state["fail_readable"] = True
+            raise PlatformError("sendDocument", 500, "down")
+        return await real_call(method, payload, files)
+
+    monkeypatch.setattr(tg, "call", flaky)
+    rec = await backup.run_backup_job(tg, "manual", created_by="test")
+    assert state["fail_readable"] is True
+    assert rec.delivery_status == "delivered"  # the encrypted backup arrived
+    assert getattr(rec, "readable_failed", False) is True
+    assert "آرشیو خوانای تاریخچه" in (rec.error_message or "")
     async with db.session_scope() as s:
-        parts, _ = await history_archive.export_parts(s, tmp_path)
-    async with db.session_scope() as s:
-        await s.execute(delete(db.ChatMessage))
-        await s.execute(delete(db.AnonMessage))
-    async with client() as c:
-        me = await c.get("/api/admin/v1/auth/me")
-        headers = {"X-CSRF-Token": me.headers["x-csrf-token"]}
-        files = [
-            ("file", (p["path"].name, p["path"].read_bytes(), "text/html"))
-            for p in parts
-        ]
-        result = await c.post(
-            "/api/admin/v1/backups/restore/validate-file", files=files, headers=headers
-        )
-        assert result.status_code == 200, result.text
-        assert result.json()["valid"] and not result.json()["encrypted"]
-        result = await c.post(
-            "/api/admin/v1/backups/restore/execute",
-            json={
-                "uploadId": result.json()["uploadId"],
-                "confirmationPhrase": "RESTORE HAMCHAT DB",
-                "password": "OwnerPassword123!",
-            },
-            headers=headers,
-        )
-        assert result.status_code == 200, result.text
-        assert result.json()["status"] == "succeeded", result.text
-    async with db.session_scope() as s:
-        assert await s.scalar(select(func.count(db.ChatMessage.id))) == 1
-        assert await s.scalar(select(func.count(db.AnonMessage.id))) == 1
+        rows = list(await s.scalars(select(db.BackupRecord)))
+        readable_rec = [r for r in rows if r.schema_version == "readable-v1"][0]
+        assert readable_rec.status == "failed" and readable_rec.delivery_status == "failed"
+        from app.db import AdminNotification
+        notes = list(await s.scalars(select(AdminNotification)))
+        assert any("آرشیو خوانای تاریخچه" in n.title for n in notes)
 
 
-async def test_light_restore_conflict_rolls_back_without_erasing_newer_messages(
-    adapters,
-):
+async def test_restore_conflict_with_operational_backup_rolls_back(adapters):
     a, b, cid = await history_fixture()
     async with db.session_scope() as s:
-        _, blob = await backup.create_backup(s, "manual")
+        _, blob = await backup.create_backup(s, "manual", include_history=False)
     new_cid = await make_chat(a, b, text="newer chat not in operational snapshot")
     result = await backup.execute_restore(blob, settings.backup_password)
     assert result["status"] == "rolled_back"
     async with db.session_scope() as s:
         assert await s.get(db.Chat, new_cid)
         assert await s.scalar(select(func.count(db.ChatMessage.id))) == 2
-
-
-async def test_schedule_ten_day_full_and_daily_incremental(adapters, monkeypatch):
-    tg, _ = adapters
-    await history_fixture()
-    assert await history_archive.run_job(tg, force=True)
-    count = len(tg.calls)
-    assert await history_archive.run_job(tg)  # no duplicate same-day run
-    assert len(tg.calls) == count
-    async with db.session_scope() as s:
-        cfg = await service.get_setting(s, "history_backup")
-        cfg["lastFullAt"] = (db.utcnow() - timedelta(days=11)).isoformat()
-        await service.set_setting(s, "history_backup", cfg)
-    assert await history_archive.run_job(tg)
-    assert len(tg.calls) > count
-    assert "کامل" in tg.calls[-1][1]["caption"]
-
-
-async def test_history_dependency_profiles_never_restore_money_or_privileges(
-    adapters, tmp_path
-):
-    await history_fixture()
-    async with db.session_scope() as s:
-        parts, _ = await history_archive.export_parts(s, tmp_path)
-    payload = history_archive.decode_archive(
-        b"".join(p["path"].read_bytes() for p in parts)
-    )
-    assert all("coin_balance" not in r for r in payload["data"]["users"])
-    # Even an owner-supplied HTML file cannot smuggle balances through the
-    # history importer. The operational restore is the ONLY wallet restore.
-    for row in payload["data"]["users"]:
-        row.update(coin_balance=999999, status="active", state={"step": "admin"})
-    async with db.session_scope() as s:
-        for name in reversed(history_archive.TABLES):
-            await s.execute(delete(db.Base.metadata.tables[name]))
-        await history_archive.merge_archive(s, payload)
-    async with db.session_scope() as s:
-        users = list(await s.scalars(select(db.User)))
-        assert len(users) == 2
-        assert all(
-            u.coin_balance == 0 and u.status == "deleted" and u.state is None
-            for u in users
-        )
-        assert await s.scalar(select(func.count(db.ChatMessage.id))) == 1
 
 
 async def test_shutdown_checkpoint_is_production_best_effort_and_respects_toggle(
@@ -354,15 +382,10 @@ async def test_shutdown_checkpoint_is_production_best_effort_and_respects_toggle
         calls.append("primary")
         raise RuntimeError("network unavailable")
 
-    async def history(*args, **kwargs):
-        calls.append("history")
-        return True
-
     monkeypatch.setenv("RAILWAY_ENVIRONMENT", "production")
     monkeypatch.setattr(backup, "run_backup_job", primary)
-    monkeypatch.setattr(history_archive, "run_job", history)
     await main.shutdown_backup()
-    assert calls == ["primary", "history"]
+    assert calls == ["primary"]
     async with db.session_scope() as s:
         await service.set_setting(s, "backup", {"autoBackupEnabled": False})
     calls.clear()
@@ -370,28 +393,16 @@ async def test_shutdown_checkpoint_is_production_best_effort_and_respects_toggle
     assert calls == []
 
 
-async def test_history_scheduler_does_not_block_match_ticks_or_spawn_duplicates(
-    adapters, monkeypatch
-):
-    import asyncio
-    from app import main
-
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    calls = []
-
-    async def slow_archive(bot):
-        calls.append(True)
-        entered.set()
-        await release.wait()
-
-    monkeypatch.setattr(history_archive, "maybe_archive", slow_archive)
-    RUNTIME.pop("history_scheduler_task", None)
-    try:
-        await asyncio.wait_for(main.maybe_history_backup(), timeout=0.5)
-        await entered.wait()
-        await main.maybe_history_backup()
-        assert len(calls) == 1
-    finally:
-        release.set()
-        await RUNTIME.pop("history_scheduler_task")
+def test_fallback_thresholds_never_undercut_restore_budget():
+    """Option A invariant: a full backup that is still under the history
+    thresholds must also be accepted by restore. The fallback may only engage
+    when the full backup would no longer be restorable anyway."""
+    from app.config import Settings
+    s = Settings(_env_file=None)
+    assert s.backup_history_expanded_max_bytes <= s.restore_expanded_max_bytes
+    assert s.backup_history_compressed_max_bytes < s.backup_max_bytes <= s.restore_max_bytes
+    # the expanded fallback must not be LOWER than the 1.5x-compressed budget
+    # headroom the synthetic benchmark needs (~73k messages at 32 MiB)
+    assert s.backup_history_expanded_max_bytes >= 32 * 1024 * 1024
+    # a 60 MiB backup in 18 MiB parts stays inside the 8-part restore limit
+    assert -(-s.backup_history_compressed_max_bytes // (18 * 1024 * 1024)) <= 8

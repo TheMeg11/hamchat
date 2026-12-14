@@ -7,7 +7,7 @@ This revision makes **no numerical Railway savings claim**. No live billing comp
 - Matching reads bounded FIFO batches (500 candidates / up to 20 pairs), uses SQL/batched lookups and indexes. Payment/webhook receipts are durable and retries bounded.
 - Config/moderation caches invalidate after local commits. Only a single process is supported; do not trade away consistency by adding replicas without shared invalidation.
 - Broadcasts count in SQL and traverse 25-target keyset batches with a durable cursor; no entire-user-table materialization for campaign creation.
-- Backups spool rows and bound archive sizes, but JSON validation and authenticated encryption still require bounded in-memory buffers. Plan headroom for simultaneous worker/network operations.
+- Backups spool rows and bound archive sizes, but JSON validation and authenticated encryption still require bounded in-memory buffers. Plan headroom for simultaneous worker/network operations. Normal daily backups are a single full encrypted file; only when the history crosses the compressed/expanded thresholds is a second readable `.html.gz` archive streamed to temp files and sent, doubling upload/download work for that run.
 - Frontend assets are built once, locally font-hosted, precompressed and content-versioned. Python deployment needs no Node runtime or separate frontend service.
 - Monitoring reports actual process/cgroup measurements and available PostgreSQL data. CPU is process consumption (may exceed 100% on multiple cores); RAM is process RSS, not the entire Railway service charge. History is bounded to 288 samples and resets on restart. Unknown billing/egress/storage/30-day availability stays unknown.
 

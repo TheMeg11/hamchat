@@ -1,8 +1,8 @@
-# Economic observability and independent history archives (2026-12-14)
+# Economic observability and backup archives (2026-12-14)
 
 ## Owner economic health
 
-Open **سلامت اقتصادی ربات** (`/economy-health`) as the web owner. This is separate from the existing economic configuration and cash-finance reports. Server-side owner checks protect the report, complete CSV export and history-backup controls, regardless of menu visibility or preview role.
+Open **سلامت اقتصادی ربات** (`/economy-health`) as the web owner. This is separate from the existing economic configuration and cash-finance reports. Server-side owner checks protect the report and complete CSV export, regardless of menu visibility or preview role.
 
 - Filters: inclusive UTC dates, platform, transaction type and internal user ID; a paginated ledger and a streaming CSV of **all** matching entries.
 - Totals and feature/type breakdowns aggregate the entire filtered dataset, not the current ledger page. Signed movements include gifts/transfers/refunds: do not label every credit “minting” or every debit “burning”.
@@ -24,40 +24,36 @@ Owners retain full access, other authorized roles still see reported conversatio
 
 ## Backup layout and schedule
 
-1. **Operational backup:** existing daily Tehran schedule (03:00 by default), AES-encrypted `.json.gz.enc`. New `scope=operational` archives omit `chat_messages`, `anon_messages` and the `anon_threads.last_text` duplicate. Small conversation/thread **metadata** remains to maintain foreign keys for reports, games, reconnects and administrative records. Other business records, including moderation evidence, are intentionally retained.
-2. **Full history:** first automatic run and every 10 days after the last successfully delivered full export, unencrypted `.html` parts. Includes all **currently retained** chats, anonymous threads, messages/replies, media metadata/file IDs, and minimal identity dependencies. Already purged content and actual media bytes are not recoverable from this archive.
-3. **Daily history changes:** on intermediate days, new messages plus a 48-hour overlap to cover recently committed concurrent work and changes to read status; metadata/dependency rows accompany the export. Duplicate rows across archives are expected and safely skipped on recovery. The full 10-day export provides a new base. Keep the base plus subsequent incremental archives.
-4. **Graceful-shutdown checkpoint:** in production, after workers drain and before adapters/DB close, try a small operational backup (10-second budget), then a history change archive (10 seconds). This respects the automatic-backup toggle. It cannot run on SIGKILL, OOM, network loss, or a Railway termination grace period shorter than cleanup. Configure **at least 30 seconds** of platform shutdown grace (more if draining slow workers). This code cannot change the hosting account's termination policy.
+There is **one daily backup job** (03:00 Asia/Tehran by default, plus manual runs). It is always a single encrypted `.json.gz.enc` document delivered in at most **18 MiB** parts to `BACKUP_OWNER_TELEGRAM_ID`, recorded as a restorable backup.
 
-The first history export is attempted **before automatic history retention**, so an upgrade cannot purge old records before the first archive. Automatic retention pauses if archival is disabled/unavailable or successful delivery is over 24 hours old. Monitor disk and alerts if a delivery outage persists. Explicit account-deletion/privacy operations are not overridden. Pausing automatic backup pauses scheduled exports; owner-requested manual exports remain available.
+1. **Normal case (below both thresholds).** The daily encrypted backup is a **full** snapshot: `scope=full`, including `chat_messages`, `anon_messages` and `anon_threads.last_text`. It is therefore the recovery point for both operational data and conversation history. Nothing else is sent.
+2. **Threshold reached.** Just before/during the export, the expanded JSON size or the compressed size is measured against two independent limits:
+   - `BACKUP_HISTORY_EXPANDED_MAX_BYTES` (default **32 MiB** = `RESTORE_EXPANDED_MAX_BYTES`, so every full backup that passes is also restorable; about 73k messages in the synthetic benchmark).
+   - `BACKUP_HISTORY_COMPRESSED_MAX_BYTES` (default **60 MiB**, below `BACKUP_MAX_BYTES` 64 MiB so the fallback engages before the hard size error).
 
-Daily primary success markers advance only on successful delivery. History cursors advance only after **every** file and the final success receipt have been delivered. Retries have a five-minute throttle. An interrupted partial export may appear in Telegram, but does not count as a completed checkpoint. Do not recover from an incomplete set. After a transient failure, the next attempt uses the previous successful cursor.
+   Option A (2026-12-14): the thresholds were previously 17/28 MiB, which forced the latest backup to lose messages much earlier than the restore budget requires. With parts of 18 MiB, a 60 MiB backup is 4 parts and still within the 8-part limit.
 
-### HTML files
+   As soon as either limit is crossed, the encrypted backup is **rebuilt as `scope=operational`** (no message bodies; `anon_threads.last_text` cleared; still schema `1.0.0`, still restorable) and handled by the same validation/encryption/part-splitting pipeline. Operational restore preserves newer history (message tables are staged in-database and reinstated; a conflicting parent aborts and rolls back; `HISTORY_PARENT_CONFLICT`). The full-history bytes are instead written to a **readable archive** (below), delivered to the same owner, and discarded from the server. This keeps the daily encrypted backup small enough to stay within Telegram and restore budgets while history remains recoverable in human-readable form. Once the instance is back under the thresholds the daily backup becomes full again.
 
-- The checked-in super-admin stylesheet is embedded, with the panel's dark colors, RTL cards and native collapsible identity details. Files open offline; no React runtime, CDN, JavaScript, token, or live API is needed.
-- Message text and file IDs are HTML-escaped. Recovery JSON is inert `application/json`, escapes HTML delimiters, and has a restrictive CSP. Never execute an archive's contents as code.
-- Each independently readable part targets 8 MiB. Every caption states the **message count in that file**, ordinary/anonymous counts, parent-record counts, byte size, part number and SHA-256. A final Telegram receipt identifies a fully delivered archive.
-- Each part has its own SHA-256; the backup record's history checksum is SHA-256 of the ordered concatenation of **part hex digests**. Fetch-from-history checks individual digests plus this aggregate before validation. Uploaded files have structural/count validation, not an independent proof of authenticity.
-- No encryption, at the owner's explicit request. Normal bot DMs are **not end-to-end encrypted**. Protect the Telegram account/devices and offline copies. Hashes are integrity checks, not signatures. Files delivered to Telegram are not automatically deleted by DB retention.
+### The readable `.html.gz` archive
 
-## Recovery
+- **Not a database backup.** A human-readable, offline, per-chat HTML document compressed as gzip (`hamchat_history_<archiveId>.html.gz`, or `hamchat_history_<archiveId>.partNNofMM.html.gz` when it exceeds 18 MiB). It is stored under the same restricted Telegram delivery and recorded as a backup record with schema `readable-v1`, trigger `readable_<trigger>` and status `archived` (never `delivered`/`restorable`). Full detail per row is in the JSON `<script type="application/json" class="history-row">` blocks; the HTML cards are the readable view.
+- **Every currently retained record is included:** chats and their messages (text, media metadata, flags, report reference, timestamps, participant identities/platforms/age group), anonymous threads and messages (sender/recipient identity, text/media type, status, legacy snapshot). Actual media bytes and `mediaUrl` are not included; already-purged content cannot be recovered.
+- **The readable archive is NOT restorable.** `validate_blob` rejects it with an explicit warning; `fetch_record_blob` and the restore pipeline refuse `schema_version` `readable-v1` (and legacy `history-html-v1`) with `READABLE_NOT_RESTORABLE`. Only the encrypted `scope` backup (schema `1.0.0`) is accepted by upload, server-history fetch, or bot forward restore. `execute_restore` requires schema `"1.0.0"`.
+- **Delivery failure is surfaced, not silently dropped.** If the readable archive cannot be delivered, its `BackupRecord` is stored as `failed` and the owner receives a critical notification; the operational backup is still the restorable daily recovery point.
+- **Hashes:** each part carries its own SHA-256; the readable record's checksum is SHA-256 of the ordered concatenation of part digests. Hashes are integrity checks, not signatures. Normal bot DMs are not end-to-end encrypted; protect the Telegram account and offline copies. Telegram copies are not deleted by DB retention.
 
-Use the existing owner-only backup validation/restore workflow. It accepts the primary encrypted file or **all HTML parts from one archive**; files can be selected together. Do not mix archives. HTML parts can be concatenated in any order for validation; metadata table order is imposed on import. The default web upload budget is 8 files and 64 MiB combined, and the parser honors `RESTORE_MAX_BYTES`; oversized sets fail explicitly rather than truncate. For larger exports, plan an isolated recovery with sufficient configured budgets and staged imports; never increase budgets blindly on a small production instance.
+### Graceful-shutdown checkpoint
 
-Recommended order on an empty recovery database:
-1. Restore the latest operational archive.
-2. Import every part of the latest full HTML history archive.
-3. Import later incremental archives in chronological order.
-4. Validate record counts, wallet reconciliation, bot delivery and scheduler state before reopening production.
-
-HTML import is non-destructive and idempotent for existing records. It never restores balances, privileges or settings. Missing users (for example registered between the two snapshots) are **inactive historical placeholders with zero balance**, not reconstructed operational accounts; existing users are never overwritten. Missing chats are marked ended, anonymous threads blocked, and stale live-balance pointers cleared. Identity/content conflicts or missing parents abort the transaction. PostgreSQL sequences are resynchronized after inserts.
-
-Restoring a new operational archive into a nonempty DB stages existing message tables **inside the database**, restores operational data, then reinstates the messages. If an older snapshot is missing/reassigns a parent or participant, recovery **rolls back** rather than erasing/misattributing newer history. Use a compatible newer operational snapshot or a separate empty recovery database. Old full archives keep their original replacement semantics. The emergency rollback snapshot before an explicit restore intentionally remains a **full encrypted snapshot**, not a lightweight daily backup.
+In production, after workers drain and before adapters/DB close, a best-effort single operational backup runs with a **25-second budget**. It respects the automatic-backup toggle, runs one backup (no separate history archive), and cannot run on SIGKILL, OOM, network loss, or a Railway termination grace shorter than cleanup. Configure **at least 30 seconds** of platform shutdown grace. Daily success markers advance only on successful delivery; retries are throttled for five minutes.
 
 ### Recovery-point expectations
 
-Daily exports normally reduce the history exposure window from 10 days to approximately **one day**; the shutdown checkpoint can reduce it further for planned restarts. Neither schedule is a zero-loss guarantee. Application/Telegram sends and SQL commits are not atomic. For protection against sudden database loss (for **both** operational data and messages), enable and regularly test provider-managed PostgreSQL backups/PITR or an independent WAL archive where available. These require hosting/storage configuration and are not enabled by this PR.
+Daily backups reduce the history exposure window to approximately **one day**; the shutdown checkpoint can reduce it further for planned restarts. Neither schedule is a zero-loss guarantee. Application/Telegram sends and SQL commits are not atomic. For protection against sudden database loss (for **both** operational data and messages), enable and regularly test provider-managed PostgreSQL backups/PITR or an independent WAL archive where available.
+
+## Recovery
+
+Use the owner-only backup validation/restore workflow on the encrypted `.json.gz.enc` document (concatenate multipart pieces in order, or upload them together; the default web budget is limited — see [BACKUP_RESTORE.md](BACKUP_RESTORE.md)). The readable `.html.gz` archive may be **uploaded only to inspect/validate its type**; it cannot restore data. Restoring a new operational archive into a nonempty DB stages existing message tables inside the database, restores operational data, then reinstates the messages. If an older snapshot is missing/reassigns a parent or participant, recovery **rolls back** rather than erasing or misattributing newer history. The pre-restore emergency rollback snapshot remains a **full encrypted snapshot**.
 
 ## Verification
 

@@ -1,5 +1,12 @@
 """Bounded encrypted logical backups, authenticated validation and atomic restore.
 Legacy plain gzip archives can be imported by an authenticated owner.
+
+The daily encrypted backup normally carries message history as well. When it
+reaches its restore budget (compressed archive ~60 MiB or expanded JSON
+32 MiB) the encrypted backup switches to ``scope="operational"`` and the
+chats / anonymous messages are written to one readable ``.html.gz`` archive
+(app/readable_archive.py) that is sent to the owner for archiving instead.
+That readable archive is never restorable.
 """
 from __future__ import annotations
 
@@ -8,6 +15,7 @@ import gzip
 import json
 import logging
 import secrets
+import tempfile
 from datetime import timedelta
 from typing import Any, Optional
 
@@ -30,11 +38,23 @@ HISTORY_CONTENT_TABLES = {"chat_messages", "anon_messages"}
 MODEL_BY_TABLE = {t.name: t for t in db.Base.metadata.sorted_tables}
 
 
-async def _export(session, compressed=False, *, include_history=True) -> bytes:
+class HistoryThresholdExceeded(Exception):
+    """The full export approached its history size budget.
+
+    Raised only when the exporter asked for the history guard; the caller
+    then builds an operational backup and one readable history archive.
+    """
+
+
+async def _export(session, compressed=False, *, include_history=True,
+                  history_guard=False) -> bytes:
     """Stream rows to a bounded spool, no all-table Python object graph.
 
     Gzip output is generated incrementally; AES-GCM is bounded by backup_max_bytes.
     Export fails explicitly rather than OOMing or silently omitting any rows.
+    With ``history_guard`` the export aborts (HistoryThresholdExceeded) as soon
+    as the compressed archive or expanded JSON approaches the configured
+    history thresholds — whichever comes first.
     """
     import tempfile
     def encode(value):
@@ -51,36 +71,63 @@ async def _export(session, compressed=False, *, include_history=True) -> bytes:
     with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as spool:
         stream = gzip.GzipFile(fileobj=spool, mode="wb", compresslevel=6) if compressed else spool
         expanded = 0
+        last_compressed_check = 0
         def write(chunk):
-            nonlocal expanded
+            nonlocal expanded, last_compressed_check
             expanded += len(chunk)
+            if history_guard and expanded > settings.backup_history_expanded_max_bytes:
+                raise HistoryThresholdExceeded(f"expanded={expanded}")
             if expanded > settings.restore_expanded_max_bytes:
                 raise ValueError("BACKUP_EXPANDED_LIMIT")
             stream.write(chunk)
             if spool.tell() > settings.backup_max_bytes:
                 raise ValueError("BACKUP_SIZE_LIMIT")
-        write(b'{"manifest":' + encode(manifest) + b',"data":{')
-        for ti, name in enumerate(tables):
-            write((b"," if ti else b"") + encode(name) + b":[")
-            result = await session.stream(select(MODEL_BY_TABLE[name]).execution_options(yield_per=250))
-            first = True
-            try:
-                async for rows in result.mappings().partitions(250):
-                    # Only one batch of rows is live at once.
-                    for row in rows:
-                        data = dict(row)
-                        if not include_history and name == "anon_threads":
-                            data["last_text"] = None
-                        write((b"" if first else b",") + encode(data))
-                        first = False
-            finally:
-                await result.close()
-            write(b"]")
-        write(b"}}")
+            # Gzip buffers compressed output; flush every ~512 KiB of JSON so
+            # the compressed budget is measured on real bytes (flushing on
+            # every row would hurt compression).
+            if (history_guard and compressed
+                    and expanded - last_compressed_check > 512 * 1024):
+                last_compressed_check = expanded
+                stream.flush()
+                if spool.tell() > settings.backup_history_compressed_max_bytes:
+                    raise HistoryThresholdExceeded(
+                        f"expanded={expanded} compressed={spool.tell()}")
+        try:
+            write(b'{"manifest":' + encode(manifest) + b',"data":{')
+            for ti, name in enumerate(tables):
+                write((b"," if ti else b"") + encode(name) + b":[")
+                result = await session.stream(select(MODEL_BY_TABLE[name]).execution_options(yield_per=250))
+                first = True
+                try:
+                    async for rows in result.mappings().partitions(250):
+                        # Only one batch of rows is live at once.
+                        for row in rows:
+                            data = dict(row)
+                            if not include_history and name == "anon_threads":
+                                data["last_text"] = None
+                            write((b"" if first else b",") + encode(data))
+                            first = False
+                finally:
+                    await result.close()
+                write(b"]")
+            write(b"}}")
+        except BaseException:
+            if compressed and not stream.closed:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            raise
         if compressed:
             stream.close()
         if spool.tell() > settings.backup_max_bytes:
             raise ValueError("BACKUP_SIZE_LIMIT")
+        if history_guard:
+            if expanded > settings.backup_history_expanded_max_bytes:
+                raise HistoryThresholdExceeded(f"expanded={expanded}")
+            if compressed and spool.tell() > settings.backup_history_compressed_max_bytes:
+                raise HistoryThresholdExceeded(
+                    f"expanded={expanded} compressed={spool.tell()}")
         spool.seek(0)
         return spool.read()
 
@@ -249,7 +296,15 @@ async def _restore_into(session, payload: dict) -> dict:
     return {"tables": len(loaded), "rows": sum(loaded.values())}
 
 
-async def create_backup(session, trigger: str, created_by: str = "system", *, include_history: bool | None = None) -> BackupRecord:
+async def _create_backup(session, trigger: str, created_by: str, *,
+                          include_history: bool,
+                          history_guard: bool) -> tuple[BackupRecord, bytes, bool]:
+    """Build the encrypted archive; returns (record, blob, history_included).
+
+    With ``history_guard`` a full export that crosses the history size
+    thresholds is abandoned and rebuilt as an operational backup (no message
+    bodies) — the caller then writes the readable archive.
+    """
     if not settings.backup_password or len(settings.backup_password) < 16:
         raise ValueError("BACKUP_PASSWORD must contain at least 16 characters")
     stamp = utcnow().strftime("%Y%m%d_%H%M%S")
@@ -258,13 +313,44 @@ async def create_backup(session, trigger: str, created_by: str = "system", *, in
         schema_version="1.0.0", created_by=created_by)
     if session.bind.dialect.name == "postgresql" and not session.in_transaction():
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-    if include_history is None:
-        include_history = trigger == "restore_rb"
-    comp = await _export(session, compressed=True, include_history=include_history)
+    included = include_history
+    comp = None
+    if include_history:
+        try:
+            comp = await _export(session, compressed=True, include_history=True,
+                                 history_guard=history_guard)
+        except HistoryThresholdExceeded as exc:
+            if not history_guard:
+                raise
+            log.info("backup history crossed threshold (%s); "
+                     "building operational backup + readable archive", exc)
+            included = False
+            comp = None
+    if comp is None:
+        comp = await _export(session, compressed=True, include_history=False)
     blob, checksum = await asyncio.to_thread(security.encrypt_backup, comp, settings.backup_password)
     rec.encrypted, rec.cipher = True, "AES-256-GCM / scrypt"
     rec.size_bytes, rec.sha256 = len(blob), checksum
     session.add(rec)
+    return rec, blob, included
+
+
+async def create_backup(session, trigger: str, created_by: str = "system", *,
+                        include_history: bool | None = None,
+                        history_guard: bool | None = None) -> tuple[BackupRecord, bytes]:
+    """Encrypted backup; full (with messages) unless ``include_history=False``.
+
+    Default is a full backup with the history threshold guard: if message
+    history does not fit the budget, an operational backup is built instead so
+    the backup ALWAYS succeeds and stays restorable.
+    """
+    if include_history is None:
+        include_history = True
+    if history_guard is None:
+        history_guard = include_history
+    rec, blob, _included = await _create_backup(
+        session, trigger, created_by, include_history=include_history,
+        history_guard=history_guard)
     return rec, blob
 
 
@@ -306,8 +392,54 @@ async def deliver_backup(bot, rec: BackupRecord, blob: bytes, owner_id: int) -> 
         return False
 
 
+async def _backup_with_optional_readable(session, trigger: str, created_by: str,
+                                          directory) -> tuple[BackupRecord, bytes, Optional[tuple]]:
+    """Build the encrypted backup; when message history crosses the size
+    threshold, also export ONE readable archive into ``directory``.
+
+    Returns ``(record, blob, readable)`` where ``readable`` is ``None`` or
+    ``(parts, manifest)`` from app/readable_archive.py. Both files come from
+    the SAME repeatable-read snapshot.
+    """
+    rec, blob, included = await _create_backup(
+        session, trigger, created_by, include_history=True, history_guard=True)
+    readable = None
+    if not included:
+        from . import readable_archive
+        parts, manifest = await readable_archive.export_parts(session, directory)
+        readable = (parts, manifest)
+    return rec, blob, readable
+
+
+async def deliver_readable(bot, parts: list[dict], manifest: dict, owner_id: int,
+                           *, trigger: str, created_by: str = "system"
+                           ) -> tuple[bool, BackupRecord, str]:
+    """Send the readable archive to the owner's PV; record it as archived."""
+    from . import readable_archive
+    from .platform import PlatformError
+    stamp = utcnow().strftime("%Y%m%d_%H%M%S")
+    rec = BackupRecord(
+        id=f"RDA-{stamp}-{secrets.token_hex(3)}",
+        filename=parts[0].get("filename", "hamchat_history.html.gz"),
+        trigger=("readable_" + trigger)[:32], status="archived",
+        encrypted=False, cipher="none",
+        schema_version=readable_archive.SCHEMA_VERSION, created_by=created_by,
+        size_bytes=manifest.get("sizeBytes", 0), sha256=manifest.get("sha256", ""))
+    try:
+        rec.parts = await readable_archive.deliver(bot, owner_id, parts, manifest)
+        rec.delivery_status = "delivered"
+        rec.delivery_target = f"Telegram product bot -> {owner_id}"
+        return True, rec, ""
+    except PlatformError as exc:
+        log.error("readable history archive delivery failed: %s", exc)
+        rec.status = "failed"
+        rec.delivery_status = "failed"
+        rec.error_message = f"delivery failed: {exc}"
+        return False, rec, str(exc)
+
+
 async def run_backup_job(bot, trigger: str, created_by: str = "system") -> Optional[BackupRecord]:
-    if RUNTIME.get("backup_in_progress") or RUNTIME.get("restore_in_progress") or RUNTIME.get("history_backup_in_progress"):
+    if RUNTIME.get("backup_in_progress") or RUNTIME.get("restore_in_progress"):
         return None
     RUNTIME["backup_in_progress"] = True
     lock_conn = None
@@ -319,30 +451,46 @@ async def run_backup_job(bot, trigger: str, created_by: str = "system") -> Optio
                 await lock_conn.close()
                 lock_conn = None
                 return None
-        async with session_scope() as session:
-            result = await create_backup(session, trigger, created_by)
-            if isinstance(result, tuple):
-                rec, blob = result
-            else:
-                return result
-        ok = await deliver_backup(bot, rec, blob, settings.backup_owner_telegram_id)
+        readable_record = None
+        readable_ok, readable_error = True, ""
+        with tempfile.TemporaryDirectory(prefix="hamchat-backup-") as directory:
+            async with session_scope() as session:
+                rec, blob, readable = await _backup_with_optional_readable(
+                    session, trigger, created_by, directory)
+            ok = await deliver_backup(bot, rec, blob, settings.backup_owner_telegram_id)
+            if readable is not None:
+                parts, manifest = readable
+                readable_ok, readable_record, readable_error = await deliver_readable(
+                    bot, parts, manifest, settings.backup_owner_telegram_id,
+                    trigger=trigger, created_by=created_by)
+        if not readable_ok and not rec.error_message:
+            rec.error_message = f"ارسال آرشیو خوانای تاریخچه ناموفق بود: {readable_error}"[:1000]
         async with session_scope() as session:
             rec = await session.merge(rec)
+            if readable_record is not None:
+                session.add(readable_record)
             if not ok:
                 await service.notify(session, "خطای ارسال پشتیبان",
                                      f"پشتیبان {rec.id} ساخته شد اما ارسال ناموفق بود.",
                                      "critical", "/backups")
+            if not readable_ok:
+                await service.notify(session, "خطای ارسال آرشیو خوانای تاریخچه",
+                                     f"آرشیو خوانای گفتگوها ارسال نشد: {readable_error}"[:500],
+                                     "critical", "/backups")
             # retention of backup records (files live in Telegram chat)
             cfg = await service.get_setting(session, "backup")
             cutoff = utcnow() - timedelta(days=cfg.get("retentionDays", 90))
+            keep_ids = [rec.id] + ([readable_record.id] if readable_record else [])
             old = await session.execute(select(BackupRecord).where(
-                BackupRecord.created_at < cutoff, BackupRecord.id != rec.id))
+                BackupRecord.created_at < cutoff, BackupRecord.id.not_in(keep_ids)))
             for r in old.scalars():
                 await session.delete(r)
             today = service.tehran_day()
             if ok:
                 cfg["lastRunDate"] = today
             await service.set_setting(session, "backup", cfg)
+            # Transient marker for the scheduler's owner alert (not persisted).
+            rec.readable_failed = not readable_ok
             return rec
     finally:
         RUNTIME["backup_in_progress"] = False
@@ -357,12 +505,19 @@ async def run_backup_job(bot, trigger: str, created_by: str = "system") -> Optio
 GZIP_MAGIC = b"\x1f\x8b"
 
 
+def _looks_like_html(raw: bytes) -> bool:
+    return raw.lstrip()[:32].lower().startswith(b"<!doctype html>")
+
+
 def _decode_json(comp):
     import io
     with gzip.GzipFile(fileobj=io.BytesIO(comp)) as gz:
         raw = gz.read(settings.restore_expanded_max_bytes + 1)
     if len(raw) > settings.restore_expanded_max_bytes:
         raise ValueError("EXPANDED_SIZE_LIMIT")
+    if _looks_like_html(raw):
+        # A readable history archive (.html.gz) is archive-only by design.
+        raise ValueError("READABLE_NOT_RESTORABLE")
     payload = json.loads(raw)
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
         raise ValueError("BAD_MANIFEST")
@@ -372,12 +527,12 @@ def _decode_json(comp):
 def _load_payload(blob: bytes, password: str) -> tuple[dict, bool]:
     """Auto-detect the archive format and return (payload, encrypted).
 
-    Raises ValueError with a user-safe message on any failure."""
+    Raises ValueError with a user-safe message on any failure.
+    """
     if len(blob) > settings.restore_max_bytes:
         raise ValueError("ARCHIVE_SIZE_LIMIT")
-    if blob.lstrip().startswith(b"<!doctype html>"):
-        from .history_archive import decode_archive
-        return decode_archive(blob), False
+    if _looks_like_html(blob):
+        raise ValueError("READABLE_NOT_RESTORABLE")
     if blob[:5] == security.BACKUP_MAGIC:
         if not password:
             raise ValueError("ENCRYPTED_NO_PASSWORD")
@@ -415,22 +570,28 @@ def validate_blob(blob: bytes, expected_sha256: str = "", password: str = "") ->
     try:
         payload, _ = _load_payload(blob, password)
     except ValueError as exc:
-        result["warnings"].append(f"باز کردن آرشیو ناموفق بود: {exc}")
+        code = str(exc).split(":")[0]
+        if code == "READABLE_NOT_RESTORABLE":
+            result["warnings"].append(
+                "این فایل آرشیو خوانای تاریخچه (HTML) است و قابل بازیابی نیست؛ بازیابی پایگاه\u200cداده "
+                "فقط از فایل پشتیبان رمزنگاری\u200cشده (.json.gz.enc) انجام می\u200cشود.")
+        else:
+            result["warnings"].append(f"باز کردن آرشیو ناموفق بود: {exc}")
         return result
     except Exception:
         result["warnings"].append("محتوای آرشیو معتبر نیست.")
         return result
     manifest = payload.get("manifest", {})
-    from .history_archive import FORMAT as HISTORY_FORMAT
-    if manifest.get("format") not in ("kanar-db-backup", HISTORY_FORMAT):
+    if manifest.get("format") != "kanar-db-backup":
         result["warnings"].append("فرمت آرشیو ناشناخته است.")
         return result
     if manifest.get("scope") == "operational":
-        result["warnings"].append("این بکاپ فاقد محتوای پیام‌هاست؛ آرشیو HTML تاریخچه جداگانه بازیابی می‌شود. تاریخچه موجود حفظ می‌شود؛ تعارض والدها باعث لغو کامل بازیابی خواهد شد.")
+        result["warnings"].append(
+            "این بکاپ عملیاتی فاقد محتوای پیام\u200cهاست (حجم تاریخچه از سقف گذشته و پیام\u200cها در "
+            "آرشیو خوانای HTML ارسال شده\u200cاند). تاریخچه موجود در پایگاه\u200cداده حفظ می\u200cشود؛ "
+            "تعارض والدها باعث لغو کامل بازیابی خواهد شد.")
     result["schemaVersion"] = str(manifest.get("schema_version", "?"))
-    result["compatible"] = result["schemaVersion"] in (result["currentSchemaVersion"], "history-html-v1")
-    if manifest.get("format") == HISTORY_FORMAT:
-        result["warnings"].append("آرشیو HTML: فقط تاریخچه‌های مفقود اضافه می‌شوند؛ کیف پول و تنظیمات تغییر نمی‌کنند. کاربران مفقود فقط به شکل پروفایل تاریخی غیرفعال با موجودی صفر ساخته می‌شوند. ابتدا بکاپ عملیاتی را بازیابی کنید.")
+    result["compatible"] = result["schemaVersion"] == result["currentSchemaVersion"]
     if not result["compatible"]:
         result["warnings"].append("نسخه اسکیمای آرشیو با نسخه فعلی متفاوت است.")
     result["valid"] = result["compatible"] and result["checksumMatch"] is not False
@@ -440,7 +601,7 @@ def validate_blob(blob: bytes, expected_sha256: str = "", password: str = "") ->
 
 
 async def execute_restore(blob: bytes, password: str = "") -> dict:
-    if RUNTIME.get("restore_in_progress") or RUNTIME.get("backup_in_progress") or RUNTIME.get("history_backup_in_progress"):
+    if RUNTIME.get("restore_in_progress") or RUNTIME.get("backup_in_progress"):
         raise ValueError("RESTORE_BUSY")
     RUNTIME["restore_in_progress"] = True
     lock_conn = None
@@ -460,7 +621,7 @@ async def execute_restore(blob: bytes, password: str = "") -> dict:
         else:
             raise ValueError("RESTORE_DRAIN_TIMEOUT")
         payload, _ = await asyncio.to_thread(_load_payload, blob, password)
-        if payload.get("manifest", {}).get("schema_version") not in ("1.0.0", "history-html-v1"):
+        if payload.get("manifest", {}).get("schema_version") != "1.0.0":
             raise ValueError("INCOMPATIBLE_SCHEMA")
         async with session_scope() as s:
             rec, snapshot = await create_backup(s, "restore_rb", "system")
@@ -476,11 +637,7 @@ async def execute_restore(blob: bytes, password: str = "") -> dict:
         # Replacement is ONE transaction. Any failure rolls back the original DB.
         try:
             async with session_scope() as s:
-                if payload.get("manifest", {}).get("schema_version") == "history-html-v1":
-                    from .history_archive import merge_archive
-                    stats = await merge_archive(s, payload)
-                else:
-                    stats = await _restore_into(s, payload)
+                stats = await _restore_into(s, payload)
                 cfg = await service.get_setting(s, "app")
                 cfg["maintenanceMode"] = False
                 await service.set_setting(s, "app", cfg)
@@ -510,26 +667,21 @@ async def execute_restore(blob: bytes, password: str = "") -> dict:
 async def fetch_record_blob(bot, rec: BackupRecord) -> bytes:
     """v2.13: download a delivered backup back from Telegram by the stored
     file_ids, re-join the parts and verify the recorded SHA-256."""
+    if rec.schema_version in ("history-html-v1", "readable-v1"):
+        raise ValueError("READABLE_NOT_RESTORABLE")
     parts = sorted(rec.parts or [], key=lambda p: p.get("index", 0))
     if not parts or not all(isinstance(p.get("file_id"), str) and p["file_id"] for p in parts):
         raise ValueError("NO_REMOTE_FILE")
     if bot is None:
         raise ValueError("BOT_UNAVAILABLE")
     buf = bytearray()
-    part_hashes = []
     for p in parts:
         chunk = await bot.download_file(p["file_id"], 20 * 1024 * 1024)
-        digest = security.sha256_hex(chunk)
-        if rec.schema_version == "history-html-v1" and p.get("sha256") != digest:
-            raise ValueError("CHECKSUM_MISMATCH")
-        part_hashes.append(digest)
         buf.extend(chunk)
         if len(buf) > settings.restore_max_bytes:
             raise ValueError("ARCHIVE_SIZE_LIMIT")
     blob = bytes(buf)
-    digest = (security.sha256_hex("".join(part_hashes).encode())
-              if rec.schema_version == "history-html-v1" else security.sha256_hex(blob))
-    if rec.sha256 and digest != rec.sha256:
+    if rec.sha256 and security.sha256_hex(blob) != rec.sha256:
         raise ValueError("CHECKSUM_MISMATCH")
     return blob
 
