@@ -126,7 +126,13 @@ async def test_text_dm_is_delivered_charged_and_confirmed(adapters):
     await sender.say("یه پیام ناشناس محرمانه")
     assert sender.got("anon_dm_sent")
     assert (await sender.coins()) == before - 1, "messageCost is charged"
-    # the recipient sees the anonymous wrapper + thread buttons — never an identity
+    # Only a sealed envelope is visible before the recipient opens it.
+    rec = await _latest_record()
+    recvd = [m for m in sender.adp.sent if str(m[0]) == "9912"]
+    assert all("محرمانه" not in str(m[1]) for m in recvd)
+    assert datas(recvd[-1][2]) == {f"anono_{rec.id}"}
+    await bot.open_anon_envelope(target, rec.id, 1)
+    # Once opened, the content has the existing thread buttons.
     recvd = [m for m in sender.adp.sent if str(m[0]) == "9912"]
     assert any("پیام ناشناس جدید گرفتی" in str(m[1]) for m in recvd)
     kb = [m[2] for m in recvd if m[2]][-1]
@@ -135,7 +141,7 @@ async def test_text_dm_is_delivered_charged_and_confirmed(adapters):
     assert any(d.startswith("anonrep_") for d in acts)
     assert any(d.startswith("anonblk_") for d in acts)
     rec = await _latest_record()
-    assert rec.status == "delivered" and rec.msg_type == "text"
+    assert rec.status == "opened" and rec.msg_type == "text"
     assert "محرمانه" in rec.text and rec.media_file_id is None
 
 
@@ -153,6 +159,9 @@ async def test_photo_dm_is_delivered_with_anon_header_and_thread_buttons(adapter
                       caption="یه عکس ناشناس")
     assert sender.got("anon_dm_sent")
     assert (await sender.coins()) == before - 1
+    rec = await _latest_record()
+    assert not getattr(sender.adp, "media", [])
+    await bot.open_anon_envelope(target, rec.id, 1)
     media = [m for m in sender.adp.media if str(m["chat_id"]) == "9922"]
     assert media and media[-1]["type"] == "photo" and media[-1]["file_id"] == "ph-1"
     assert "رسانه ناشناس" in media[-1]["caption"]
@@ -161,7 +170,7 @@ async def test_photo_dm_is_delivered_with_anon_header_and_thread_buttons(adapter
     acts = {b.get("callback_data", "") for row in (photo_sends[-1][2] or []) for b in row}
     assert any(d.startswith("anonr_") for d in acts)
     rec = await _latest_record()
-    assert rec.status == "delivered" and rec.msg_type == "photo"
+    assert rec.status == "opened" and rec.msg_type == "photo"
     assert rec.media_file_id == "ph-1" and "عکس ناشناس" in rec.text
 
 
@@ -177,6 +186,8 @@ async def test_voice_dm_cross_platform_by_download(adapters):
     sender.mark()
     await sender.send(voice={"duration": 3, "file_id": "vc-9", "file_size": 5000})
     assert sender.got("anon_dm_sent")
+    assert not getattr(bale, "media", [])
+    await bot.open_anon_envelope(target, (await _latest_record()).id)
     media = [m for m in bale.media if str(m["chat_id"]) == "9926"]
     assert media and media[-1]["type"] == "voice"
     assert media[-1]["bytes"], "cross-platform media is downloaded and re-uploaded"
@@ -252,3 +263,102 @@ async def test_profanity_caption_is_rejected_without_charging(adapters):
     assert (await sender.coins()) == before
     recvd = [m for m in sender.adp.sent if str(m[0]) == "9948"]
     assert not recvd
+
+
+async def test_open_is_recipient_only_and_notifies_once_under_duplicate_taps(adapters):
+    import asyncio
+    tg, _ = adapters
+    sender = await mk_user(pid="9951")
+    owner = await mk_user(pid="9952")
+    intruder = await mk_user(pid="9953")
+    await bot.deliver_direct_message(sender, owner.id, "private envelope")
+    rec = await _latest_record()
+    assert rec.opened_at is None
+    await bot.open_anon_envelope(intruder, rec.id)
+    assert not any("private envelope" in str(m[1]) for m in tg.sent)
+    assert not any(tr("fa", "anon_read_receipt") == m[1] for m in tg.sent)
+    await asyncio.gather(*(bot.open_anon_envelope(owner, rec.id, 1) for _ in range(3)))
+    assert sum("private envelope" in str(m[1]) for m in tg.sent) == 1
+    receipts = [i for i, m in enumerate(tg.sent, 1) if m[1] == tr("fa", "anon_read_receipt")]
+    assert len(receipts) == 1
+    assert tg.replies[receipts[0]] == rec.confirmation_message_id
+    assert (await _latest_record()).opened_at is not None
+
+
+async def test_failed_reveal_is_retryable_and_does_not_send_receipt(adapters, monkeypatch):
+    tg, _ = adapters
+    sender = await mk_user(pid="9961")
+    owner = await mk_user(pid="9962")
+    async with db.session_scope() as s:
+        assert await bot.deliver_anon_message(s, sender, owner, "secret text")
+    rec = await _latest_record()
+    original = tg.send_message
+
+    async def fail_content(chat_id, text, **kw):
+        if "secret text" in text:
+            raise RuntimeError("temporary send failure")
+        return await original(chat_id, text, **kw)
+
+    monkeypatch.setattr(tg, "send_message", fail_content)
+    await bot.open_anon_envelope(owner, rec.id)
+    assert (await _latest_record()).opened_at is None
+    assert not any(m[1] == tr("fa", "anon_read_receipt") for m in tg.sent)
+    monkeypatch.setattr(tg, "send_message", original)
+    await bot.open_anon_envelope(owner, rec.id)
+    assert (await _latest_record()).status == "opened"
+
+
+async def test_multiple_messages_open_exact_record_and_replies_stay_direct(adapters):
+    tg, _ = adapters
+    sender = await mk_user(pid="9971")
+    owner = await mk_user(pid="9972")
+    async with db.session_scope() as s:
+        assert await bot.deliver_anon_message(s, sender, owner, "older secret")
+    first = await _latest_record()
+    async with db.session_scope() as s:
+        assert await bot.deliver_anon_message(s, sender, owner, "newer secret")
+    await bot.handle_callback("telegram", {"id": "open_old", "from": {"id": 9972},
+        "message": {"chat": {"id": 9972}, "message_id": 1}, "data": f"anono_{first.id}"})
+    assert any("older secret" in str(m[1]) for m in tg.sent)
+    assert not any("newer secret" in str(m[1]) for m in tg.sent)
+    assert (await _latest_record()).opened_at is None
+    await bot.anon_reply_flow(owner, "a direct reply", first.thread_id)
+    assert any("a direct reply" in str(m[1]) for m in tg.sent)
+    assert (await _latest_record()).is_reply
+
+
+async def test_link_media_is_sealed_and_free(adapters):
+    sender = Persona("telegram", 9981, "Sender", 25, "male")
+    await sender.register(adapters)
+    owner = await mk_user(pid="9982")
+    async with db.session_scope() as s:
+        u = await s.get(db.User, (await sender.user()).id)
+        u.state = {"step": "anon_msg", "target": owner.id}
+    before = await sender.coins()
+    await sender.send(photo=[{"file_id": "link-photo", "file_size": 100}], caption="hidden caption")
+    rec = await _latest_record()
+    assert rec.msg_type == "photo"
+    assert await sender.coins() == before
+    assert not getattr(sender.adp, "media", [])
+    await bot.open_anon_envelope(owner, rec.id)
+    assert sender.adp.media[-1]["file_id"] == "link-photo"
+
+
+async def test_envelope_migration_upgrades_existing_table_idempotently(adapters):
+    from sqlalchemy import text
+    from app.migrations import migrate
+    sender = await mk_user(pid="9991")
+    owner = await mk_user(pid="9992")
+    async with db.session_scope() as s:
+        assert await bot.deliver_anon_message(s, sender, owner, "legacy content")
+    engine = db.get_engine()
+    await migrate(engine)
+    async with engine.begin() as conn:
+        for column in ("opened_at", "media_payload", "confirmation_message_id"):
+            await conn.execute(text(f"ALTER TABLE anon_messages DROP COLUMN {column}"))
+        await conn.execute(text("DELETE FROM schema_migrations WHERE version = '20261214_anon_envelope'"))
+    await migrate(engine)
+    await migrate(engine)
+    rec = await _latest_record()
+    assert rec.text == "legacy content"
+    assert rec.opened_at is None and rec.media_payload is None

@@ -1,3 +1,5 @@
+import {createHistoryBackupCard} from "./components/history-backup.js";
+import {createEconomyHealthScreen} from "./components/economy-health.js";
 import {createAdminActivity} from "./components/admin-activity.js";
 import {createMediaPreview} from "./components/media-preview.js";
 import {createMonetizationScreen} from "./components/monetization.js";
@@ -21686,6 +21688,7 @@ const Qu = [
       icon: Tp,
       permission: "monitoring.view",
     },
+    {path: "/economy-health", label: "سلامت اقتصادی ربات", group: "اقتصاد و فروش", icon: wm, permission: "economy.view", ownerOnly: true},
     {
       path: "/finance-report",
       label: "گزارش مالی (استارز / تومان)",
@@ -21864,7 +21867,7 @@ function nU() {
             className: "flex-1 space-y-5 overflow-y-auto px-2.5 py-4",
             "aria-label": "منوی اصلی مدیریت",
             children: tU.map((K) => {
-              const xe = Qu.filter((je) => je.group === K);
+              const xe = Qu.filter((je) => je.group === K && (!je.ownerOnly || e?.role === "owner"));
               return u.jsxs(
                 "div",
                 {
@@ -57972,6 +57975,14 @@ function xme() {
   const { hasPermission: e } = Bt(),
     t = ln(),
     [n, r] = b.useState([]),
+    [page, setPage] = b.useState(1),
+    [listVersion, setListVersion] = b.useState(0),
+    [total, setTotal] = b.useState(0),
+    [sort, setSort] = b.useState("newest"),
+    [dateFrom, setDateFrom] = b.useState(""),
+    [dateTo, setDateTo] = b.useState(""),
+    [loadError, setLoadError] = b.useState(""),
+    requestSeq = b.useRef(0),
     [i, l] = b.useState("reported_only"),
     [o, d] = b.useState(30),
     [f, h] = b.useState(!0),
@@ -57984,40 +57995,27 @@ function xme() {
     // loaded until an admin presses «نمایش», and only one at a time.
     [openMedia, setOpenMedia] = b.useState(null),
     M = async () => {
+      const seq = ++requestSeq.current;
       h(!0);
       try {
-        const O = await rx.list();
+        const O = await rx.list({page,pageSize:50,q:p,platform:g,status:j,sort,dateFrom,dateTo});
+        if(seq !== requestSeq.current) return;
+        setTotal(O.total); setLoadError(""); setListVersion(version=>version+1);
         (r(O.chats),
           l(O.scope),
           d(O.retentionDays),
           A(($) =>
             O.chats.some((F) => F.id === $) ? $ : O.chats[0]?.id || null,
           ));
-      } finally {
-        h(!1);
+      } catch(error) { if(seq === requestSeq.current) setLoadError(error.message); } finally {
+        if(seq === requestSeq.current) h(!1);
       }
     };
   b.useEffect(() => {
-    M();
-  }, [e("chats.view_all")]);
-  const z = b.useMemo(() => {
-      const O = p.trim().toLowerCase();
-      return n.filter(($) =>
-        (g === "cross" && !$.crossPlatform) ||
-        ((g === "telegram" || g === "bale") && !$.platforms.includes(g)) ||
-        (j !== "all" && $.status !== j)
-          ? !1
-          : O
-            ? $.id.toLowerCase().includes(O) ||
-              $.participants.some(
-                (F) =>
-                  F.displayName.toLowerCase().includes(O) ||
-                  F.publicId.toLowerCase().includes(O),
-              ) ||
-              $.messages.some((F) => (F.text || "").toLowerCase().includes(O))
-            : !0,
-      );
-    }, [n, p, g, j]),
+    const timer=setTimeout(M,300);
+    return()=>{clearTimeout(timer); requestSeq.current++;};
+  }, [e("chats.view_all"),page,p,g,j,sort,dateFrom,dateTo]);
+  const z = n,
     C = b.useMemo(() => z.find((O) => O.id === _) || z[0] || null, [z, _]),
     T = async () => {
       if (!C) return;
@@ -58033,14 +58031,24 @@ function xme() {
       if(current) r(rows => rows.map(row => row.id === C.id ? {...row,messages:result.messages,hasMoreMessages:result.hasMore,beforeMessage:result.before} : row));
     }).catch(error => t.error(error.message));
     return () => {current=false;};
-  }, [C?.id]);
+  }, [C?.id,listVersion]);
   return !e("chats.view_reported") && !e("chats.view_all")
     ? u.jsx(en, {})
-    : f
-      ? u.jsx(nn, {})
-      : u.jsxs("div", {
+    : u.jsxs("div", {
           className: "space-y-5",
           children: [
+            loadError && u.jsx("p", {role:"alert",children:loadError}),
+            u.jsxs("div",{className:"um-toolbar",children:[
+              u.jsx("button",{disabled:page<=1||f,onClick:()=>setPage(page-1),children:"صفحه قبلی"}),
+              u.jsx("span",{children:`صفحه ${ve(page)} از ${ve(Math.max(1,Math.ceil(total/50)))} · ${ve(total)} گفتگو`}),
+              u.jsx("button",{disabled:page*50>=total||f,onClick:()=>setPage(page+1),children:"صفحه بعدی"}),
+              u.jsx("select",{className:"um-input",value:sort,onChange:e=>{setSort(e.target.value);setPage(1);},children:[
+                ["newest","جدیدترین"],["oldest","قدیمی‌ترین"],["most_messages","بیشترین پیام"],["least_messages","کمترین پیام"],["most_chats","پرمکالمه‌ترین کاربران"]
+              ].map(([value,label])=>u.jsx("option",{value,children:label},value))}),
+              u.jsxs("label",{children:["از تاریخ (UTC)",u.jsx("input",{type:"date",value:dateFrom,onChange:e=>{setDateFrom(e.target.value);setPage(1);}})]}),
+              u.jsxs("label",{children:["تا تاریخ (UTC)",u.jsx("input",{type:"date",value:dateTo,onChange:e=>{setDateTo(e.target.value);setPage(1);}})]}),
+              f && u.jsx("span",{role:"status",children:"در حال بارگذاری…"})
+            ]}),
             u.jsx(tn, {
               title: "چت‌ها و تاریخچه گفتگوها",
               description:
@@ -58123,9 +58131,9 @@ function xme() {
                       }),
                       u.jsx("input", {
                         value: p,
-                        onChange: (O) => v(O.target.value),
+                        onChange: (O) => {v(O.target.value);setPage(1);},
                         placeholder:
-                          "شناسه چت، نام یا کد عمومی در صفحهٔ فعلی...",
+                          "جستجو در همه چت‌ها: شناسه، نام، کد عمومی یا متن…",
                         className:
                           "h-10 w-full rounded-xl border border-[#2a3042] bg-[#161925] pr-10 pl-3.5 text-xs text-[#e7eaf3] placeholder:text-[#687189] focus:border-[#97a4fb] focus:outline-none",
                       }),
@@ -58133,7 +58141,7 @@ function xme() {
                   }),
                   u.jsxs(Xt, {
                     value: g,
-                    onChange: (O) => w(O.target.value),
+                    onChange: (O) => {w(O.target.value);setPage(1);},
                     children: [
                       u.jsx("option", {
                         value: "all",
@@ -58152,7 +58160,7 @@ function xme() {
                   }),
                   u.jsxs(Xt, {
                     value: j,
-                    onChange: (O) => S(O.target.value),
+                    onChange: (O) => {S(O.target.value);setPage(1);},
                     children: [
                       u.jsx("option", {
                         value: "all",
@@ -63943,6 +63951,7 @@ function fmtBytes(n) {
   if (n < 1024 * 1024) return `${ve(Math.max(1, Math.round(n / 1024)))} KB`;
   return `${ve(Number((n / (1024 * 1024)).toFixed(1)))} MB`;
 }
+const HistoryBackupCard = createHistoryBackupCard({b,u,Te,Bt});
 function Lme() {
   const { hasPermission: e, isOwner: t } = Bt(),
     n = ln(),
@@ -64158,6 +64167,7 @@ function Lme() {
   return u.jsxs("div", {
     className: "space-y-6",
     children: [
+      u.jsx(HistoryBackupCard, {}),
       u.jsx(tn, {
         title: "پشتیبان‌گیری و بازیابی پایگاه‌داده",
         description:
@@ -64189,7 +64199,7 @@ function Lme() {
             className: "flex items-center gap-2 font-semibold text-[#86dcb8]",
             children: [
               u.jsx(zr, { className: "size-4 shrink-0" }),
-              "سیاست امنیتی کلید رمزنگاری: گذرواژه پشتیبان‌گیری منحصراً در متغیرهای محیطی امن سرور نگهداری شده و هرگز در رابط کاربری یا پاسخ‌های API نمایش داده نمی‌شود.",
+              "سیاست بکاپ عملیاتی (آرشیو HTML تاریخچه بدون رمز است): گذرواژه پشتیبان‌گیری منحصراً در متغیرهای محیطی امن سرور نگهداری شده و هرگز در رابط کاربری یا پاسخ‌های API نمایش داده نمی‌شود.",
             ],
           }),
           u.jsx(fe, { tone: "mint", children: "Zero Secret Exposure" }),
@@ -64327,7 +64337,7 @@ function Lme() {
                               },
                               {
                                 value: "upload",
-                                label: "آپلود فایل آرشیو (.enc)",
+                                label: "آپلود بکاپ (.enc) یا تاریخچه (.html)",
                               },
                             ],
                           }),
@@ -64370,7 +64380,7 @@ function Lme() {
                                   "mt-2 text-xs font-bold text-[#e7eaf3]",
                                 children: A
                                   ? A.name
-                                  : "فایل پشتیبان (.json.gz.enc) را انتخاب کنید — برای آرشیو چندبخشی همهٔ بخش‌ها را با هم",
+                                  : "بکاپ عملیاتی (.enc) یا همه بخش‌های یک آرشیو تاریخچه (.html) را انتخاب کنید",
                               }),
                               u.jsx("p", {
                                 className: "mt-1 text-[11px] text-[#949db3]",
@@ -65689,6 +65699,7 @@ const MonetizationScreen = createMonetizationScreen({b,u,Te,Ke,Ae,ln,Bt});
 const ReferralEarningsScreen = createReferralEarningsScreen({b,u,Te,Ke,Ae,ln,Bt,fe,xr,Ms,ve});
 const PasswordChangeForm = createPasswordChangeForm({b,u,ln,Te,Ke,Ae});
 const UsersManagerScreen = createUsersManager({b,u,Te,Bt,ln,Ae,fe,Ke,Xt,Ms,xr,sr,ve,tt,JB,Ma,Yl,Sr,isTypingTarget,AnonymousMessages,UserRecords,icons:{open:EL,reset:mT,coins:Cs,ban:lx,check:Xr,copy:cx}});
+const EconomyHealthScreen = createEconomyHealthScreen({b,u,Te,Bt});
 const FinanceReportScreen = createFinanceReportScreen({b,u,Te,Ke,Ae,ln,Bt,fe,ve});
 const HealthScreen = createHealthScreen({b,u,Te,Ae,ln,Bt,ve});
 
@@ -66343,6 +66354,7 @@ function qme() {
                 u.jsx(zt, { path: "/privacy", element: u.jsx(Vme, {}) }),
                 u.jsx(zt, { path: "/security", element: u.jsx(Hme, {}) }),
                 u.jsx(zt, { path: "/monitoring", element: u.jsx(Fme, {}) }),
+                u.jsx(zt, { path: "/economy-health", element: u.jsx(EconomyHealthScreen, {}) }),
                 u.jsx(zt, { path: "/finance-report", element: u.jsx(FinanceReportScreen, {}) }),
                 u.jsx(zt, { path: "/health", element: u.jsx(HealthScreen, {}) }),
               ],

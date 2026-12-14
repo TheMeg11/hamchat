@@ -16,6 +16,7 @@ MIGRATION_VERSIONS: tuple[str, ...] = (
     "20261210_anon_history",
     "20261210_live_balances",
     "20261211_anon_dm",
+    "20261214_anon_envelope",
 )
 
 INDEXES = [
@@ -107,6 +108,14 @@ async def migrate(engine):
                 if name not in columns:
                     await conn.execute(text(f"ALTER TABLE anon_messages ADD COLUMN {name} {ddl}"))
             await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261211_anon_dm')"))
+        if "20261214_anon_envelope" not in applied:
+            from . import db as _db_envelope
+            columns = await conn.run_sync(_db_envelope._sync_columns, "anon_messages")
+            for name, ddl in (("opened_at", "TIMESTAMP"), ("media_payload", "JSON"),
+                              ("confirmation_message_id", "BIGINT")):
+                if name not in columns:
+                    await conn.execute(text(f"ALTER TABLE anon_messages ADD COLUMN {name} {ddl}"))
+            await conn.execute(text("INSERT INTO schema_migrations(version) VALUES ('20261214_anon_envelope')"))
         if "20261128_commerce_v2" not in applied:
             from . import db
             tables = [db.MemberProfile.__table__,db.ShopQuote.__table__,db.MemberGrant.__table__,

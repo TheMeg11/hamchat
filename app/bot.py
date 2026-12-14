@@ -6,6 +6,7 @@ import logging
 import secrets
 from datetime import timedelta
 from typing import Optional
+from weakref import WeakValueDictionary
 
 from sqlalchemy import delete, func, select
 
@@ -202,7 +203,7 @@ async def reply_keyboard(user: User, mode: str, *, retire: bool = False) -> dict
 
 async def send(user: User, key: str, keyboard=None, reply_to=None,
                kind: str = "panel", chat_id: Optional[int] = None,
-               reply: Optional[str] = None, **kw) -> None:
+               reply: Optional[str] = None, **kw) -> Optional[dict]:
     """Send a translated message.
 
     v2.11: ``reply`` (home/search/chat/room) attaches that normal keyboard to
@@ -229,13 +230,14 @@ async def send(user: User, key: str, keyboard=None, reply_to=None,
             markup = await reply_keyboard(user, "room" if chat.kind == "friend" else "chat")
     try:
         from . import panels
-        await panels.send(adp, user.platform, user.platform_user_id,
+        result = await panels.send(adp, user.platform, user.platform_user_id,
                           tr(user.language, key, **kw), keyboard=markup,
                           reply_to=reply_to, kind=kind, chat_id=chat_id)
         if pending:
             await panels.send(adp, user.platform, user.platform_user_id,
                               tr(user.language, "kb_home_ready"),
                               keyboard=await reply_keyboard(user, pending), kind="note")
+        return result
     except PlatformError as exc:
         # v2.4: 403-class failures mean the user blocked the bot / deactivated
         # their account — isolate them so reminders & broadcasts never retry.
@@ -1465,6 +1467,75 @@ def anon_thread_kb(lang: str, thread_id: Optional[int] = None):
                btn(tr(lang, "btn_anon_block"), f"anonblk_{suffix}")])
 
 
+def anon_envelope_kb(lang: str, record_id: int):
+    return kb([btn(tr(lang, "btn_anon_open"), f"anono_{record_id}")])
+
+
+_anon_open_locks = WeakValueDictionary()
+
+
+async def open_anon_envelope(user: User, record_id: int, message_id=None) -> None:
+    # Also serialize SQLite and duplicate webhook tasks within a worker.
+    lock = _anon_open_locks.setdefault(record_id, asyncio.Lock())
+    async with lock:
+        await _open_anon_envelope(user, record_id, message_id)
+
+
+async def _open_anon_envelope(user: User, record_id: int, message_id=None) -> None:
+    # Database row lock serializes simultaneous taps across workers on Postgres.
+    async with session_scope() as s:
+        record = (await s.execute(select(db.AnonMessage).where(
+            db.AnonMessage.id == record_id,
+            db.AnonMessage.recipient_id == user.id).with_for_update())).scalar_one_or_none()
+        if not record or record.is_reply or record.status not in ("delivered", "opened"):
+            return
+        adp = adapter(user.platform)
+        if record.opened_at is not None:
+            return
+        sender = await s.get(User, record.sender_id)
+        try:
+            if record.msg_type == "text":
+                await adp.send_message(user.platform_user_id,
+                    tr(user.language, "anon_msg_received", text=record.text),
+                    keyboard=anon_thread_kb(user.language, record.thread_id))
+            else:
+                payload = record.media_payload or {}
+                mtype = payload.get("type", record.msg_type)
+                mid = await relay_media(adapter(sender.platform), adp, user,
+                    payload.get("message", {}), mtype, payload.get("media"),
+                    tr(user.language, "anon_media_received", text=record.text)[:1024],
+                    sender=sender, keyboard=anon_thread_kb(user.language, record.thread_id))
+                if mid is None:
+                    raise RuntimeError("anonymous media delivery returned no message")
+                # These media methods cannot carry our caption/action keyboard.
+                if mtype in ("location", "contact"):
+                    await adp.send_message(user.platform_user_id,
+                        tr(user.language, "anon_media_received", text=record.text),
+                        keyboard=anon_thread_kb(user.language, record.thread_id))
+        except Exception:
+            log.exception("anonymous envelope reveal failed: %s", record.id)
+            await send(user, "anon_open_failed")
+            return
+        confirmation_id = record.confirmation_message_id
+        record.opened_at = utcnow()
+        record.status = "opened"
+        await s.commit()
+    if message_id:
+        try:
+            await adp.edit_message(user.platform_user_id, message_id, tr(user.language, "anon_opened"))
+            await adp.edit_reply_markup(user.platform_user_id, message_id, [])
+        except Exception:
+            log.info("could not update opened envelope %s", record_id)
+    if sender and adapter(sender.platform):
+        try:
+            sadp = adapter(sender.platform)
+            await _with_reply(lambda reply: sadp.send_message(
+                sender.platform_user_id, tr(sender.language, "anon_read_receipt"),
+                reply_to=reply), confirmation_id)
+        except Exception:
+            log.info("anonymous read receipt failed: %s", record_id)
+
+
 async def deliver_anon_message(session, sender: User, owner: User, text: str,
                                is_reply: bool = False) -> bool:
     """Deliver an anonymous message to the link owner with action buttons.
@@ -1489,6 +1560,7 @@ async def deliver_anon_message(session, sender: User, owner: User, text: str,
     record = db.AnonMessage(thread_id=thread.id, sender_id=sender.id,
                             recipient_id=owner.id, text=text[:3000], is_reply=is_reply)
     session.add(record)
+    await session.flush()
     adp = adapter(owner.platform)
     if adp is None:
         record.status = "failed"
@@ -1499,9 +1571,11 @@ async def deliver_anon_message(session, sender: User, owner: User, text: str,
         record.status = "stored"
         return True
     try:
-        key = "anon_reply_received" if is_reply else "anon_msg_received"
-        await adp.send_message(owner.platform_user_id, tr(owner.language, key, text=text[:3000]),
-                               keyboard=anon_thread_kb(owner.language, thread.id))
+        body = (tr(owner.language, "anon_reply_received", text=text[:3000])
+                if is_reply else tr(owner.language, "anon_envelope"))
+        keyboard = (anon_thread_kb(owner.language, thread.id) if is_reply
+                    else anon_envelope_kb(owner.language, record.id))
+        await adp.send_message(owner.platform_user_id, body, keyboard=keyboard)
         record.status = "delivered"
         return True
     except PlatformError as exc:
@@ -1757,10 +1831,13 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
         record = db.AnonMessage(thread_id=thread.id, sender_id=u.id, recipient_id=target.id,
                                 text=text, msg_type=media_key,
                                 media_file_id=(media or {}).get("file_id") if media else None,
-                                status="failed")
+                                status="failed",
+                                media_payload={"type": mtype, "media": media,
+                                    "message": {k: (msg or {}).get(k) for k in
+                                        ("message_id", "chat", "location", "contact")}} if mtype != "text" else None)
         s.add(record)
         await s.flush()
-        record_id, thread_id = record.id, thread.id
+        record_id = record.id
         await s.commit()
     # 4) deliver anonymously (never include the sender's identity)
     delivered = False
@@ -1771,19 +1848,11 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
             stored_only = True      # the recipient keeps anon pings off
         elif tadp is None:
             pass
-        elif mtype == "text":
-            await tadp.send_message(
-                target.platform_user_id,
-                tr(target.language, "anon_msg_received", text=text),
-                keyboard=anon_thread_kb(target.language, thread_id))
-            delivered = True
         else:
-            caption = tr(target.language, "anon_media_received", text=text) if text \
-                else tr(target.language, "anon_media_received", text="")
-            mid = await relay_media(adapter(sender.platform), tadp, target, msg or {},
-                                    mtype, media, caption[:1024],
-                                    sender=sender, keyboard=anon_thread_kb(target.language, thread_id))
-            delivered = mid is not None
+            await tadp.send_message(target.platform_user_id,
+                tr(target.language, "anon_envelope"),
+                keyboard=anon_envelope_kb(target.language, record_id))
+            delivered = True
     except PlatformError as exc:
         log.info("anon dm delivery failed: %s", exc)
     except Exception:  # network/timeouts/download errors — refund, never crash
@@ -1801,7 +1870,10 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
                                      idempotency_key=f"refund:anon_dm:{record_id}")
         await s.commit()
     if delivered:
-        await send(sender, "anon_dm_sent", keyboard=back_kb(sender.language))
+        confirmation = await send(sender, "anon_dm_sent", keyboard=back_kb(sender.language))
+        async with session_scope() as s:
+            rec = await s.get(db.AnonMessage, record_id)
+            rec.confirmation_message_id = _msg_id(confirmation)
     else:
         await send(sender, "anon_dm_failed", keyboard=back_kb(sender.language))
 
@@ -3784,6 +3856,16 @@ async def handle_message(platform: str, msg: dict) -> None:
             await apply_edit_age(user, age)
             return
         if step == "anon_msg":
+            if not msg.get("text"):
+                media_t, media_payload = anon_dm_media_of(msg)
+                if media_t is None:
+                    await send(user, "msg_rejected_type")
+                    return
+                await s.commit()
+                await deliver_direct_message(user, state.get("target"),
+                    msg.get("caption") or "", msg=msg, mtype=media_t,
+                    media=media_payload, charge=False)
+                return
             # anonymous link message (item 4) — delivered with reply/report/block buttons
             ok, reason = await service.check_message(s, text)
             if not ok:
@@ -3793,13 +3875,20 @@ async def handle_message(platform: str, msg: dict) -> None:
                 return
             target = await s.get(User, state.get("target", 0))
             # keep the anon_msg state so the sender can continue the thread
+            delivered = False
             if target and target.status == "active":
                 delivered = await deliver_anon_message(s, user, target, text)
                 if not delivered:
                     user.state = None
                     await send(user, "anon_sender_blocked_notice")
                     return
-            await send(user, "anon_msg_sent")
+            confirmation = await send(user, "anon_msg_sent")
+            if target and delivered:
+                rec = await s.scalar(select(db.AnonMessage).where(
+                    db.AnonMessage.sender_id == user.id,
+                    db.AnonMessage.recipient_id == target.id).order_by(db.AnonMessage.id.desc()).limit(1))
+                if rec:
+                    rec.confirmation_message_id = _msg_id(confirmation)
             return
         if step == "anon_reply":
             await s.commit()
@@ -4525,6 +4614,12 @@ async def handle_callback(platform: str, query: dict) -> None:
         if data == "edit_age":
             await s.commit()
             await start_edit_age(user)
+            return
+        if data.startswith("anono_"):
+            marker = data[len("anono_"):]
+            if user.status == "active" and marker.isdigit():
+                await s.commit()
+                await open_anon_envelope(user, int(marker), msg.get("message_id"))
             return
         if data == "anon_link":
             await s.commit()
