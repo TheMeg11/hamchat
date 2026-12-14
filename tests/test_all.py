@@ -1609,6 +1609,11 @@ async def test_anon_reply_report_block(adapters):
         "id": "ar1", "from": {"id": 990}, "message": {"chat": {"id": 990}}, "data": "anonr_"}})
     await bot_mod.process_update("telegram", {"update_id": 500104, "message": {
         "message_id": 5, "chat": {"id": 990}, "from": {"id": 990}, "text": "جواب مالک"}})
+    assert not any(t[0] == "991" and "جواب مالک" in str(t[1]) for t in bale.sent)
+    async with db.session_scope() as s:
+        reply = await s.scalar(select(db.AnonMessage).order_by(db.AnonMessage.id.desc()).limit(1))
+        recipient = await s.get(User, reply.recipient_id)
+    await bot_mod.open_anon_envelope(recipient, reply.id)
     assert any(t[0] == "991" and "جواب مالک" in str(t[1]) for t in bale.sent)
     assert any("ارسال شد" in str(t[1]) for t in tg.sent)
     # owner taps REPORT -> v2.2 reason menu appears (item 2), then files the report
@@ -1850,7 +1855,10 @@ async def test_anon_reply_targets_exact_thread(adapters):
         "data": f"anonr_{id1}"}})
     await bot_mod.process_update("telegram", {"update_id": 600501, "message": {
         "message_id": 1, "chat": {"id": 997}, "from": {"id": 997}, "text": "جواب برای A"}})
-    # ONLY sender A received the reply
+    # ONLY sender A receives a sealed reply, then opens it.
+    async with db.session_scope() as s:
+        reply = await s.scalar(select(db.AnonMessage).order_by(db.AnonMessage.id.desc()).limit(1))
+    await bot_mod.open_anon_envelope(a, reply.id)
     a_got = any(t_[0] == "998" and "جواب برای A" in str(t_[1]) for t_ in bale.sent)
     b_got = any(t_[0] == "999" and "جواب برای A" in str(t_[1]) for t_ in bale.sent)
     assert a_got and not b_got

@@ -308,7 +308,7 @@ async def test_failed_reveal_is_retryable_and_does_not_send_receipt(adapters, mo
     assert (await _latest_record()).status == "opened"
 
 
-async def test_multiple_messages_open_exact_record_and_replies_stay_direct(adapters):
+async def test_multiple_messages_open_exact_record_and_replies_are_sealed(adapters):
     tg, _ = adapters
     sender = await mk_user(pid="9971")
     owner = await mk_user(pid="9972")
@@ -323,8 +323,11 @@ async def test_multiple_messages_open_exact_record_and_replies_stay_direct(adapt
     assert not any("newer secret" in str(m[1]) for m in tg.sent)
     assert (await _latest_record()).opened_at is None
     await bot.anon_reply_flow(owner, "a direct reply", first.thread_id)
+    assert not any("a direct reply" in str(m[1]) for m in tg.sent)
+    reply = await _latest_record()
+    assert reply.is_reply and reply.confirmation_message_id
+    await bot.open_anon_envelope(sender, reply.id)
     assert any("a direct reply" in str(m[1]) for m in tg.sent)
-    assert (await _latest_record()).is_reply
 
 
 async def test_link_media_is_sealed_and_free(adapters):

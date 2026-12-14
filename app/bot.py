@@ -1487,7 +1487,7 @@ async def _open_anon_envelope(user: User, record_id: int, message_id=None) -> No
         record = (await s.execute(select(db.AnonMessage).where(
             db.AnonMessage.id == record_id,
             db.AnonMessage.recipient_id == user.id).with_for_update())).scalar_one_or_none()
-        if not record or record.is_reply or record.status not in ("delivered", "opened"):
+        if not record or record.status not in ("delivered", "opened"):
             return
         adp = adapter(user.platform)
         if record.opened_at is not None:
@@ -1512,6 +1512,14 @@ async def _open_anon_envelope(user: User, record_id: int, message_id=None) -> No
                     await adp.send_message(user.platform_user_id,
                         tr(user.language, "anon_media_received", text=record.text),
                         keyboard=anon_thread_kb(user.language, record.thread_id))
+        except PlatformError as exc:
+            if partner_unreachable_error(exc):
+                recipient = await s.get(User, user.id)
+                recipient.bot_blocked = True
+            else:
+                await send(user, "anon_open_failed")
+            log.info("anonymous envelope reveal failed: %s: %s", record.id, exc)
+            return
         except Exception:
             log.exception("anonymous envelope reveal failed: %s", record.id)
             await send(user, "anon_open_failed")
@@ -1526,20 +1534,31 @@ async def _open_anon_envelope(user: User, record_id: int, message_id=None) -> No
             await adp.edit_reply_markup(user.platform_user_id, message_id, [])
         except Exception:
             log.info("could not update opened envelope %s", record_id)
-    if sender and adapter(sender.platform):
+    if sender and not sender.bot_blocked and adapter(sender.platform):
         try:
             sadp = adapter(sender.platform)
             await _with_reply(lambda reply: sadp.send_message(
                 sender.platform_user_id, tr(sender.language, "anon_read_receipt"),
                 reply_to=reply), confirmation_id)
+        except PlatformError as exc:
+            if partner_unreachable_error(exc):
+                async with session_scope() as s:
+                    recipient = await s.get(User, sender.id)
+                    if recipient:
+                        recipient.bot_blocked = True
+            log.info("anonymous read receipt failed: %s: %s", record_id, exc)
         except Exception:
             log.info("anonymous read receipt failed: %s", record_id)
 
 
 async def deliver_anon_message(session, sender: User, owner: User, text: str,
-                               is_reply: bool = False) -> bool:
-    """Deliver an anonymous message to the link owner with action buttons.
-    Creates/updates the AnonThread. Returns True when delivered."""
+                               is_reply: bool = False, *, confirmation_key: Optional[str] = None) -> bool:
+    """Seal every incoming message, including replies, in the recipient's thread.
+
+    A reverse directional thread gives reply recipients working Reply/Report/
+    Block actions without overwriting the original recipient's report evidence.
+    True means delivered OR durably stored with optional notifications muted.
+    """
     from .limits import message_limiter
     if not message_limiter.allow(f"dm:{sender.id}", 10, 60):
         return False
@@ -1554,6 +1573,8 @@ async def deliver_anon_message(session, sender: User, owner: User, text: str,
                             status="open", message_count=0, last_text="")
         session.add(thread)
         await session.flush()
+    if thread.status != "open":
+        return False
     thread.last_text = text[:2000]
     thread.message_count = (thread.message_count or 0) + 1
     thread.updated_at = utcnow()
@@ -1562,26 +1583,35 @@ async def deliver_anon_message(session, sender: User, owner: User, text: str,
     session.add(record)
     await session.flush()
     adp = adapter(owner.platform)
-    if adp is None:
+    recipient = await session.get(User, owner.id)
+    if adp is None or recipient is None or recipient.status != "active" or recipient.bot_blocked:
         record.status = "failed"
         return False
     # Spec §28: the notification respects the preference, the underlying
     # message is never silently discarded — it stays in its durable thread.
     if not await notify_allowed(session, owner.id, "anon"):
         record.status = "stored"
+        if confirmation_key:
+            await send(sender, "anon_msg_stored")
         return True
     try:
-        body = (tr(owner.language, "anon_reply_received", text=text[:3000])
-                if is_reply else tr(owner.language, "anon_envelope"))
-        keyboard = (anon_thread_kb(owner.language, thread.id) if is_reply
-                    else anon_envelope_kb(owner.language, record.id))
-        await adp.send_message(owner.platform_user_id, body, keyboard=keyboard)
-        record.status = "delivered"
-        return True
+        await adp.send_message(owner.platform_user_id, tr(owner.language, "anon_envelope"),
+                               keyboard=anon_envelope_kb(owner.language, record.id))
     except PlatformError as exc:
         record.status = "failed"
+        if partner_unreachable_error(exc):
+            recipient.bot_blocked = True
         log.info("anon delivery failed: %s", exc)
         return False
+    except Exception:
+        record.status = "failed"
+        log.exception("anonymous envelope delivery failed")
+        return False
+    record.status = "delivered"
+    if confirmation_key:
+        confirmation = await send(sender, confirmation_key)
+        record.confirmation_message_id = _msg_id(confirmation)
+    return True
 
 
 async def anon_reply_flow(owner: User, text: str, thread_id: Optional[int] = None) -> None:
@@ -1607,26 +1637,16 @@ async def anon_reply_flow(owner: User, text: str, thread_id: Optional[int] = Non
         # evidence of an anonymous-message report, never the owner's reply.
         thread.updated_at = utcnow()
         sender = await s.get(User, thread.sender_id)
-        if sender and sender.status == "active":
-            blocked = await s.execute(select(Block).where(
-                Block.blocker_id == sender.id, Block.blocked_id == u.id))
-            if not blocked.scalar_one_or_none():
-                adp = adapter(sender.platform)
-                if adp:
-                    record = db.AnonMessage(thread_id=thread.id, sender_id=u.id,
-                                            recipient_id=sender.id, text=text[:3000], is_reply=True)
-                    s.add(record)
-                    try:
-                        await adp.send_message(
-                            sender.platform_user_id,
-                            tr(sender.language, "anon_reply_received", text=text[:3000]),
-                            keyboard=anon_thread_kb(sender.language, thread.id))
-                        record.status = "delivered"
-                    except PlatformError as exc:
-                        record.status = "failed"
-                        log.info("anon reply delivery failed: %s", exc)
-        # never reveal whether the sender received it
-    await send(owner, "anon_reply_sent")
+        if not sender or sender.status != "active":
+            await send(u, "anon_dm_failed")
+            return
+        # Respect blocks in either direction, including old reply buttons.
+        blocked = await s.scalar(select(Block.id).where(
+            ((Block.blocker_id == sender.id) & (Block.blocked_id == u.id)) |
+            ((Block.blocker_id == u.id) & (Block.blocked_id == sender.id))))
+        if blocked or not await deliver_anon_message(s, u, sender, text, is_reply=True,
+                                                     confirmation_key="anon_reply_sent"):
+            await send(u, "anon_dm_failed")
 
 
 async def anon_report(owner: User, thread_marker: str = "", reason: str = "anon_message") -> None:
@@ -1780,6 +1800,9 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
         if target.id == sender.id:
             await send(sender, "direct_msg_self", keyboard=back_kb(sender.language))
             return
+        if target.bot_blocked:
+            await send(sender, "anon_dm_failed", keyboard=back_kb(sender.language))
+            return
         blocked = (await s.execute(select(Block).where(
             Block.blocker_id == target.id, Block.blocked_id == sender.id))).scalar_one_or_none()
         if blocked:
@@ -1842,6 +1865,7 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
     # 4) deliver anonymously (never include the sender's identity)
     delivered = False
     stored_only = False
+    delivery_error = None
     try:
         tadp = adapter(target.platform)
         if not anon_notify:
@@ -1854,6 +1878,7 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
                 keyboard=anon_envelope_kb(target.language, record_id))
             delivered = True
     except PlatformError as exc:
+        delivery_error = exc
         log.info("anon dm delivery failed: %s", exc)
     except Exception:  # network/timeouts/download errors — refund, never crash
         log.exception("anon dm delivery crashed")
@@ -1863,6 +1888,10 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
         rec = await s.get(db.AnonMessage, record_id)
         if rec is not None:
             rec.status = final_status
+        if delivery_error is not None and partner_unreachable_error(delivery_error):
+            recipient = await s.get(User, target.id)
+            if recipient:
+                recipient.bot_blocked = True
         if final_status != "delivered" and txn is not None and cost > 0:
             with service.coin_watch_muted(s):
                 await service.credit(s, await s.get(User, sender.id), cost, "refund",
@@ -1875,7 +1904,8 @@ async def deliver_direct_message(sender: User, target_id: Optional[int], text: s
             rec = await s.get(db.AnonMessage, record_id)
             rec.confirmation_message_id = _msg_id(confirmation)
     else:
-        await send(sender, "anon_dm_failed", keyboard=back_kb(sender.language))
+        await send(sender, "anon_msg_stored" if stored_only else "anon_dm_failed",
+                   keyboard=back_kb(sender.language))
 
 
 # --------------------------------------------- find a hamchat (v2.15) ----
@@ -3874,21 +3904,12 @@ async def handle_message(platform: str, msg: dict) -> None:
                 await service.apply_violation(s, user, reason, text[:60])
                 return
             target = await s.get(User, state.get("target", 0))
-            # keep the anon_msg state so the sender can continue the thread
-            delivered = False
-            if target and target.status == "active":
-                delivered = await deliver_anon_message(s, user, target, text)
-                if not delivered:
-                    user.state = None
-                    await send(user, "anon_sender_blocked_notice")
-                    return
-            confirmation = await send(user, "anon_msg_sent")
-            if target and delivered:
-                rec = await s.scalar(select(db.AnonMessage).where(
-                    db.AnonMessage.sender_id == user.id,
-                    db.AnonMessage.recipient_id == target.id).order_by(db.AnonMessage.id.desc()).limit(1))
-                if rec:
-                    rec.confirmation_message_id = _msg_id(confirmation)
+            # Keep composition armed after success; delivery failures never
+            # pretend the recipient specifically blocked this sender.
+            if not target or target.status != "active" or not await deliver_anon_message(
+                    s, user, target, text, confirmation_key="anon_msg_sent"):
+                user.state = None
+                await send(user, "anon_dm_failed")
             return
         if step == "anon_reply":
             await s.commit()
