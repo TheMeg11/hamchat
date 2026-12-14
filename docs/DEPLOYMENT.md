@@ -61,3 +61,8 @@ Python's default `logging.basicConfig` and Uvicorn's default startup logger writ
 The `python -m app.main` entrypoint now supplies a shared Uvicorn/root JSON log configuration: one record per stdout line, explicit `level`, timestamp, logger and message. Real warnings/errors retain their severity and exception traces (escaped into one JSON record). Successful low-level HTTP request logs are suppressed; warnings/errors remain. Bot-API tokens and private webhook URL paths are redacted in messages and traces, and webhook registration no longer prints its secret-bearing URL.
 
 No Railway variable, database reset, token rotation or payment configuration change is required for this logging correction. Redeploy the fixed main revision through the usual deployment flow. This does not prove that every bot feature works: investigate a specific failed action using an actual WARNING/ERROR traceback, failed inbox record or failed HTTP request, not the old collector label alone. Custom Uvicorn launchers should pass `app.logging_config.log_config()` as `log_config`, as the repository entrypoint does.
+
+
+## Economic health and independent history archives (2026-12-14)
+
+See [ECONOMY_AND_HISTORY.md](ECONOMY_AND_HISTORY.md) before deploying the split-backup change. Daily operational archives no longer include message bodies; keep the separately delivered HTML history base/increments. Configure sufficient Railway shutdown grace for the best-effort checkpoint; enable provider PostgreSQL backup/PITR independently for sudden-loss protection.

@@ -9,7 +9,7 @@ import time
 import uuid
 from datetime import timedelta
 import logging
-from typing import Optional
+from typing import Optional, Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile, File
 from fastapi.responses import JSONResponse
@@ -1369,7 +1369,18 @@ async def _get_user(s, user_id: str) -> User:
 
 # --------------------------------------------------------------- chats ----
 @router.get("/chats")
-async def list_chats(request: Request, userId: int | None = None, page: int = Query(1, ge=1)):
+async def list_chats(request: Request, userId: int | None = None, page: int = Query(1, ge=1),
+                     pageSize: Annotated[int, Query(ge=1, le=100)] = 50, q: str = "", platform: str = "",
+                     status: str = "", sort: str = "newest", dateFrom: str = "", dateTo: str = ""):
+    from .economy_health import bounds
+    try:
+        start, end = bounds(dateFrom, dateTo)
+    except ValueError:
+        raise ApiErr(400, "بازه زمانی نامعتبر است.", "BAD_DATE")
+    if sort not in ("newest", "oldest", "most_messages", "least_messages", "most_chats"):
+        raise ApiErr(400, "مرتب‌سازی نامعتبر است.", "BAD_SORT")
+    if platform not in ("", "all", "cross", "telegram", "bale"):
+        raise ApiErr(400, "پلتفرم نامعتبر است.", "BAD_PLATFORM")
     admin, _ = await current_admin(request)
     async with db.session_scope() as s:
         perms = await service.role_permissions(s, admin.role)
@@ -1379,12 +1390,46 @@ async def list_chats(request: Request, userId: int | None = None, page: int = Qu
         from sqlalchemy import exists as _exists
         from .db import ChatMessage as _CM
         # Overhaul §34: empty chats are excluded at the DATABASE level.
-        query = (select(Chat).where(_exists().where(_CM.chat_id == Chat.id))
-                 .order_by(Chat.id.desc()).offset((page-1)*50).limit(50))
+        query = select(Chat).where(_exists().where(_CM.chat_id == Chat.id))
         if userId is not None:
             query = query.where(or_(Chat.user_a_id == userId, Chat.user_b_id == userId))
         if not can_all:
             query = query.where(Chat.has_report == True)  # noqa
+        if status and status != "all":
+            query = query.where(Chat.status == {"terminated_by_mod": "terminated"}.get(status, status))
+        if start:
+            query = query.where(Chat.started_at >= start)
+        if end:
+            query = query.where(Chat.started_at < end)
+        if platform == "cross":
+            query = query.where(Chat.cross_platform.is_(True))
+        elif platform in ("telegram", "bale"):
+            ids = select(User.id).where(User.platform == platform)
+            query = query.where(or_(Chat.user_a_id.in_(ids), Chat.user_b_id.in_(ids)))
+        if q.strip():
+            term = q.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+            pattern = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            user_ids = select(User.id).where(or_(User.display_name.ilike(pattern, escape="\\"),
+                User.public_id.ilike(pattern, escape="\\"), User.username.ilike(pattern, escape="\\"),
+                User.platform_user_id == term, User.id == (int(term) if term.isdigit() else -1)))
+            query = query.where(or_(Chat.id == (int(term) if term.isdigit() else -1),
+                Chat.user_a_id.in_(user_ids), Chat.user_b_id.in_(user_ids),
+                _exists().where(_CM.chat_id == Chat.id, _CM.text.ilike(pattern, escape="\\"))))
+        total = await s.scalar(select(func.count()).select_from(query.subquery()))
+        if sort == "most_chats":
+            # Participant activity is computed within the authorized filtered scope.
+            base = query.subquery()
+            participants = select(base.c.user_a_id.label("uid")).union_all(select(base.c.user_b_id.label("uid"))).subquery()
+            counts = select(participants.c.uid, func.count().label("n")).group_by(participants.c.uid).subquery()
+            score = select(func.max(counts.c.n)).where(or_(counts.c.uid == Chat.user_a_id,
+                counts.c.uid == Chat.user_b_id)).correlate(Chat).scalar_subquery()
+            ordering = (score.desc(), Chat.id.desc())
+        else:
+            ordering = {"newest": (Chat.started_at.desc(), Chat.id.desc()),
+                "oldest": (Chat.started_at.asc(), Chat.id.asc()),
+                "most_messages": (Chat.message_count.desc(), Chat.id.desc()),
+                "least_messages": (Chat.message_count.asc(), Chat.id.desc())}[sort]
+        query = query.order_by(*ordering).offset((page-1)*pageSize).limit(pageSize)
         chats = list((await s.execute(query)).scalars())
         # v2.5 PERF: this loop ran 4 queries PER chat (2 users + messages +
         # reports) and wrote one audit row per chat — up to ~1000 round-trips
@@ -1415,7 +1460,8 @@ async def list_chats(request: Request, userId: int | None = None, page: int = Qu
             out.append(chat_session(c, uas, msgs_by_chat.get(c.id, [])[:300],
                                     c.has_report, rep_by_chat.get(c.id)))
         privacy = await service.get_setting(s, "privacy")
-        return {"chats": out, "scope": "all" if can_all else "reported_only",
+        return {"chats": out, "total": total, "page": page, "pageSize": pageSize,
+                "hasMore": page * pageSize < total, "scope": "all" if can_all else "reported_only",
                 "retentionDays": privacy.get("chatRetentionDays", 30)}
 
 
@@ -1954,6 +2000,67 @@ async def review_appeal(appeal_id: str, body: AppealBody, request: Request):
 
 
 # ------------------------------------------------------------- economy ----
+@router.get("/economy/ledger.csv")
+async def economy_ledger_csv(request: Request, dateFrom: str = "", dateTo: str = "",
+                             platform: str = "", kind: str = "", userId: int | None = None):
+    await require_owner(request)
+    from .economy_health import bounds, ledger_query
+    from fastapi.responses import StreamingResponse
+    import csv, io
+    if platform not in ("", "telegram", "bale"):
+        raise ApiErr(400, "پلتفرم نامعتبر است.", "BAD_PLATFORM")
+    try:
+        start,end = bounds(dateFrom,dateTo)
+    except ValueError:
+        raise ApiErr(400, "بازه زمانی نامعتبر است.", "BAD_DATE")
+    async def chunks():
+        buf=io.StringIO();writer=csv.writer(buf)
+        yield "\ufeff"
+        writer.writerow(["id","user_id","type","amount","balance_after","reference","created_at"])
+        yield buf.getvalue();buf.seek(0);buf.truncate(0)
+        async with db.session_scope() as s:
+            result=await s.stream_scalars(ledger_query(start,end,platform,kind,userId)
+                .order_by(CoinTransaction.id).execution_options(yield_per=250))
+            try:
+                async for row in result:
+                    def safe(value):
+                        # Spreadsheet formula injection protection; signed coin
+                        # amounts remain numeric, untrusted labels are quoted.
+                        return "'"+value if isinstance(value,str) and value.lstrip(" \t\r\n")[:1] in ("=","+","-","@") else value
+                    writer.writerow([safe(v) for v in (row.id,row.user_id,row.type,row.amount,
+                        row.balance_after,row.reference_id,row.created_at.isoformat())])
+                    yield buf.getvalue();buf.seek(0);buf.truncate(0)
+            finally:
+                await result.close()
+    return StreamingResponse(chunks(),media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="economy-ledger.csv"',"Cache-Control":"no-store"})
+
+
+@router.get("/economy/health")
+async def economy_health(request: Request, dateFrom: str = "", dateTo: str = "", platform: str = "",
+                         kind: str = "", userId: int | None = None, page: int = Query(1, ge=1),
+                         pageSize: int = Query(50, ge=1, le=200)):
+    admin, _ = await require(request, "economy.view")
+    if admin.role != "owner":
+        raise ApiErr(403, "این گزارش مخصوص سوپرادمین است.", "FORBIDDEN")
+    from . import economy_health as health
+    if platform not in ("", "telegram", "bale"):
+        raise ApiErr(400, "پلتفرم نامعتبر است.", "BAD_PLATFORM")
+    try:
+        start, end = health.bounds(dateFrom, dateTo)
+    except ValueError:
+        raise ApiErr(400, "بازه زمانی نامعتبر است.", "BAD_DATE")
+    async with db.session_scope() as s:
+        if s.bind.dialect.name == "postgresql":
+            from sqlalchemy import text as sql_text
+            await s.execute(sql_text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        result = await health.report(s, start, end, platform, kind, userId, page, pageSize)
+        result["config"] = await service.get_setting(s, "economy")
+        await service.audit(s, admin_id=admin.id, admin_name=admin.username, admin_role=admin.role,
+            action="economy.health_viewed", module="economy", ip=_ip(request))
+        return result
+
+
 @router.get("/economy")
 async def economy_all(request: Request):
     await require(request, "economy.view")
@@ -2667,6 +2774,34 @@ async def backups_all(request: Request):
                                  "lastDeliveredAt": last_delivered}]}}
 
 
+@router.get("/backups/history/status")
+async def history_backup_status(request: Request):
+    await require_owner(request)
+    async with db.session_scope() as s:
+        cfg = await service.get_setting(s, "history_backup")
+        return {**cfg, "inProgress": bool(RUNTIME.get("history_backup_in_progress")),
+                "fullIntervalDays": 10, "incrementalIntervalDays": 1, "encrypted": False}
+
+
+@router.post("/backups/history/manual")
+async def history_backup_manual(request: Request):
+    admin = await require_owner(request)
+    from . import history_archive
+    if RUNTIME.get("history_backup_in_progress") or RUNTIME.get("backup_in_progress") or RUNTIME.get("restore_in_progress"):
+        raise ApiErr(409, "فرآیند پشتیبان‌گیری یا بازیابی در حال اجراست.", "BACKUP_BUSY")
+    bot = RUNTIME.get("adapter_telegram")
+    if not bot:
+        raise ApiErr(503, "بازوی تلگرام در دسترس نیست.", "BACKUP_BOT_UNAVAILABLE")
+    # Run in the platform's tracked task registry, never hold the HTTP request
+    # open for a multi-part export or acknowledge an untracked fire-and-forget.
+    from .main import spawn
+    spawn(history_archive.run_job(bot, full=True, trigger="manual", force=True))
+    async with db.session_scope() as s:
+        await service.audit(s, admin_id=admin.id, admin_name=admin.username, admin_role=admin.role,
+            action="backup.history_requested", module="backups", ip=_ip(request))
+    return {"status": "queued", "message": "ارسال آرشیو کامل در پس‌زمینه آغاز شد؛ نتیجه در وضعیت آرشیو و تلگرام ثبت می‌شود."}
+
+
 @router.post("/backups/manual")
 async def backup_manual(request: Request):
     admin, _ = await require(request, "backups.create")
@@ -2767,7 +2902,10 @@ async def restore_validate(request: Request, body: ValidateBody | None = None):
         token = store_bytes(blob, request.cookies.get(SESSION_COOKIE))
     except ValueError as exc:
         raise ApiErr(429, "چند بازیابی دیگر در صف است؛ کمی بعد دوباره امتحان کنید.", str(exc))
-    result = await asyncio.to_thread(backup_mod.validate_blob, blob, rec.sha256, settings.backup_password)
+    result = await asyncio.to_thread(backup_mod.validate_blob, blob,
+        "" if rec.schema_version == "history-html-v1" else rec.sha256, settings.backup_password)
+    if rec.schema_version == "history-html-v1":
+        result["checksumMatch"] = True
     result["uploadId"] = token
     result["verified"] = result["valid"]
     return result

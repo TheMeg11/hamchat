@@ -828,6 +828,7 @@ async def test_anon_link_flow(adapters):
         "text": f"/start m{code}"}})
     await bot_mod.process_update("telegram", {"update_id": 3012, "message": {
         "message_id": 13, "chat": {"id": 951}, "from": {"id": 951}, "text": "سلام ناشناس!"}})
+    await open_latest_anon(bot_mod, 950)
     assert any("سلام ناشناس!" in str(t[1]) for t in tg.sent)  # delivered to owner (chat 950)
     delivered = [t for t in tg.sent if t[0] == "950" and "سلام ناشناس!" in str(t[1])]
     assert delivered
@@ -839,6 +840,7 @@ async def test_anon_link_flow(adapters):
         "text": f"/start msg_{code}"}})
     await bot_mod.process_update("telegram", {"update_id": 3004, "message": {
         "message_id": 5, "chat": {"id": 952}, "from": {"id": 952}, "text": "پیام از لینک قدیمی"}})
+    await open_latest_anon(bot_mod, 950)
     assert any(t[0] == "950" and "پیام از لینک قدیمی" in str(t[1]) for t in tg.sent)
 
 
@@ -880,11 +882,12 @@ async def test_anon_message_hub_explicit_flow(adapters):
     assert any(m[0] == "960" and "همچت پیدا شد" in str(m[1]) for m in tg.sent)
     await bot_mod.process_update("telegram", {"update_id": 3104, "message": {
         "message_id": 4, "chat": {"id": 960}, "from": {"id": 960}, "text": "پیام محرمانه"}})
+    await open_latest_anon(bot_mod, 961)
     # target received the anonymous message (never any sender identity)
     assert any(t_[0] == "961" and "پیام محرمانه" in str(t_[1]) for t_ in tg.sent)
     # sender now gets the explicit delivery confirmation
     sender_msgs = [str(t_[1]) for t_ in tg.sent if t_[0] == "960"]
-    assert any("ناشناس ارسال شد" in m for m in sender_msgs)
+    assert any("پیام ناشناست با موفقیت ارسال شد" in m for m in sender_msgs)
     assert not any("عضو ربات نیست" in m for m in sender_msgs[-2:])
 
 
@@ -1592,6 +1595,7 @@ async def test_anon_reply_report_block(adapters):
     tg.sent.clear()
     await bot_mod.process_update("bale", {"update_id": 500102, "message": {
         "message_id": 3, "chat": {"id": 991}, "from": {"id": 991}, "text": "پیام دوم"}})
+    await open_latest_anon(bot_mod, 990)
     owner_msgs = [t for t in tg.sent if t[0] == "990"]
     assert any("پیام دوم" in str(t[1]) for t in owner_msgs)
     # thread exists
@@ -2809,6 +2813,7 @@ async def test_anon_gate_conversion(adapters):
     # their first message is delivered anonymously to the link owner
     await bot_mod.process_update("telegram", {"update_id": 3121, "message": {
         "message_id": 9, "chat": {"id": 971}, "from": {"id": 971}, "text": "سلام از لینک!"}})
+    await open_latest_anon(bot_mod, 970)
     assert any(t[0] == "970" and "سلام از لینک!" in str(t[1]) for t in tg.sent)
 
 
@@ -2881,6 +2886,7 @@ async def test_friends_flow(adapters):
     tg.sent.clear()
     await bot_mod.process_update("telegram", {"update_id": 3314, "message": {
         "message_id": 40, "chat": {"id": 980}, "from": {"id": 980}, "text": "سلام دوست ناشناس!"}})
+    await open_latest_anon(bot_mod, 981)
     assert any(t[0] == "981" and "سلام دوست ناشناس!" in str(t[1]) for t in tg.sent)
     # remove: frdel_ asks for explicit confirmation first (spec §15)
     await bot_mod.process_update("telegram", {"update_id": 3315, "callback_query": {
@@ -4222,3 +4228,10 @@ async def test_coin_watch_ignores_rollbacks_free_pass_and_idle_users(adapters):
     await svc.drain_coin_events()
     assert tr("fa", "coins_out_self") in _texts(tg)
     assert tr("fa", "coins_out_partner") in _texts(bale)
+
+
+async def open_latest_anon(bot_mod, recipient):
+    async with db.session_scope() as s:
+        rec = await s.scalar(select(db.AnonMessage).order_by(db.AnonMessage.id.desc()).limit(1))
+    await bot_mod.handle_callback("telegram", {"id": "open", "from": {"id": recipient},
+        "message": {"chat": {"id": recipient}, "message_id": 1}, "data": f"anono_{rec.id}"})

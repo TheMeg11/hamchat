@@ -567,6 +567,9 @@ class AnonMessage(Base):
     status: Mapped[str] = mapped_column(String(24), default="stored")
     is_reply: Mapped[bool] = mapped_column(Boolean, default=False)
     legacy_snapshot: Mapped[bool] = mapped_column(Boolean, default=False)
+    confirmation_message_id: Mapped[Optional[int]] = mapped_column(BigInteger, default=None)
+    opened_at: Mapped[Optional[datetime]] = mapped_column(DateTime(), default=None)
+    media_payload: Mapped[Optional[dict]] = mapped_column(JSON, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=utcnow, index=True)
 
 

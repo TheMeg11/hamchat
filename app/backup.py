@@ -26,10 +26,11 @@ PART_SIZE = 18 * 1024 * 1024  # retrievable via getFile (20 MiB download cap)
 # Keep queued receipts through restore; never resurrect old authenticated sessions.
 EXCLUDED_TABLES = {"update_inbox", "web_sessions", "login_challenges"}
 BACKUP_TABLES = [t.name for t in db.Base.metadata.sorted_tables if t.name not in EXCLUDED_TABLES]
+HISTORY_CONTENT_TABLES = {"chat_messages", "anon_messages"}
 MODEL_BY_TABLE = {t.name: t for t in db.Base.metadata.sorted_tables}
 
 
-async def _export(session, compressed=False) -> bytes:
+async def _export(session, compressed=False, *, include_history=True) -> bytes:
     """Stream rows to a bounded spool, no all-table Python object graph.
 
     Gzip output is generated incrementally; AES-GCM is bounded by backup_max_bytes.
@@ -39,11 +40,14 @@ async def _export(session, compressed=False) -> bytes:
     def encode(value):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"),
                           default=lambda x: x.isoformat()).encode()
+    tables = [name for name in BACKUP_TABLES if include_history or name not in HISTORY_CONTENT_TABLES]
     counts = {}
-    for name in BACKUP_TABLES:
+    for name in tables:
         counts[name] = (await session.execute(select(func_count(MODEL_BY_TABLE[name].c[next(iter(MODEL_BY_TABLE[name].primary_key.columns)).name])))).scalar_one()
     manifest = {"format":"kanar-db-backup", "version":1, "schema_version":"1.0.0",
-        "created_at":utcnow().isoformat(), "table_order":BACKUP_TABLES, "row_counts":counts}
+        "created_at":utcnow().isoformat(), "table_order":tables, "row_counts":counts,
+        "scope": "full" if include_history else "operational",
+        "excluded_history": [] if include_history else sorted(HISTORY_CONTENT_TABLES)}
     with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as spool:
         stream = gzip.GzipFile(fileobj=spool, mode="wb", compresslevel=6) if compressed else spool
         expanded = 0
@@ -56,7 +60,7 @@ async def _export(session, compressed=False) -> bytes:
             if spool.tell() > settings.backup_max_bytes:
                 raise ValueError("BACKUP_SIZE_LIMIT")
         write(b'{"manifest":' + encode(manifest) + b',"data":{')
-        for ti, name in enumerate(BACKUP_TABLES):
+        for ti, name in enumerate(tables):
             write((b"," if ti else b"") + encode(name) + b":[")
             result = await session.stream(select(MODEL_BY_TABLE[name]).execution_options(yield_per=250))
             first = True
@@ -64,7 +68,10 @@ async def _export(session, compressed=False) -> bytes:
                 async for rows in result.mappings().partitions(250):
                     # Only one batch of rows is live at once.
                     for row in rows:
-                        write((b"" if first else b",") + encode(dict(row)))
+                        data = dict(row)
+                        if not include_history and name == "anon_threads":
+                            data["last_text"] = None
+                        write((b"" if first else b",") + encode(data))
                         first = False
             finally:
                 await result.close()
@@ -152,6 +159,22 @@ async def _restore_into(session, payload: dict) -> dict:
     rows load in manifest (parent-first) order."""
     order = payload.get("manifest", {}).get("table_order") or BACKUP_TABLES
     loaded: dict[str, int] = {}
+    preserve_history = payload.get("manifest", {}).get("scope") == "operational"
+    if preserve_history:
+        # Transaction-local staging keeps arbitrarily large history on the DB,
+        # not in Python RAM. Foreign keys are never disabled. If the restored
+        # parents cannot support newer history, abort the entire replacement.
+        for name in sorted(HISTORY_CONTENT_TABLES):
+            await session.execute(text(f"DROP TABLE IF EXISTS keep_{name}"))
+            await session.execute(text(f"CREATE TEMP TABLE keep_{name} AS SELECT * FROM {name}"))
+        for name, query in (
+            ("keep_chat_people", "SELECT id,user_a_id,user_b_id FROM chats WHERE id IN (SELECT chat_id FROM keep_chat_messages)"),
+            ("keep_anon_people", "SELECT id,owner_id,sender_id FROM anon_threads WHERE id IN (SELECT thread_id FROM keep_anon_messages)"),
+            ("keep_history_users", "SELECT id,platform,platform_user_id FROM users WHERE id IN (SELECT sender_id FROM keep_chat_messages UNION SELECT sender_id FROM keep_anon_messages UNION SELECT recipient_id FROM keep_anon_messages UNION SELECT user_a_id FROM chats WHERE id IN (SELECT chat_id FROM keep_chat_messages) UNION SELECT user_b_id FROM chats WHERE id IN (SELECT chat_id FROM keep_chat_messages))")):
+            await session.execute(text(f"DROP TABLE IF EXISTS {name}"))
+            await session.execute(text(f"CREATE TEMP TABLE {name} AS {query}"))
+        await session.execute(text("DROP TABLE IF EXISTS keep_anon_text"))
+        await session.execute(text("CREATE TEMP TABLE keep_anon_text AS SELECT id, last_text FROM anon_threads"))
     for table in reversed(db.Base.metadata.sorted_tables):
         if table.name == "update_inbox":
             continue
@@ -166,6 +189,31 @@ async def _restore_into(session, payload: dict) -> dict:
         if rows:
             await _insert_rows(session, table, [_coerce(table, r) for r in rows])
         loaded[tname] = len(rows)
+    if preserve_history:
+        for saved, restored, identity in (
+            ("keep_chat_people", "chats", ("user_a_id","user_b_id")),
+            ("keep_anon_people", "anon_threads", ("owner_id","sender_id")),
+            ("keep_history_users", "users", ("platform","platform_user_id"))):
+            changed = " OR ".join(f"p.{c} != k.{c}" for c in identity)
+            conflicts = await session.scalar(text(f"SELECT COUNT(*) FROM {saved} k LEFT JOIN {restored} p ON p.id=k.id WHERE p.id IS NULL OR {changed}"))
+            if conflicts:
+                raise ValueError("HISTORY_PARENT_CONFLICT: retained history refers to newer or different identities; restore cancelled without deleting history")
+            await session.execute(text(f"DROP TABLE {saved}"))
+        for name, parent, fk in (("chat_messages", "chats", "chat_id"),
+                                  ("anon_messages", "anon_threads", "thread_id")):
+            orphan = await session.scalar(text(f"SELECT COUNT(*) FROM keep_{name} m LEFT JOIN {parent} p ON p.id=m.{fk} WHERE p.id IS NULL"))
+            sender_orphan = await session.scalar(text(f"SELECT COUNT(*) FROM keep_{name} m LEFT JOIN users u ON u.id=m.sender_id WHERE u.id IS NULL"))
+            recipient_orphan = 0
+            if name == "anon_messages":
+                recipient_orphan = await session.scalar(text("SELECT COUNT(*) FROM keep_anon_messages m LEFT JOIN users u ON u.id=m.recipient_id WHERE u.id IS NULL"))
+            if orphan or sender_orphan or recipient_orphan:
+                raise ValueError("HISTORY_PARENT_CONFLICT: this backup predates retained history; no data changed. Restore to a separate empty database or use a newer operational backup.")
+            columns = ", ".join(c.name for c in MODEL_BY_TABLE[name].columns)
+            await session.execute(text(f"INSERT INTO {name} ({columns}) SELECT {columns} FROM keep_{name}"))
+            await session.execute(text(f"DROP TABLE keep_{name}"))
+        await session.execute(text("UPDATE anon_threads SET last_text=(SELECT last_text FROM keep_anon_text WHERE keep_anon_text.id=anon_threads.id) WHERE id IN (SELECT id FROM keep_anon_text)"))
+        await session.execute(text("DROP TABLE keep_anon_text"))
+        await session.execute(text("UPDATE chats SET message_count=(SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id=chats.id) WHERE message_count < (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id=chats.id)"))
     # v2.4.3: rows are inserted with their EXPLICIT ids, which does NOT
     # advance the Postgres identity sequences — the first write after the
     # restore then collides with a restored id (UniqueViolationError on
@@ -201,7 +249,7 @@ async def _restore_into(session, payload: dict) -> dict:
     return {"tables": len(loaded), "rows": sum(loaded.values())}
 
 
-async def create_backup(session, trigger: str, created_by: str = "system") -> BackupRecord:
+async def create_backup(session, trigger: str, created_by: str = "system", *, include_history: bool | None = None) -> BackupRecord:
     if not settings.backup_password or len(settings.backup_password) < 16:
         raise ValueError("BACKUP_PASSWORD must contain at least 16 characters")
     stamp = utcnow().strftime("%Y%m%d_%H%M%S")
@@ -210,7 +258,9 @@ async def create_backup(session, trigger: str, created_by: str = "system") -> Ba
         schema_version="1.0.0", created_by=created_by)
     if session.bind.dialect.name == "postgresql" and not session.in_transaction():
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-    comp = await _export(session, compressed=True)
+    if include_history is None:
+        include_history = trigger == "restore_rb"
+    comp = await _export(session, compressed=True, include_history=include_history)
     blob, checksum = await asyncio.to_thread(security.encrypt_backup, comp, settings.backup_password)
     rec.encrypted, rec.cipher = True, "AES-256-GCM / scrypt"
     rec.size_bytes, rec.sha256 = len(blob), checksum
@@ -257,7 +307,7 @@ async def deliver_backup(bot, rec: BackupRecord, blob: bytes, owner_id: int) -> 
 
 
 async def run_backup_job(bot, trigger: str, created_by: str = "system") -> Optional[BackupRecord]:
-    if RUNTIME.get("backup_in_progress") or RUNTIME.get("restore_in_progress"):
+    if RUNTIME.get("backup_in_progress") or RUNTIME.get("restore_in_progress") or RUNTIME.get("history_backup_in_progress"):
         return None
     RUNTIME["backup_in_progress"] = True
     lock_conn = None
@@ -290,7 +340,8 @@ async def run_backup_job(bot, trigger: str, created_by: str = "system") -> Optio
             for r in old.scalars():
                 await session.delete(r)
             today = service.tehran_day()
-            cfg["lastRunDate"] = today
+            if ok:
+                cfg["lastRunDate"] = today
             await service.set_setting(session, "backup", cfg)
             return rec
     finally:
@@ -324,6 +375,9 @@ def _load_payload(blob: bytes, password: str) -> tuple[dict, bool]:
     Raises ValueError with a user-safe message on any failure."""
     if len(blob) > settings.restore_max_bytes:
         raise ValueError("ARCHIVE_SIZE_LIMIT")
+    if blob.lstrip().startswith(b"<!doctype html>"):
+        from .history_archive import decode_archive
+        return decode_archive(blob), False
     if blob[:5] == security.BACKUP_MAGIC:
         if not password:
             raise ValueError("ENCRYPTED_NO_PASSWORD")
@@ -353,7 +407,7 @@ def validate_blob(blob: bytes, expected_sha256: str = "", password: str = "") ->
             result["warnings"].append("این فایل رمزنگاری‌شده است؛ رمز بازیابی لازم است "
                                       "(کلید BACKUP_PASSWORD زمان تهیه پشتیبان لازم است).")
             return result
-    elif blob[:2] == GZIP_MAGIC:
+    elif blob[:2] == GZIP_MAGIC or blob.lstrip().startswith(b"<!doctype html>"):
         result["encrypted"] = False
     else:
         result["warnings"].append("فرمت آرشیو ناشناخته است (نه gzip و نه KNRB1).")
@@ -367,11 +421,16 @@ def validate_blob(blob: bytes, expected_sha256: str = "", password: str = "") ->
         result["warnings"].append("محتوای آرشیو معتبر نیست.")
         return result
     manifest = payload.get("manifest", {})
-    if manifest.get("format") != "kanar-db-backup":
+    from .history_archive import FORMAT as HISTORY_FORMAT
+    if manifest.get("format") not in ("kanar-db-backup", HISTORY_FORMAT):
         result["warnings"].append("فرمت آرشیو ناشناخته است.")
         return result
+    if manifest.get("scope") == "operational":
+        result["warnings"].append("این بکاپ فاقد محتوای پیام‌هاست؛ آرشیو HTML تاریخچه جداگانه بازیابی می‌شود. تاریخچه موجود حفظ می‌شود؛ تعارض والدها باعث لغو کامل بازیابی خواهد شد.")
     result["schemaVersion"] = str(manifest.get("schema_version", "?"))
-    result["compatible"] = result["schemaVersion"] == result["currentSchemaVersion"]
+    result["compatible"] = result["schemaVersion"] in (result["currentSchemaVersion"], "history-html-v1")
+    if manifest.get("format") == HISTORY_FORMAT:
+        result["warnings"].append("آرشیو HTML: فقط تاریخچه‌های مفقود اضافه می‌شوند؛ کیف پول و تنظیمات تغییر نمی‌کنند. کاربران مفقود فقط به شکل پروفایل تاریخی غیرفعال با موجودی صفر ساخته می‌شوند. ابتدا بکاپ عملیاتی را بازیابی کنید.")
     if not result["compatible"]:
         result["warnings"].append("نسخه اسکیمای آرشیو با نسخه فعلی متفاوت است.")
     result["valid"] = result["compatible"] and result["checksumMatch"] is not False
@@ -381,7 +440,7 @@ def validate_blob(blob: bytes, expected_sha256: str = "", password: str = "") ->
 
 
 async def execute_restore(blob: bytes, password: str = "") -> dict:
-    if RUNTIME.get("restore_in_progress") or RUNTIME.get("backup_in_progress"):
+    if RUNTIME.get("restore_in_progress") or RUNTIME.get("backup_in_progress") or RUNTIME.get("history_backup_in_progress"):
         raise ValueError("RESTORE_BUSY")
     RUNTIME["restore_in_progress"] = True
     lock_conn = None
@@ -401,7 +460,7 @@ async def execute_restore(blob: bytes, password: str = "") -> dict:
         else:
             raise ValueError("RESTORE_DRAIN_TIMEOUT")
         payload, _ = await asyncio.to_thread(_load_payload, blob, password)
-        if payload.get("manifest", {}).get("schema_version") != "1.0.0":
+        if payload.get("manifest", {}).get("schema_version") not in ("1.0.0", "history-html-v1"):
             raise ValueError("INCOMPATIBLE_SCHEMA")
         async with session_scope() as s:
             rec, snapshot = await create_backup(s, "restore_rb", "system")
@@ -417,7 +476,11 @@ async def execute_restore(blob: bytes, password: str = "") -> dict:
         # Replacement is ONE transaction. Any failure rolls back the original DB.
         try:
             async with session_scope() as s:
-                stats = await _restore_into(s, payload)
+                if payload.get("manifest", {}).get("schema_version") == "history-html-v1":
+                    from .history_archive import merge_archive
+                    stats = await merge_archive(s, payload)
+                else:
+                    stats = await _restore_into(s, payload)
                 cfg = await service.get_setting(s, "app")
                 cfg["maintenanceMode"] = False
                 await service.set_setting(s, "app", cfg)
@@ -425,7 +488,7 @@ async def execute_restore(blob: bytes, password: str = "") -> dict:
                 await s.execute(delete(db.WebSession))
                 await s.execute(delete(db.LoginChallenge))
                 snapshot_record["delivery_status"] = rec.delivery_status if bot else "local"
-                s.add(BackupRecord(**snapshot_record))
+                await s.merge(BackupRecord(**snapshot_record))
             service.invalidate_cache()
             return {"status":"succeeded", "rollbackSnapshotId":emergency_id,
                 "maintenanceEnabled":False, "durationSec":round(asyncio.get_running_loop().time()-t0, 1),
@@ -453,12 +516,20 @@ async def fetch_record_blob(bot, rec: BackupRecord) -> bytes:
     if bot is None:
         raise ValueError("BOT_UNAVAILABLE")
     buf = bytearray()
+    part_hashes = []
     for p in parts:
-        buf.extend(await bot.download_file(p["file_id"], 20 * 1024 * 1024))
+        chunk = await bot.download_file(p["file_id"], 20 * 1024 * 1024)
+        digest = security.sha256_hex(chunk)
+        if rec.schema_version == "history-html-v1" and p.get("sha256") != digest:
+            raise ValueError("CHECKSUM_MISMATCH")
+        part_hashes.append(digest)
+        buf.extend(chunk)
         if len(buf) > settings.restore_max_bytes:
             raise ValueError("ARCHIVE_SIZE_LIMIT")
     blob = bytes(buf)
-    if rec.sha256 and security.sha256_hex(blob) != rec.sha256:
+    digest = (security.sha256_hex("".join(part_hashes).encode())
+              if rec.schema_version == "history-html-v1" else security.sha256_hex(blob))
+    if rec.sha256 and digest != rec.sha256:
         raise ValueError("CHECKSUM_MISMATCH")
     return blob
 

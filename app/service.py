@@ -54,6 +54,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "enableSupportTickets": True, "defaultLanguage": "fa",
             "maxMessageLength": 4000, "supportBotHandle": "@kanarchatbot",
             "paymentsTelegramEnabled": True, "paymentsBaleEnabled": False},
+    "history_backup": {},
     "privacy": {"chatRetentionDays": 30, "accountDeletionGraceHours": 0,
                 "deleteChatsOnAccountDeletion": True,
                 "privacyPolicyFa": "", "rulesFa": "", "autoPurgeSchedule": "hourly",
@@ -125,7 +126,7 @@ def invalidate_cache():
 
 async def get_setting(session, key: str) -> Any:
     # Never cache coordination flags or read-your-own pending writes.
-    cacheable = key in DEFAULT_SETTINGS and not session.info.get("settings_changed")
+    cacheable = key in DEFAULT_SETTINGS and key != "history_backup" and not session.info.get("settings_changed")
     cached = _SETTINGS_CACHE.get(key) if cacheable else None
     if cached and time.monotonic() - cached[0] < 15:
         return copy.deepcopy(cached[1])

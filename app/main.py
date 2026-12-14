@@ -345,13 +345,31 @@ async def scheduler_loop() -> None:
         now = asyncio.get_running_loop().time()
         if now - last_purge > 3600:
             async def purge():
+                # Never run automatic retention ahead of the first archive,
+                # or while successful history delivery is stale/failing.
+                from . import history_archive
+                async with session_scope() as s:
+                    cfg = await service.get_setting(s, "history_backup")
+                    backup_cfg = await service.get_setting(s, "backup")
+                if not backup_cfg.get("autoBackupEnabled", True):
+                    return
+                if not cfg.get("lastSuccessAt"):
+                    task = RUNTIME.get("history_scheduler_task")
+                    if task is None or task.done():
+                        RUNTIME["history_scheduler_task"] = spawn(history_archive.run_job(
+                            RUNTIME.get("adapter_telegram"), full=True))
+                    return
+                else:
+                    from datetime import datetime
+                    if utcnow() - datetime.fromisoformat(cfg["lastSuccessAt"]) > timedelta(hours=24):
+                        return
                 async with session_scope() as s:
                     await service.purge_expired(s)
             await run(purge)
             last_purge = now
         from .reconnect import recover
         for job in (recover, expire_bans, enforce_search_timeout, enforce_idle_timeout,
-                    run_match_tick, process_broadcasts, maybe_daily_backup):
+                    run_match_tick, process_broadcasts, maybe_daily_backup, maybe_history_backup):
             await run(job)
         from . import growth
         await run(growth.notify_stale_queue_waiters)
@@ -595,6 +613,38 @@ async def _run_broadcast(bid: int, active: set) -> None:
         active.discard(bid)
 
 
+async def maybe_history_backup() -> None:
+    # Large exports must not stall match ticks, moderation expiry or inbox work.
+    task = RUNTIME.get("history_scheduler_task")
+    if task is not None and not task.done():
+        return
+    from . import history_archive
+    RUNTIME["history_scheduler_task"] = spawn(
+        history_archive.maybe_archive(RUNTIME.get("adapter_telegram")))
+
+
+async def shutdown_backup() -> None:
+    """Best effort only: SIGKILL/OOM cannot run lifespan cleanup.
+
+    Keep the total budget below Railway's configured termination grace period.
+    Timed-out jobs never advance their success marker.
+    """
+    bot = RUNTIME.get("adapter_telegram")
+    if not bot or not settings.production:
+        return
+    async with session_scope() as s:
+        cfg = await service.get_setting(s, "backup")
+    if not cfg.get("autoBackupEnabled", True):
+        return
+    from . import history_archive
+    for job in (lambda: backup_mod.run_backup_job(bot, "shutdown"),
+                lambda: history_archive.run_job(bot, full=False, trigger="shutdown", force=True)):
+        try:
+            await asyncio.wait_for(job(), timeout=10)
+        except Exception:
+            log.exception("best-effort shutdown backup failed or timed out")
+
+
 async def maybe_daily_backup() -> None:
     """Daily encrypted backup at 03:00 Asia/Tehran, delivered via product bot."""
     now = service.tehran_now()
@@ -684,6 +734,7 @@ async def lifespan(app: FastAPI):
     except asyncio.TimeoutError:
         pass
     await live_balances.shutdown()
+    await shutdown_backup()
     for plat in ("telegram", "bale"):
         adp = RUNTIME.get(f"adapter_{plat}")
         if adp:
