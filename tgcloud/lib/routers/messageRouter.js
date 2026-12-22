@@ -19,7 +19,7 @@ import {
   claimDailyBonus,
   resolveUser,
 } from '../users.js';
-import { getActiveChat, enqueueSearch, dequeueSearch, isInQueue, partnerIdOf, formatPartnerCard } from '../matching.js';
+import { getActiveChat, enqueueSearch, dequeueSearch, isInQueue, partnerIdOf, formatPartnerCard, runMatchCycle } from '../matching.js';
 import { relayChatMessage, endChat, extractMedia } from '../chat.js';
 import { deliverAnonMessage, getAnonOwnerByCode } from '../anonDm.js';
 import { listFriends, countLikesReceived, addMutualFriend, getFriendInviteOwner } from '../friends.js';
@@ -75,7 +75,7 @@ export async function promptRegistrationStep(user, step) {
   if (step === 'rules') {
     await setState(user.id, { step: 'rules' });
     await sendText(user.tgId, tr(user.language, 'rules_full'), {
-      reply_markup: inline([[btn(tr(user.language, 'accept_rules_btn') || '✅ قوانین را می‌پذیرم', 'reg_accept')]]),
+      reply_markup: inline([[btn(tr(user.language, 'accept'), 'reg_accept')]]),
     });
     return;
   }
@@ -96,8 +96,10 @@ export async function promptRegistrationStep(user, step) {
     await sendText(
       user.tgId,
       user.language === 'en'
-        ? '🎂 Send your birthdate (e.g. `2000-05-14` or Jalali `1380-02-24`). Minimum age is 13.'
-        : '🎂 تاریخ تولدت رو به صورت شمسی یا میلادی بفرست (مثلاً `1380-02-24` یا `2001-05-14`). حداقل سن ۱۳ سال است.',
+        ? '🎂 Send your birthdate (e.g. 2000-05-14 or Jalali 1380-02-24). Minimum age is 13.'
+        : user.language === 'ru'
+          ? '🎂 Отправьте дату рождения (например, 2000-05-14). Минимальный возраст — 13 лет.'
+          : '🎂 تاریخ تولدت رو به صورت شمسی یا میلادی بفرست (مثلاً 1380-02-24 یا 2001-05-14). حداقل سن ۱۳ سال است.',
     );
     return;
   }
@@ -289,7 +291,8 @@ async function handleAction(user, action) {
     const chat = await getActiveChat(user.id);
     if (chat) await endChat(chat.id, user.id, 'next');
     await enqueueSearch(user, 'everyone');
-    await showHomeMenu(user, '🔍 در حال جستجوی همچت جدید...');
+    await showHomeMenu(user, tr(user.language, 'searching'));
+    await runMatchCycle({ maxPairs: 2 }).catch(() => {});
     return;
   }
   if (action === 'chat_end') {
@@ -393,7 +396,7 @@ export async function routeMessage(msg) {
   if (cmd === '/file') {
     if (!(await isSuperadminByTgId(user.tgId))) return;
     if (!cmdArg) {
-      await sendText(user.tgId, 'استفاده: `/file <file_id>`');
+      await sendText(user.tgId, 'استفاده: /file <file_id>');
       return;
     }
     await sendFileLookup(user.tgId, user.language, cmdArg);
@@ -425,7 +428,7 @@ export async function routeMessage(msg) {
       const owner = await getAnonOwnerByCode(cmdArg.slice(1));
       if (owner && owner.id !== user.id && isRegistered(user)) {
         await setState(user.id, { step: 'anon_send', targetUserId: owner.id });
-        await sendText(user.tgId, '💌 پیامت رو بنویس یا رسانه بفرست تا کاملاً ناشناس ارسال بشه (یا `/cancel`):');
+        await sendText(user.tgId, '💌 پیامت رو بنویس یا رسانه بفرست تا کاملاً ناشناس ارسال بشه (یا /cancel):');
         return;
       }
     } else if (cmdArg.startsWith('g') && cmdArg.length >= 10) {
@@ -496,7 +499,7 @@ export async function routeMessage(msg) {
       const normalized = toAsciiDigits(rawText).replace(/[\/\.]/g, '-');
       const parts = normalized.split('-').map(Number);
       if (parts.length !== 3 || parts.some((n) => !Number.isInteger(n))) {
-        await sendText(user.tgId, '⚠️ فرمت تاریخ نامعتبر است. مثال: `1380-02-24` یا `2001-05-14`');
+        await sendText(user.tgId, '⚠️ فرمت تاریخ نامعتبر است. مثال: 1380-02-24 یا 2001-05-14');
         return;
       }
       let gy, gm, gd, cal;
@@ -591,7 +594,7 @@ export async function routeMessage(msg) {
     if (st.step === 'anon_lookup') {
       const target = await resolveUser(rawText);
       if (!target || target.status !== 'active') {
-        await sendText(user.tgId, '❌ عضو ربات نیست. دوباره آیدی یا `@username` رو بفرست (یا `/cancel`):');
+        await sendText(user.tgId, '❌ عضو ربات نیست. دوباره آیدی یا @username رو بفرست (یا /cancel):');
         return;
       }
       if (target.id === user.id) {
@@ -637,7 +640,7 @@ export async function routeMessage(msg) {
     }
     if (st.step === 'prof_photo') {
       if (!msg.photo?.length) {
-        await sendText(user.tgId, '📷 یک عکس بفرست (یا `/cancel`):');
+        await sendText(user.tgId, '📷 یک عکس بفرست (یا /cancel):');
         return;
       }
       await db.update(users).set({ photoFileId: msg.photo[msg.photo.length - 1].file_id }).where(eq(users.id, user.id)).run();
