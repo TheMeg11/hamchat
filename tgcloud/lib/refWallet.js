@@ -78,9 +78,9 @@ export async function onPaymentRefundCommission(payment) {
       refBalance: sql`${users.refBalance} - ${amt}`,
       refEarnedTotal: sql`MAX(0, ${users.refEarnedTotal} - ${amt})`,
     })
-    .where(eq(users.id, orig.userId))
+    .where(and(eq(users.id, orig.userId), gte(users.refBalance, amt)))
     .returning({ refBalance: users.refBalance });
-  if (!updated) return null;
+  if (!updated) return { ok: false, reason: 'INSUFFICIENT_REF_BALANCE' };
 
   const [txn] = await db.insert(refWalletTxns).values({
     userId: orig.userId,
@@ -91,7 +91,17 @@ export async function onPaymentRefundCommission(payment) {
     paymentId: payment.id,
     note: 'Payment refunded',
   }).onConflictDoNothing({ target: refWalletTxns.reference }).returning();
-  return txn ?? null;
+  if (!txn) {
+    const winner = await db.select().from(refWalletTxns).where(eq(refWalletTxns.reference, revRef)).get();
+    if (winner && Number(winner.userId) === Number(orig.userId) && Number(winner.amountToman) === -amt) return winner;
+    // Compensate only our own balance mutation; never hide a conflicting key.
+    await db.update(users).set({
+      refBalance: sql`${users.refBalance} + ${amt}`,
+      refEarnedTotal: sql`${users.refEarnedTotal} + ${amt}`,
+    }).where(eq(users.id, orig.userId)).run();
+    return { ok: false, reason: 'IDEMPOTENCY_CONFLICT' };
+  }
+  return txn;
 }
 
 export async function convertToCoins(userId, amountToman) {

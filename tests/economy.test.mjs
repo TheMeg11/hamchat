@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resetDb, kv, db, apiCalls, BotApiError, setApiHandler } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { users, payments, memberGrants, shopQuotes, promoCodes } from '../tgcloud/schema.js';
+import { users, payments, invoiceOrders, memberGrants, shopQuotes, promoCodes } from '../tgcloud/schema.js';
 import { seedDefaults, setSetting, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
 import { ensureUser } from '../tgcloud/lib/users.js';
 import { creditCoins, debitCoins, createStarOrder, validateStarOrder, settleStarPayment, grantFreeCoins } from '../tgcloud/lib/economy.js';
@@ -109,6 +109,64 @@ test('Telegram Stars: order validation, expiry on pre-checkout only, idempotent 
   assert.equal(es.ok, true);
   const owned = await getOwnedEmojiSets(u.id);
   assert.equal(owned.has('leaves'), true);
+});
+
+test('Stars settlement recovers an interrupted order claim without accepting another charge', async () => {
+  const { user } = await ensureUser({ id: 4101, first_name: 'Recovery' });
+  const order = await createStarOrder(user.id, 75, 3, { packageId: 'recovery' });
+  await db.update(invoiceOrders).set({
+    paidAt: new Date(), status: 'paid', chargeId: 'chg_interrupted_claim',
+  }).where(eq(invoiceOrders.id, order.orderId)).run();
+  const message = {
+    from: { id: 4101 },
+    successful_payment: {
+      currency: 'XTR', total_amount: 3, invoice_payload: order.payload,
+      telegram_payment_charge_id: 'chg_interrupted_claim',
+    },
+  };
+  const recovered = await settleStarPayment(message);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.duplicate, true);
+  assert.equal((await db.select().from(users).where(eq(users.id, user.id)).get()).coinBalance, 75);
+  assert.equal(await db.$count(payments), 1);
+
+  const replay = await settleStarPayment(message);
+  assert.equal(replay.ok, true);
+  assert.equal(replay.duplicate, true);
+  assert.equal((await db.select().from(users).where(eq(users.id, user.id)).get()).coinBalance, 75);
+  const otherCharge = await settleStarPayment({
+    ...message,
+    successful_payment: { ...message.successful_payment, telegram_payment_charge_id: 'chg_different_charge' },
+  });
+  assert.equal(otherCharge.ok, false);
+  assert.equal(otherCharge.reason, 'PAYMENT_CHARGE_CONFLICT');
+  assert.equal((await db.select().from(users).where(eq(users.id, user.id)).get()).coinBalance, 75);
+});
+
+test('Stars settlement resumes fulfillment when only the payment row survived', async () => {
+  const { user } = await ensureUser({ id: 4102, first_name: 'Partial' });
+  const order = await createStarOrder(user.id, 40, 2, { packageId: 'partial' });
+  await db.update(invoiceOrders).set({
+    paidAt: new Date(), status: 'paid', chargeId: 'chg_partial_fulfillment',
+  }).where(eq(invoiceOrders.id, order.orderId)).run();
+  await db.insert(payments).values({
+    userId: user.id, recipientId: user.id, packageId: 'partial', coins: 40, amount: 2,
+    currency: 'XTR', status: 'succeeded', orderId: order.orderId,
+    chargeId: 'chg_partial_fulfillment', invoicePayload: order.payload,
+  }).run();
+  const message = {
+    from: { id: 4102 },
+    successful_payment: {
+      currency: 'XTR', total_amount: 2, invoice_payload: order.payload,
+      telegram_payment_charge_id: 'chg_partial_fulfillment',
+    },
+  };
+  const recovered = await settleStarPayment(message);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.duplicate, true);
+  assert.equal((await db.select().from(users).where(eq(users.id, user.id)).get()).coinBalance, 40);
+  await settleStarPayment(message);
+  assert.equal((await db.select().from(users).where(eq(users.id, user.id)).get()).coinBalance, 40);
 });
 
 test('commerce: gift price invariants, immutable quotes, promo, and blocked auto-refund', async () => {

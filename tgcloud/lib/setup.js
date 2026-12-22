@@ -27,6 +27,9 @@ export async function ensureBotSetup() {
         { command: 'bonus', description: 'پاداش روزانه' },
         { command: 'gift', description: 'ارسال هدیه' },
         { command: 'help', description: 'راهنما و قوانین' },
+        { command: 'terms', description: 'قوانین و شرایط' },
+        { command: 'support', description: 'پشتیبانی عمومی' },
+        { command: 'paysupport', description: 'پشتیبانی پرداخت' },
         { command: 'admin', description: 'پنل مدیریت' },
       ],
     });

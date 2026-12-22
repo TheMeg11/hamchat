@@ -26,6 +26,7 @@ import { extractMedia } from './chat.js';
 import { exportUserTranscriptToChat } from './messageExport.js';
 import { runLogicalBackup } from './backup.js';
 import { sendText } from './outbox.js';
+import { handleSupportAdminText } from './support.js';
 import { inline, btn, webAppBtn } from './keyboards.js';
 import { escapeHtml, formatInt, parseIntStrict, nowDate } from './text.js';
 
@@ -209,6 +210,10 @@ export async function handleAdminCallback(adminUser, data) {
       if (!res.ok) await sendText(adminUser.tgId, `⚠️ خطا در پشتیبان‌گیری: ${res.reason}`);
       return true;
     }
+    if (data.startsWith('adm:ticket:')) {
+      const { handleSupportAdminCallback } = await import('./support.js');
+      return await handleSupportAdminCallback(adminUser, data);
+    }
     if (data.startsWith('adm:ban:')) {
       const uid = Number(data.slice('adm:ban:'.length));
       await db.insert(bans).values({
@@ -272,6 +277,8 @@ export async function handleAdminTextStep(adminUser, msg) {
   }
 
   try {
+    if (st.step === 'adm_support_resolution') return await handleSupportAdminText(adminUser, msg);
+
     if (st.step === 'adm_search_user') {
       const target = await resolveUser(msg.text ?? '');
       await setState(adminUser.id, null);

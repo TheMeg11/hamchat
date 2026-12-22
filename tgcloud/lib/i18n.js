@@ -12,11 +12,11 @@ export const GENDER_LABEL = {
   female: { fa: '👧 دختر', en: '👧 Girl', ru: '👧 Девушка' },
 };
 
-export const JALALI_MONTHS = [
-  '🌸 فروردین', '🌿 اردیبهشت', '☀️ خرداد', '🔥 تیر',
-  '🌾 مرداد', '🌅 شهریور', '🍂 مهر', '🍁 آبان',
-  '🌧 آذر', '❄️ دی', '🌬 بهمن', '🌼 اسفند',
-];
+export const JALALI_MONTHS = {
+  fa: ['🌸 فروردین', '🌿 اردیبهشت', '☀️ خرداد', '🔥 تیر', '🌾 مرداد', '🌅 شهریور', '🍂 مهر', '🍁 آبان', '🌧 آذر', '❄️ دی', '🌬 بهمن', '🌼 اسفند'],
+  en: ['Farvardin', 'Ordibehesht', 'Khordad', 'Tir', 'Mordad', 'Shahrivar', 'Mehr', 'Aban', 'Azar', 'Dey', 'Bahman', 'Esfand'],
+  ru: ['Фарвардин', 'Ордибехешт', 'Хордад', 'Тир', 'Мордад', 'Шахривар', 'Механ', 'Абан', 'Азар', 'Дей', 'Бахман', 'Эсфанд'],
+};
 
 export const GREGORIAN_MONTHS = {
   fa: ['ژانویه', 'فوریه', 'مارس', 'آوریل', 'مه', 'ژوئن', 'ژوئیه', 'اوت', 'سپتامبر', 'اکتبر', 'نوامبر', 'دسامبر'],
@@ -96,6 +96,12 @@ const EXTRA_STRINGS = {
     ru: '🌐 Открыть админ Mini App',
   },
 };
+
+export function monthName(calendar, month, lang = 'fa') {
+  const safeLang = lang === 'en' || lang === 'ru' ? lang : 'fa';
+  const names = calendar === 'gregorian' ? GREGORIAN_MONTHS[safeLang] : JALALI_MONTHS[safeLang];
+  return names?.[Number(month) - 1] ?? String(month ?? '');
+}
 
 export function tr(lang, key, vars = {}) {
   const safeLang = lang === 'en' || lang === 'ru' ? lang : 'fa';

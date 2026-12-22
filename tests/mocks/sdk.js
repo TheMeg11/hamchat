@@ -73,8 +73,8 @@ export const blob = (name, opts = {}) => makeCol(name, 'blob', opts);
 export const boolean = (name, opts = {}) => makeCol(name, 'integer', { ...opts, mode: 'boolean' });
 export const json = (name, opts = {}) => makeCol(name, 'text', { ...opts, mode: 'json' });
 
-export const index = (name) => ({ on: (...cols) => ({ kind: 'index', name, cols, where() { return this; } }) });
-export const uniqueIndex = (name) => ({ on: (...cols) => ({ kind: 'uniqueIndex', name, cols, where() { return this; } }) });
+export const index = (name) => ({ on: (...cols) => ({ kind: 'index', name, cols, predicate: null, where(w) { this.predicate = w; return this; } }) });
+export const uniqueIndex = (name) => ({ on: (...cols) => ({ kind: 'uniqueIndex', name, cols, predicate: null, where(w) { this.predicate = w; return this; } }) });
 export const unique = (name) => ({ on: (...cols) => ({ kind: 'uniqueIndex', name, cols }) });
 export const primaryKey = ({ columns }) => ({ kind: 'pk', columns });
 export const check = (name, expr) => ({ kind: 'check', name, expr });
@@ -204,6 +204,17 @@ function mapRow(tbl, row) {
   return out;
 }
 
+function mapReturningRow(tbl, row, projection) {
+  if (!row) return undefined;
+  if (!projection) return mapRow(tbl, row);
+  const out = {};
+  for (const [alias, col] of Object.entries(projection)) {
+    if (col?.__col) out[alias] = deserializeVal(row[col.name], col);
+    else out[alias] = row[alias] ?? null;
+  }
+  return out;
+}
+
 function createSchema() {
   for (const tbl of TABLES) {
     const colDefs = [];
@@ -257,16 +268,20 @@ function createSchema() {
           }
           return `"${String(c)}"`;
         }).join(', ');
-        sqlite.exec(`CREATE ${uniq}INDEX IF NOT EXISTS "${ex.name}" ON "${tbl._name}" (${colSql})`);
+        const predicateParams = [];
+        const predicate = ex.predicate ? ` WHERE ${buildSqlExpr(ex.predicate, predicateParams)}` : '';
+        getSqlite().prepare(`CREATE ${uniq}INDEX IF NOT EXISTS "${ex.name}" ON "${tbl._name}" (${colSql})${predicate}`).run(...predicateParams);
       }
     }
   }
 }
 
-export function resetDb() {
+export function resetDb({ preserveKv = false } = {}) {
+  const savedKv = preserveKv ? new Map(kvStore) : null;
   if (sqlite) sqlite.close();
   sqlite = new DatabaseSync(':memory:');
   kvStore.clear();
+  if (savedKv) for (const [key, value] of savedKv) kvStore.set(key, value);
   cacheStore.clear();
   apiCalls.length = 0;
   enqueuedTasks.length = 0;
@@ -338,7 +353,7 @@ function buildInsert(tbl) {
     values(input) {
       const rows = Array.isArray(input) ? input : [input];
       let _conflict = null;
-      const runInsert = (wantReturn) => {
+      const runInsert = (wantReturn, projection = null) => {
         const retRows = [];
         for (const row of rows) {
           const cols = [];
@@ -374,7 +389,7 @@ function buildInsert(tbl) {
           const stmt = getSqlite().prepare(q);
           if (wantReturn) {
             const r = stmt.get(...params);
-            if (r) retRows.push(mapRow(tbl, r));
+            if (r) retRows.push(mapReturningRow(tbl, r, projection));
           } else {
             stmt.run(...params);
           }
@@ -385,7 +400,7 @@ function buildInsert(tbl) {
         onConflictDoNothing() { _conflict = { mode: 'nothing' }; return chain; },
         onConflictDoUpdate(cfg) { _conflict = { mode: 'update', ...cfg }; return chain; },
         async run() { runInsert(false); return { changes: rows.length }; },
-        async returning() { return runInsert(true); },
+        async returning(projection = null) { return runInsert(true, projection); },
         then(res, rej) { return Promise.resolve(runInsert(false)).then(res, rej); },
       };
       return chain;
@@ -397,7 +412,7 @@ function buildUpdate(tbl) {
   return {
     set(values) {
       let _where = null;
-      const runUpdate = (wantReturn) => {
+      const runUpdate = (wantReturn, projection = null) => {
         const params = [];
         const sets = [];
         for (const [prop, val] of Object.entries(values)) {
@@ -415,14 +430,14 @@ function buildUpdate(tbl) {
         if (wantReturn) q += ' RETURNING *';
         const stmt = getSqlite().prepare(q);
         if (wantReturn) {
-          return stmt.all(...params).map((r) => mapRow(tbl, r));
+          return stmt.all(...params).map((r) => mapReturningRow(tbl, r, projection));
         }
         return stmt.run(...params);
       };
       const chain = {
         where(w) { _where = w; return chain; },
         async run() { return runUpdate(false); },
-        async returning() { return runUpdate(true); },
+        async returning(projection = null) { return runUpdate(true, projection); },
         then(res, rej) { return Promise.resolve(runUpdate(false)).then(res, rej); },
       };
       return chain;
@@ -513,16 +528,39 @@ export const cache = {
     return e.val;
   },
   async set(key, val, opts = {}) {
-    const ttl = Number(opts?.ttl ?? 3600);
+    const ttl = Number(opts?.ttl ?? 2592000);
     cacheStore.set(key, { val, exp: Date.now() + ttl * 1000 });
+    return true;
   },
-  async incr(key, opts = {}) {
-    const cur = (await this.get(key)) ?? 0;
-    const next = Number(cur) + 1;
-    await this.set(key, next, opts);
+  async incr(key, delta = 1, opts = {}) {
+    // The SDK operation is atomic and preserves the existing key's TTL. Keep
+    // this synchronous so concurrent mock callers cannot lose increments.
+    if (!Number.isInteger(delta)) throw new TypeError('delta must be an integer');
+    if (opts?.create === false && opts?.ttl !== undefined) {
+      throw new TypeError('ttl cannot be combined with create:false');
+    }
+    const existing = cacheStore.get(key);
+    const expired = existing && existing.exp && existing.exp <= Date.now();
+    if (expired) cacheStore.delete(key);
+    const current = !expired ? cacheStore.get(key) : null;
+    if (!current && opts?.create === false) return null;
+    const value = current ? current.val : 0;
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+      const error = new Error('NOT_A_NUMBER');
+      error.code = 'NOT_A_NUMBER';
+      throw error;
+    }
+    const next = value + delta;
+    if (!Number.isSafeInteger(next)) throw new RangeError('counter outside safe integer range');
+    if (current) {
+      current.val = next;
+    } else {
+      const ttl = Number(opts?.ttl ?? 2592000);
+      cacheStore.set(key, { val: next, exp: Date.now() + ttl * 1000 });
+    }
     return next;
   },
-  async delete(key) { cacheStore.delete(key); },
+  async delete(key) { return cacheStore.delete(key); },
 };
 
 export const tasks = {

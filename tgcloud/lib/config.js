@@ -7,7 +7,10 @@ import { eq } from 'sdk/db';
 import { appSettings, mediaTypes, rolePermissions, dictionaryWords, allowlistPhrases, storePackages } from '../schema.js';
 import { DEFAULT_DICTIONARY, DEFAULT_ALLOWLIST } from './profanity.js';
 
-export const BOT_SETUP_VERSION = '3.0.0';
+export const BOT_SETUP_VERSION = '4.0.0';
+export const SCHEMA_VERSION = '4.0.0';
+export const BACKUP_FORMAT_VERSION = '1';
+export const BACKUP_ENCRYPTION_KV_KEY = 'config:backup_encryption_key';
 
 export const OWNER_IDS_KV_KEY = 'config:owner_ids';
 export const BOT_USERNAME_KV_KEY = 'config:bot_username';
@@ -72,7 +75,8 @@ export const DEFAULT_SETTINGS = {
     enableSupportTickets: true,
     defaultLanguage: 'fa',
     maxMessageLength: 4000,
-    supportBotHandle: '@kanarchatbot',
+    // Support is handled by durable in-bot tickets; no unrelated bot handle.
+    supportBotHandle: '',
     paymentsTelegramEnabled: true,
   },
   privacy: {
@@ -165,6 +169,55 @@ function clone(val) {
   return JSON.parse(JSON.stringify(val));
 }
 
+function assertNonNegativeInt(value, label, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`INVALID_CONFIG:${label}`);
+  }
+  return n;
+}
+
+// Validate the merged configuration before it reaches app_settings. Financial
+// values are integers in their native unit; no hidden exchange-rate conversion.
+export function validateSettingsSection(key, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('INVALID_CONFIG_SECTION');
+  if (key === 'economy') {
+    for (const field of ['initialReward', 'messageCost', 'dailyBonus', 'genderFilterMatchCost', 'referralRewardPerParty', 'nameChangeCost', 'ageChangeCost', 'birthdayReward', 'referralMinWithdrawToman']) {
+      assertNonNegativeInt(value[field], `economy.${field}`);
+    }
+    assertNonNegativeInt(value.referralCommissionPercent, 'economy.referralCommissionPercent', { max: 100 });
+  }
+  if (key === 'store') {
+    assertNonNegativeInt(value.tomanPerCoin, 'store.tomanPerCoin', { min: 1 });
+    assertNonNegativeInt(value.coinsPerStar, 'store.coinsPerStar', { min: 1 });
+    assertNonNegativeInt(value.customMinCoins, 'store.customMinCoins', { min: 1 });
+    assertNonNegativeInt(value.customMaxCoins, 'store.customMaxCoins', { min: 1 });
+    if (Number(value.customMinCoins) > Number(value.customMaxCoins)) throw new Error('INVALID_CONFIG:store.customRange');
+  }
+  if (key === 'matching') {
+    assertNonNegativeInt(value.maxQueueSize, 'matching.maxQueueSize', { min: 1 });
+    assertNonNegativeInt(value.searchTimeoutSec, 'matching.searchTimeoutSec', { min: 60 });
+    assertNonNegativeInt(value.idleTimeoutSec, 'matching.idleTimeoutSec', { min: 120 });
+    assertNonNegativeInt(value.repeatMatchCooldownMin, 'matching.repeatMatchCooldownMin');
+  }
+  if (key === 'monetization') {
+    for (const [field, val] of Object.entries(value)) {
+      if (['updatedBy', 'updatedAt'].includes(field)) continue;
+      assertNonNegativeInt(val, `monetization.${field}`);
+    }
+    assertNonNegativeInt(value.emojiStars, 'monetization.emojiStars', { min: 1 });
+  }
+  if (key === 'growth') {
+    assertNonNegativeInt(value.rescueMaxPerDay, 'growth.rescueMaxPerDay');
+    assertNonNegativeInt(value.maxFriends, 'growth.maxFriends', { min: 1 });
+  }
+  if (key === 'backup') assertNonNegativeInt(value.retentionDays, 'backup.retentionDays', { min: 1 });
+  if (key === 'app' && value.defaultLanguage && !['fa', 'en', 'ru'].includes(value.defaultLanguage)) {
+    throw new Error('INVALID_CONFIG:app.defaultLanguage');
+  }
+  return true;
+}
+
 export async function getOwnerIds() {
   const cached = await cache.get('cfg:owner_ids');
   if (Array.isArray(cached)) return cached.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
@@ -219,6 +272,7 @@ export async function setSetting(key, value) {
   const next = base && typeof base === 'object' && !Array.isArray(base)
     ? { ...clone(base), ...clone(value), updatedAt: new Date().toISOString() }
     : clone(value);
+  validateSettingsSection(key, next);
   await db.insert(appSettings)
     .values({ key, value: next, updatedAt: new Date() })
     .onConflictDoUpdate({
@@ -274,8 +328,10 @@ export async function invalidateModerationDictionary() {
 }
 
 export async function seedDefaults() {
-  const seeded = await cache.get('cfg:seeded_v3');
+  const seeded = await cache.get('cfg:seeded_v4');
   if (seeded) return;
+  await db.insert(appSettings).values({ key: 'schema_version', value: SCHEMA_VERSION, updatedAt: new Date() })
+    .onConflictDoUpdate({ target: appSettings.key, set: { value: SCHEMA_VERSION, updatedAt: new Date() } }).run();
 
   for (const [key, val] of Object.entries(DEFAULT_SETTINGS)) {
     await db.insert(appSettings)
@@ -320,5 +376,5 @@ export async function seedDefaults() {
       .onConflictDoNothing({ target: allowlistPhrases.phrase })
       .run();
   }
-  await cache.set('cfg:seeded_v3', true, { ttl: 3600 });
+  await cache.set('cfg:seeded_v4', true, { ttl: 3600 });
 }

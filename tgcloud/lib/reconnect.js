@@ -4,7 +4,7 @@ import { eq, and } from 'sdk/db';
 import { reconnectRequests, chats, users } from '../schema.js';
 import { getSetting } from './config.js';
 import { debitCoins, creditCoins } from './economy.js';
-import { isBlockedPair, formatPartnerCard, getActiveChat } from './matching.js';
+import { isBlockedPair, formatPartnerCard, getActiveChat, createChatAtomic } from './matching.js';
 import { sendText } from './outbox.js';
 import { inline, btn, chatReplyKeyboard, matchCardKeyboard } from './keyboards.js';
 import { addSeconds, nowDate } from './text.js';
@@ -120,14 +120,15 @@ export async function respondReconnect(targetUser, reqId, accept) {
     return { ok: true, accepted: false };
   }
 
-  const [newChat] = await db.insert(chats).values({
-    kind: 'anon',
-    userAId: req.requesterId,
-    userBId: req.targetId,
-    status: 'active',
-    startedAt: nowDate(),
-    lastMessageAt: nowDate(),
-  }).returning();
+  const created = await createChatAtomic(req.requesterId, req.targetId, { kind: 'anon' });
+  if (!created.ok) {
+    await db.update(reconnectRequests).set({ status: 'pending' }).where(eq(reconnectRequests.id, req.id)).run();
+    if (req.costCoins > 0) {
+      await creditCoins(req.requesterId, req.costCoins, 'reconnect_refund', { reference: `reconfail:${req.id}` });
+    }
+    return { ok: false, reason: created.reason };
+  }
+  const newChat = created.chat;
 
   if (requester && !requester.botBlocked) {
     await sendText(requester.tgId, formatPartnerCard(requester.language, targetUser), {

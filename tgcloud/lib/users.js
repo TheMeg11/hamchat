@@ -12,7 +12,7 @@ import {
 import { getSetting } from './config.js';
 import { creditCoins } from './economy.js';
 import { newPublicId, newReferralCode, newToken, nowDate, nowUnixSec, toAsciiDigits } from './text.js';
-import { tehranDay, previousTehranDay, isBirthdayToday } from './dates.js';
+import { tehranDay, previousTehranDay, isBirthdayToday, parseCanonicalDate } from './dates.js';
 
 export async function getUserByTgId(tgId) {
   return await db.select().from(users).where(eq(users.tgId, Number(tgId))).get();
@@ -109,14 +109,21 @@ export function stateStartedAt(state) {
 }
 
 export function isRegistered(user) {
-  return Boolean(user && user.acceptedRulesAt && user.age >= 13 && (user.gender === 'male' || user.gender === 'female'));
+  return Boolean(
+    user
+    && user.acceptedRulesAt
+    && user.birthDate
+    && parseCanonicalDate(user.birthDate)
+    && user.age >= 13
+    && (user.gender === 'male' || user.gender === 'female')
+  );
 }
 
 export function nextRegistrationStep(user) {
   if (!user.acceptedRulesAt) return 'rules';
   if (!user.displayName || user.state?.step === 'reg_name') return 'reg_name';
-  if (user.state?.step === 'reg_photo') return 'reg_photo';
-  if (!user.age || user.age < 13) return 'reg_birth';
+  // Profile photos are deliberately not a registration requirement.
+  if (!user.birthDate || !parseCanonicalDate(user.birthDate) || !user.age || user.age < 13) return 'reg_birth';
   if (user.gender !== 'male' && user.gender !== 'female') return 'reg_gender';
   return null;
 }

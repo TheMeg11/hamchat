@@ -1,68 +1,41 @@
-# Deployment and verification — 2026-11-28
+# Deployment and operator runbook — Telegram Serverless
 
-## Supported topology
-One Python service, **one process / one replica**, one persistent PostgreSQL database. No Redis or separate worker is required. Durable inbox workers, schedulers, bot adapters and FastAPI run together. Do not add `--workers` or replicas: cache invalidation, ordering partitions, broadcasts, throttles and restore gates are partly process-local. PostgreSQL row/advisory locks do not remove this restriction.
+This branch targets Telegram Serverless only. It does not use Railway, Docker, a Python service, or PostgreSQL. The instructions below are for a future operator; **none of these deployment or migration commands was run for this improvement work**.
 
-## Before Railway deployment
-1. Back up the existing PostgreSQL service at provider level and validate an encrypted application archive in an isolated database. Review existing duplicate active chats and negative balances before migration.
-2. Attach PostgreSQL and set `DATABASE_URL` via Railway's service reference. Never copy a local SQLite URL to Railway. Production startup rejects SQLite (including the former `ALLOW_SQLITE_ON_RAILWAY` escape hatch).
-3. Configure three independent secrets (`ENCRYPTION_KEY`, `BACKUP_PASSWORD`, `WEBHOOK_SECRET`, >=24 characters each), bot tokens, explicit platform owner IDs and `BACKUP_OWNER_TELEGRAM_ID`. Keep backup keys outside Railway as well.
-4. Set `PUBLIC_URL` to the public HTTPS service URL, or leave it blank to use Railway's automatically supplied `RAILWAY_PUBLIC_DOMAIN` with HTTPS. The latter requires a public domain enabled under Networking. Explicit HTTP/malformed URLs still fail startup; the private service domain is never used as a public origin. Start the product Telegram bot privately as the backup owner. Set a strong one-time `ADMIN_PANEL_USERNAME` / `ADMIN_PANEL_PASSWORD` for bootstrap, or configure the delivery bot for generated one-time credentials. Environment bootstrap values do not reset an existing owner's changed password.
-5. Review `.env.example`, resource budgets and pool size; include PostgreSQL's own connections in the budget. Defaults are a 3-connection app pool with 2 overflow connections, two ordinary update lanes plus a payment lane, Uvicorn concurrency 100. Do not tune down purely to chase cost numbers.
-6. Build checked-in frontend assets if modified: `npm ci && npm run build:panel`. Docker only needs Python at runtime. `requirements.txt` is hash-locked; direct dependency constraints are in `requirements.in`.
-7. Build/deploy the Docker image using `railway.json`. It runs as UID 10001, binds `0.0.0.0:$PORT`, and has `/health` health checking. Local tests do not prove the production Docker image or Railway proxy configuration; run a staging smoke test first.
+## Pre-deployment review
 
-## Migrations
-Startup creates missing tables, applies legacy additive/widening changes and then the versioned migrations `20261128_hardening_v1`, `20261128_commerce_v2`, `20261209_overhaul_v1` and `20261209_overhaul_v2` in `app/migrations.py`. PostgreSQL DDL is serialized by advisory lock `71389203`; the migration marker prevents repeat work. This introduces inbox/orders/source keys, indexes and wallet/chat guards; it is forward-only. The balance check is `NOT VALID` for historical rows (new writes are checked). Startup is **not** a destructive reset. Index creation is not concurrent: schedule a maintenance window for a large database. Versioned migrations supplement the old additive bootstrap; this is not a complete Alembic conversion.
+1. Start from the intended branch and review `git diff`, especially `tgcloud/schema.js` and the recovery/payment changes.
+2. Run `npm ci`, `npm run check`, and `npm test` in CI or a disposable Node 22 environment.
+3. Review existing data before applying schema changes: duplicate active chats/participants, legacy registrations without canonical birth dates, ambiguous payments/refunds, and stale outbox/broadcast rows.
+4. Take a provider-level backup and validate the encrypted logical backup in an isolated empty database. Keep the backup encryption key offline and separate from the repository and Telegram archive.
+5. Configure `config:owner_ids` in KV with positive numeric Telegram IDs. Configure the Mini App URL and support/payment settings intentionally.
+6. Use a staging app/bot for update, task, matching, and controlled payment/refund checks before production cutover.
 
-## After deployment
-- First owner login: change the initial password. Refresh and perform a harmless mutation; `/auth/me` must return a fresh CSRF header without requiring logout/login. No TOTP enrollment is required.
-- Search an old user by `@username`, public/platform/internal ID, name and Persian digits; check pagination and phone-width rendering.
-- Verify Telegram/Bale updates, payment pre-checkout latency, matching, stale chat buttons, queue compensation, and outbound rate limits.
-- Create a manual backup, confirm **delivered**, download all parts and validate in isolation. A configured channel is not proof of delivery.
-- Inspect security events and scheduler errors, inbox retries/dead letters, DB connections and measured process/cgroup memory. Billing/network/disk metrics absent from the Railway API are shown as unknown, not estimated zeros.
-- Do not delete/recreate the PostgreSQL service during application redeploys. Monitor post-migration data and keep recovery artifacts until accepted.
+## Workflow files
 
-## Local development and tests
+- `.github/workflows/ci.yml` runs `npm ci`, `npm run check`, and `npm test` on pushes to `main` and pull requests.
+- `.github/workflows/deploy.yml` runs on pushes to `main` and manual dispatch. It requires the `TGCLOUD_TOKEN` repository secret, runs the same checks, executes `npx tgcloud push --force --no-pager`, applies `npx tgcloud migrate --safe --no-pager`, and inspects webhook/tasks.
+
+The deploy workflow is configuration to review, not evidence that deployment occurred. Do not enable it until the schema migration and recovery review are complete. It must never be pointed at an unintended app or production database.
+
+## Manual operator workflow
+
+Authenticate through the normal CLI flow, then inspect status/diff before any push:
+
 ```sh
-python3 -m venv .venv
-.venv/bin/pip install --require-hashes -r requirements.txt
-.venv/bin/pip install pytest==9.2.0 pytest-asyncio==1.5.0
-.venv/bin/python -m pytest tests/ -q
-npm ci
-npm run build:panel
-npm run check:panel
-npm run test:postgres
+npx tgcloud status --no-pager
+npx tgcloud diff --no-pager
+npm run check
+npm test
 ```
-The default suite uses disposable SQLite and skips the PostgreSQL-only tests. `test:postgres` starts embedded PostgreSQL on port 55432 with a temporary `hamchat_test` database, then stops it. Alternatively set `TEST_PG_URL` for `tests/test_postgres.py`: **the database must end in `_test` and its public schema will be dropped**. Never point tests at a deployment database. PostgreSQL tests include concurrent wallet/payment/matching and restore rollback cases.
 
-`npm run test:panel` requires a separately running, deliberately seeded **local-only** preview on port 8000 with the test `preview` account and 550 synthetic users (old target `@Old_Test_User`, public ID `100000`, display name `علی آزمایشی`). It rejects remote hosts. It is not a general production smoke-test command. Chromium on minimal Linux may require NSS/NSPR runtime libraries; use the distribution libraries or the runtime supplied with `@sparticuz/chromium` and `LD_LIBRARY_PATH`. Screenshots are ignored under `artifacts/`.
+Only after approval, use the normal push and safe-migration commands. Warning/manual schema changes require a separate intentional review; do not treat `--safe` as a substitute for data review. After deployment, verify webhook and task registration, owner/RBAC behavior, registration/resume, matching/cancellation, and backup delivery using controlled test data.
 
-## Delivery semantics / recovery
-Inbox receipts commit before HTTP acknowledgement, retry with backoff and eventually dead-letter after `UPDATE_MAX_ATTEMPTS`. Successful payloads are cleared. Inspect dead updates before replay, especially payments. Partition count must remain stable until the queue drains; changing `UPDATE_WORKERS` with pending rows changes actor ordering. Since v2.11, `UPDATE_CONCURRENCY` (default 12) workers share those partitions: one user's updates still run strictly in order, different users run in parallel. The Postgres pool is raised automatically to `2 × UPDATE_CONCURRENCY + 4` connections when `DB_POOL_SIZE`/`DB_MAX_OVERFLOW` are smaller.
+## Recovery boundaries
 
-External network sends cannot be atomically committed with SQL. A crash after send/before recording may duplicate a message. Broadcasts persist a keyset cursor every 25 targets and may repeat that batch after a hard crash; failed targets are counted, not automatically guaranteed eventual delivery. Broadcast recipients are selected from the current audience on each batch, not a frozen snapshot. Pause/cancel takes effect at a batch boundary. Refunds with ambiguous results stay `refund_pending`; reconcile/retry the same payment rather than manually crediting coins back.
+- A schema migration is not a historical user backfill. Legacy rows missing `birth_date` need an explicit registration/migration decision.
+- External Telegram delivery is not exactly-once. Inspect `ambiguous` outbox, broadcast, and refund rows before retrying.
+- Logical backup restore is isolated-only and requires an empty target. It is not a production restore command; see [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md).
+- Do not delete/recreate the app database to resolve a migration or backup problem. Preserve financial ledger records and investigate the specific failure first.
 
-## Startup error: PUBLIC_URL must use HTTPS
-
-A failure in `settings.validate_production()` occurs before database initialization/migration. Set `PUBLIC_URL` on the **application service** to its real `https://` panel address (not the Postgres/private hostname), apply the variable change and deploy again. Do not rotate backup keys or reset the database to fix this error.
-
-The startup hotfix resolves a blank `PUBLIC_URL` from `RAILWAY_PUBLIC_DOMAIN` automatically, strips surrounding whitespace/trailing slashes, and validates the resulting HTTPS URL. If `PUBLIC_URL` is explicitly wrong, correct it or remove it to enable this fallback. If neither value exists, enable a Railway public domain or set the real custom HTTPS URL. The error alone cannot establish whether the original variable was blank or incorrectly formatted.
-
-
-## Commerce revision
-
-See [MONETIZATION.md](MONETIZATION.md) before enabling/promoting the new catalog. No new environment variables; startup adds eight business tables under `20261128_commerce_v2`. Back up PostgreSQL first; keep one process/replica. Existing VIP/pass entitlements are honored when the catalog's sales toggle is off. Review the initial coin prices and platform top-up rates in the two admin screens; do not present coin spending as cash revenue. Local tests are not evidence that Railway deployed or that a live payment succeeded.
-
-## INFO messages marked as errors in Railway (2026-11-28 hotfix)
-
-Python's default `logging.basicConfig` and Uvicorn's default startup logger write to stderr. A collector may label those lines `error` even when their text starts with `INFO`. Logs showing `Application startup complete`, successful database initialization and Bot API `200 OK` responses are not by themselves an application crash or evidence of a Railway outage.
-
-The `python -m app.main` entrypoint now supplies a shared Uvicorn/root JSON log configuration: one record per stdout line, explicit `level`, timestamp, logger and message. Real warnings/errors retain their severity and exception traces (escaped into one JSON record). Successful low-level HTTP request logs are suppressed; warnings/errors remain. Bot-API tokens and private webhook URL paths are redacted in messages and traces, and webhook registration no longer prints its secret-bearing URL.
-
-No Railway variable, database reset, token rotation or payment configuration change is required for this logging correction. Redeploy the fixed main revision through the usual deployment flow. This does not prove that every bot feature works: investigate a specific failed action using an actual WARNING/ERROR traceback, failed inbox record or failed HTTP request, not the old collector label alone. Custom Uvicorn launchers should pass `app.logging_config.log_config()` as `log_config`, as the repository entrypoint does.
-
-
-## Economic health and backup archives (2026-12-14)
-
-See [ECONOMY_AND_HISTORY.md](ECONOMY_AND_HISTORY.md) before deploying the backup change. There is one daily backup job: below the thresholds it is a full encrypted backup (including messages); only once the compressed or expanded history would exceed `BACKUP_HISTORY_COMPRESSED_MAX_BYTES` (default 60 MiB) / `BACKUP_HISTORY_EXPANDED_MAX_BYTES` (default 32 MiB, equal to the restore budget) the daily backup is rebuilt as operational-only and a separate readable, **non-restorable** `.html.gz` history archive is delivered to the backup owner. Configure sufficient Railway shutdown grace for the best-effort checkpoint; enable provider PostgreSQL backup/PITR independently for sudden-loss protection.
+See [ZERO_USER_LAUNCH.md](ZERO_USER_LAUNCH.md) for the launch checklist and [TESTING.md](TESTING.md) for local verification evidence.
