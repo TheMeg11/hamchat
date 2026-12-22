@@ -1,0 +1,367 @@
+// In-bot admin panel (Telegram Serverless native).
+// v2.20 guarantees:
+// - Armed `adm_*` input steps run FIRST (never swallowed by reply keyboard or chat relay).
+// - Any error in an admin step/button is caught, logged as AdminNotification, and answered cleanly.
+import { db, tasks } from 'sdk';
+import { eq, desc, sql } from 'sdk/db';
+import {
+  users,
+  reports,
+  broadcastCampaigns,
+  adminNotifications,
+  bans,
+} from '../schema.js';
+import { AUDIENCE_LABELS, getWebAppUrl } from './config.js';
+import {
+  getAdminRole,
+  hasPermission,
+  getDashboardStats,
+  countBroadcastAudience,
+  logAudit,
+} from './adminCore.js';
+import { resolveUser, setState } from './users.js';
+import { creditCoins, debitCoins } from './economy.js';
+import { decideReport, reasonLabel } from './reportFlow.js';
+import { extractMedia } from './chat.js';
+import { exportUserTranscriptToChat } from './messageExport.js';
+import { runLogicalBackup } from './backup.js';
+import { sendText } from './outbox.js';
+import { inline, btn, webAppBtn } from './keyboards.js';
+import { escapeHtml, formatInt, parseIntStrict, nowDate } from './text.js';
+
+export async function showAdminHome(adminUser) {
+  const role = await getAdminRole(adminUser.tgId);
+  if (!role) return false;
+  const stats = await getDashboardStats();
+  const webUrl = await getWebAppUrl();
+
+  const text =
+    `🛠 <b>پنل مدیریت هم‌چت</b> (${role})\n\n` +
+    `👥 کاربران: <b>${formatInt(stats.users.total)}</b> (جدید ۲۴س: ${stats.users.new24h})\n` +
+    `💬 چت فعال: <b>${stats.chats.active}</b> | صف انتظار: <b>${stats.chats.queue}</b>\n` +
+    `🚩 گزارش معلق: <b>${stats.moderation.pendingReports}</b>\n` +
+    `⭐ درآمد کل Stars: <b>${formatInt(stats.economy.starsTotal)}</b>\n` +
+    `📡 پخش فعال: <b>${stats.broadcasts.running}</b>`;
+
+  const rows = [
+    [btn('🔎 جستجوی کاربر', 'adm:search'), btn('🚩 گزارش‌ها', 'adm:reports')],
+    [btn('📢 پخش همگانی', 'adm:bc_new'), btn('📦 پشتیبان فوری', 'adm:backup')],
+  ];
+  if (webUrl && webUrl.startsWith('https://')) {
+    rows.push([webAppBtn('🌐 باز کردن پنل Mini App', webUrl)]);
+  }
+  rows.push([btn('✖️ بستن', 'adm:close')]);
+
+  await sendText(adminUser.tgId, text, { parse_mode: 'HTML', reply_markup: inline(rows) });
+  return true;
+}
+
+export async function showBroadcastPicker(adminUser) {
+  const rows = Object.entries(AUDIENCE_LABELS).map(([key, labels]) => (
+    [btn(labels.fa, `adm:bc_aud:${key}`)]
+  ));
+  rows.push([btn('↩️ بازگشت', 'adm:home')]);
+  await sendText(
+    adminUser.tgId,
+    '📢 <b>پخش همگانی</b>\n\nمخاطبان پیام را انتخاب کنید:',
+    { parse_mode: 'HTML', reply_markup: inline(rows) },
+  );
+}
+
+export async function handleAdminCallback(adminUser, data) {
+  const role = await getAdminRole(adminUser.tgId);
+  if (!role) return false;
+
+  try {
+    if (data === 'adm:home') {
+      await setState(adminUser.id, null);
+      await showAdminHome(adminUser);
+      return true;
+    }
+    if (data === 'adm:close') {
+      await setState(adminUser.id, null);
+      await sendText(adminUser.tgId, '✅ پنل مدیریت بسته شد.');
+      return true;
+    }
+    if (data === 'adm:search') {
+      await setState(adminUser.id, { step: 'adm_search_user' });
+      await sendText(adminUser.tgId, '🔎 آیدی عددی، `@username` یا شناسه عمومی (مثلاً `U1A2B3C4`) کاربر را بفرستید (یا `/cancel`):');
+      return true;
+    }
+    if (data === 'adm:reports') {
+      if (!(await hasPermission(adminUser.tgId, 'reports.view'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی مشاهده گزارش‌ها ندارید.');
+        return true;
+      }
+      const pending = await db.select().from(reports)
+        .where(eq(reports.status, 'pending'))
+        .orderBy(desc(reports.createdAt))
+        .limit(5)
+        .all();
+      if (!pending.length) {
+        await sendText(adminUser.tgId, '✅ هیچ گزارش معلقی وجود ندارد.');
+        return true;
+      }
+      for (const rep of pending) {
+        const evText = rep.evidence?.messages?.map((m) => `• ${m.text || '[' + m.msgType + ']'}`).join('\n')
+          ?? rep.evidence?.text
+          ?? rep.evidence?.displayName
+          ?? '—';
+        await sendText(
+          adminUser.tgId,
+          `🚩 <b>گزارش #${rep.id}</b> ${rep.trusted ? '✅ معتبر' : '⚠️ نامطمئن'}\n` +
+          `دلیل: ${reasonLabel(rep.reason)}\n` +
+          `شواهد:\n${escapeHtml(evText)}`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: inline([
+              [
+                btn('رد', `adm:rep:dismiss:${rep.id}`),
+                btn('گزارش فیک', `adm:rep:false_report:${rep.id}`),
+              ],
+              [
+                btn('اخطار رسمی', `adm:rep:warn:${rep.id}`),
+                btn('بن ۲۴س', `adm:rep:temp_ban:${rep.id}`),
+              ],
+            ]),
+          },
+        );
+      }
+      return true;
+    }
+    if (data.startsWith('adm:rep:')) {
+      const [, , action, repId] = data.split(':');
+      if (!(await hasPermission(adminUser.tgId, 'reports.resolve'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی بررسی گزارش ندارید.');
+        return true;
+      }
+      const res = await decideReport(Number(repId), action, adminUser.tgId, 'bot admin action');
+      await logAudit(adminUser.tgId, role, `reports.${action}`, 'report', repId, res);
+      await sendText(adminUser.tgId, res.ok ? `✅ گزارش #${repId} با تصمیم «${action}» بسته شد.` : `⚠️ خطا: ${res.reason}`);
+      return true;
+    }
+    if (data === 'adm:bc_new') {
+      if (!(await hasPermission(adminUser.tgId, 'broadcast.send'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی پخش همگانی ندارید.');
+        return true;
+      }
+      await showBroadcastPicker(adminUser);
+      return true;
+    }
+    if (data.startsWith('adm:bc_aud:')) {
+      const audience = data.slice('adm:bc_aud:'.length);
+      if (!(audience in AUDIENCE_LABELS)) {
+        await sendText(adminUser.tgId, '⚠️ مخاطب نامعتبر است.');
+        return true;
+      }
+      const count = await countBroadcastAudience(audience);
+      await setState(adminUser.id, { step: 'adm_bc_compose', audience });
+      await sendText(
+        adminUser.tgId,
+        `📢 مخاطب: <b>${AUDIENCE_LABELS[audience].fa}</b> (${formatInt(count)} نفر)\n\n` +
+        'حالا متن، عکس، ویدیو، GIF، ویس، موزیک، فایل یا پیام فورواردشده را بفرستید (یا `/cancel`):',
+        { parse_mode: 'HTML' },
+      );
+      return true;
+    }
+    if (data === 'adm:bc_confirm_copy' || data === 'adm:bc_confirm_fwd') {
+      const st = adminUser.state;
+      if (st?.step !== 'adm_bc_confirm') {
+        await sendText(adminUser.tgId, '⚠️ پیش‌نویس پخش منقضی شده است.');
+        return true;
+      }
+      const withAttribution = data === 'adm:bc_confirm_fwd';
+      const total = await countBroadcastAudience(st.audience);
+      const [campaign] = await db.insert(broadcastCampaigns).values({
+        createdByTgId: adminUser.tgId,
+        audience: st.audience,
+        kind: st.kind ?? 'text',
+        textContent: st.textContent ?? null,
+        mediaFileId: st.mediaFileId ?? null,
+        sourceChatId: st.sourceChatId ?? null,
+        sourceMessageId: st.sourceMessageId ?? null,
+        withAttribution,
+        status: 'queued',
+        totalTarget: total,
+        cursorUserId: 0,
+      }).returning();
+      await setState(adminUser.id, null);
+      await logAudit(adminUser.tgId, role, 'broadcast.created', 'broadcast', String(campaign.id), {
+        audience: st.audience,
+        totalTarget: total,
+        withAttribution,
+      });
+      try {
+        await tasks.enqueue('runBroadcast', { campaignId: campaign.id }, { delay: 1 });
+      } catch {
+        // Fallback: next minute maintenanceTick will pick up queued campaigns
+      }
+      await sendText(adminUser.tgId, `🚀 پخش همگانی #${campaign.id} در صف قرار گرفت (${formatInt(total)} مخاطب).`);
+      return true;
+    }
+    if (data === 'adm:backup') {
+      if (!(await hasPermission(adminUser.tgId, 'backups.create'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی پشتیبان‌گیری ندارید.');
+        return true;
+      }
+      const res = await runLogicalBackup({ targetTgId: adminUser.tgId, triggeredBy: `admin:${adminUser.tgId}` });
+      await logAudit(adminUser.tgId, role, 'backups.created', 'backup', res.fileId ?? 'none', res);
+      if (!res.ok) await sendText(adminUser.tgId, `⚠️ خطا در پشتیبان‌گیری: ${res.reason}`);
+      return true;
+    }
+    if (data.startsWith('adm:ban:')) {
+      const uid = Number(data.slice('adm:ban:'.length));
+      await db.insert(bans).values({
+        userId: uid,
+        reason: `Banned by admin ${adminUser.tgId}`,
+        createdById: adminUser.tgId,
+        active: true,
+      }).run();
+      await db.update(users)
+        .set({ status: 'banned', banCount: sql`${users.banCount} + 1` })
+        .where(eq(users.id, uid))
+        .run();
+      await logAudit(adminUser.tgId, role, 'users.banned', 'user', String(uid));
+      await sendText(adminUser.tgId, `🚫 کاربر #${uid} مسدود شد.`);
+      return true;
+    }
+    if (data.startsWith('adm:unban:')) {
+      const uid = Number(data.slice('adm:unban:'.length));
+      await db.update(bans).set({ active: false, revokedAt: nowDate() }).where(eq(bans.userId, uid)).run();
+      await db.update(users).set({ status: 'active' }).where(eq(users.id, uid)).run();
+      await logAudit(adminUser.tgId, role, 'users.unbanned', 'user', String(uid));
+      await sendText(adminUser.tgId, `✅ کاربر #${uid} رفع مسدودیت شد.`);
+      return true;
+    }
+    if (data.startsWith('adm:coins:')) {
+      const uid = Number(data.slice('adm:coins:'.length));
+      await setState(adminUser.id, { step: 'adm_adjust_coins', targetUserId: uid });
+      await sendText(adminUser.tgId, '🪙 مقدار تغییر سکه را بفرستید (مثلاً `+50` یا `-20`):');
+      return true;
+    }
+    if (data.startsWith('adm:export:')) {
+      const uid = Number(data.slice('adm:export:'.length));
+      if (!(await hasPermission(adminUser.tgId, 'chats.view_all'))) {
+        await sendText(adminUser.tgId, '⛔ این عملیات فقط برای مالک (owner) مجاز است.');
+        return true;
+      }
+      await exportUserTranscriptToChat(uid, adminUser.tgId, role);
+      return true;
+    }
+    return false;
+  } catch (e) {
+    console.error('handleAdminCallback error:', data, e?.message);
+    await db.insert(adminNotifications).values({
+      kind: 'admin_error',
+      title: 'Admin callback failure',
+      body: `${data}: ${e?.message ?? String(e)}`,
+    }).run().catch(() => {});
+    await sendText(adminUser.tgId, '⚠️ خطایی در اجرای دستور مدیریت رخ داد. دوباره تلاش کنید.');
+    return true;
+  }
+}
+
+// Handles any armed `adm_*` input step. Never silently swallows or relays!
+export async function handleAdminTextStep(adminUser, msg) {
+  const st = adminUser.state;
+  if (!st?.step || !String(st.step).startsWith('adm_')) return false;
+  const role = await getAdminRole(adminUser.tgId);
+  if (!role) {
+    await setState(adminUser.id, null);
+    return false;
+  }
+
+  try {
+    if (st.step === 'adm_search_user') {
+      const target = await resolveUser(msg.text ?? '');
+      await setState(adminUser.id, null);
+      if (!target) {
+        await sendText(adminUser.tgId, '❌ کاربری با این مشخصات پیدا نشد.');
+        return true;
+      }
+      const text =
+        `👤 <b>${escapeHtml(target.displayName)}</b> (${target.publicId})\n` +
+        `TG ID: <code>${target.tgId}</code> ${target.username ? '(@' + escapeHtml(target.username) + ')' : ''}\n` +
+        `وضعیت: <b>${target.status}</b> | سن: ${target.age} | سکه: <b>${formatInt(target.coinBalance)}</b>\n` +
+        `چت‌ها: ${target.totalChats} | پیام‌ها: ${target.totalMessages} | گزارش‌ها: ${target.reportsReceived}`;
+      const rows = [
+        [
+          target.status === 'banned'
+            ? btn('✅ رفع مسدودیت', `adm:unban:${target.id}`)
+            : btn('🚫 مسدودسازی', `adm:ban:${target.id}`),
+          btn('🪙 تغییر سکه', `adm:coins:${target.id}`),
+        ],
+      ];
+      if (role === 'owner') {
+        rows.push([btn('📥 دریافت پیام‌ها', `adm:export:${target.id}`)]);
+      }
+      await sendText(adminUser.tgId, text, { parse_mode: 'HTML', reply_markup: inline(rows) });
+      return true;
+    }
+
+    if (st.step === 'adm_adjust_coins') {
+      const delta = parseIntStrict(msg.text ?? '');
+      await setState(adminUser.id, null);
+      if (delta === null || delta === 0 || Math.abs(delta) > 1000000) {
+        await sendText(adminUser.tgId, '⚠️ عدد نامعتبر است. مثلاً `+50` یا `-20`.');
+        return true;
+      }
+      const res = delta > 0
+        ? await creditCoins(st.targetUserId, delta, 'admin_adjust', { note: `by ${adminUser.tgId}` })
+        : await debitCoins(st.targetUserId, -delta, 'admin_adjust', { note: `by ${adminUser.tgId}`, applyFeePolicy: false });
+      await logAudit(adminUser.tgId, role, 'users.coins_adjusted', 'user', String(st.targetUserId), { delta, res });
+      await sendText(adminUser.tgId, res.ok
+        ? `✅ موجودی جدید کاربر #${st.targetUserId}: <b>${formatInt(res.balance)}</b> سکه`
+        : `⚠️ عملیات ناموفق: ${res.reason}`, { parse_mode: 'HTML' });
+      return true;
+    }
+
+    if (st.step === 'adm_bc_compose') {
+      const media = extractMedia(msg);
+      const isForward = Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat);
+      const textContent = msg.text ?? msg.caption ?? '';
+      if (!textContent && !media.fileId) {
+        await sendText(adminUser.tgId, '⚠️ متن یا رسانه معتبری ارسال نشد.');
+        return true;
+      }
+      const nextState = {
+        step: 'adm_bc_confirm',
+        audience: st.audience,
+        kind: isForward ? 'forward' : media.msgType,
+        textContent: textContent || null,
+        mediaFileId: media.fileId ?? null,
+        sourceChatId: msg.chat?.id ?? adminUser.tgId,
+        sourceMessageId: msg.message_id ?? null,
+      };
+      await setState(adminUser.id, nextState);
+      const rows = isForward
+        ? [
+          [btn('↪️ ارسال با منبع فوروارد', 'adm:bc_confirm_fwd')],
+          [btn('📨 ارسال بدون منبع (کپی)', 'adm:bc_confirm_copy')],
+        ]
+        : [[btn('✅ تأیید و ارسال', 'adm:bc_confirm_copy')]];
+      rows.push([btn('❌ لغو', 'adm:home')]);
+      await sendText(
+        adminUser.tgId,
+        `پیش‌نویس آماده شد (${AUDIENCE_LABELS[st.audience]?.fa ?? st.audience}). ارسال شود؟`,
+        { reply_markup: inline(rows) },
+      );
+      return true;
+    }
+
+    // Unknown/stale admin step — disarm and explain explicitly (never swallow silently!)
+    await setState(adminUser.id, null);
+    await sendText(adminUser.tgId, '⚠️ مرحله قبلی مدیریت نامعتبر بود و پاک شد. از `/admin` دوباره شروع کنید.');
+    return true;
+  } catch (e) {
+    console.error('handleAdminTextStep error:', st.step, e?.message);
+    await setState(adminUser.id, null);
+    await db.insert(adminNotifications).values({
+      kind: 'admin_error',
+      title: 'Admin text step failure',
+      body: `${st.step}: ${e?.message ?? String(e)}`,
+    }).run().catch(() => {});
+    await sendText(adminUser.tgId, '⚠️ خطایی در پردازش ورودی رخ داد و این مرحله لغو شد.');
+    return true;
+  }
+}

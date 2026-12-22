@@ -1,15 +1,11 @@
-__pycache__/
-*.pyc
-.venv/
-venv/
-.env
-*.db
-*.sqlite3
-.pytest_cache/
-.railway/
-node_modules/
-dist/
-*.enc
-*.log
+# Telegram Serverless CLI local state & credentials — NEVER commit
+.tgcloud/
 
-artifacts/
+# Local Node dependencies & artifacts
+node_modules/
+npm-debug.log*
+.DS_Store
+
+# Local environment files
+.env
+.env.*

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>پنل مدیریت هم‌چت</title>
+  <link rel="stylesheet" href="/panel.css?v=3.0.0">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div>
+        <h1>هم‌چت · مدیریت</h1>
+        <p class="subtitle" id="admin-role">در حال احراز هویت تلگرام…</p>
+      </div>
+      <span class="badge badge-info">Telegram Serverless</span>
+    </header>
+
+    <nav class="tabs" id="nav-tabs" role="tablist">
+      <button data-tab="dashboard" class="active" role="tab">داشبورد</button>
+      <button data-tab="users" role="tab">کاربران</button>
+      <button data-tab="reports" role="tab">گزارش‌ها</button>
+      <button data-tab="broadcasts" role="tab">پخش</button>
+      <button data-tab="economy" role="tab">اقتصاد</button>
+      <button data-tab="withdrawals" role="tab">برداشت‌ها</button>
+      <button data-tab="settings" role="tab">تنظیمات</button>
+      <button data-tab="backups" role="tab">پشتیبان</button>
+      <button data-tab="audit" role="tab">ممیزی</button>
+    </nav>
+
+    <main id="content" class="content" aria-live="polite">
+      <div class="card empty">در حال بارگذاری…</div>
+    </main>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+  <script type="module" src="/app.js?v=3.0.0"></script>
+</body>
+</html>

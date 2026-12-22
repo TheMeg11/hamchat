@@ -1,0 +1,698 @@
+// HamChat (هم‌چت) — Telegram Serverless SQLite Schema (sdk/db)
+//
+// Rules enforced by the platform:
+// - NO foreign keys (.references() and foreignKey() throw at declaration).
+//   Relational integrity is enforced in tgcloud/lib/ (delete children before parents).
+// - Drops happen ONLY via .deprecated('reason') + npx tgcloud migrate.
+// - Always await every query. Single-statement atomic UPDATE/INSERT ... RETURNING
+//   replaces SQL BEGIN/COMMIT transactions.
+import {
+  table,
+  integer,
+  text,
+  boolean,
+  json,
+  index,
+  uniqueIndex,
+  check,
+  sql,
+} from 'sdk/db';
+
+// ------------------------------------------------------------------ users ----
+export const users = table('users', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  tgId: integer('tg_id').notNull().unique(),
+  publicId: text('public_id').notNull().unique(),
+  username: text('username'),
+  displayName: text('display_name').notNull(),
+  age: integer('age').notNull().default(0),
+  gender: text('gender').notNull().default(''),             // male | female | ''
+  bio: text('bio'),
+  photoFileId: text('photo_file_id'),
+  language: text('language').notNull().default('fa'),       // fa | en | ru
+  city: text('city').notNull().default(''),
+  coinBalance: integer('coin_balance').notNull().default(0),
+  status: text('status').notNull().default('active'),       // active | banned | deleted
+  state: json('state'),                                     // bot FSM step + ts
+  acceptedRulesAt: integer('accepted_rules_at', { mode: 'timestamp' }),
+  registeredAt: integer('registered_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  lastSeenAt: integer('last_seen_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  referralCode: text('referral_code').notNull().unique(),
+  referredById: integer('referred_by_id'),                  // logical ref -> users.id
+  referralCount: integer('referral_count').notNull().default(0),
+  refBalance: integer('ref_balance').notNull().default(0),          // Toman commission balance
+  refEarnedTotal: integer('ref_earned_total').notNull().default(0), // lifetime Toman earned
+  totalChats: integer('total_chats').notNull().default(0),
+  totalMessages: integer('total_messages').notNull().default(0),
+  reportsReceived: integer('reports_received').notNull().default(0),
+  reportsSent: integer('reports_sent').notNull().default(0),
+  banCount: integer('ban_count').notNull().default(0),
+  profanityCount: integer('profanity_count').notNull().default(0),
+  contactViolationCount: integer('contact_violation_count').notNull().default(0),
+  firstChatCompletedAt: integer('first_chat_completed_at', { mode: 'timestamp' }),
+  deletedAt: integer('deleted_at', { mode: 'timestamp' }),
+  registrationRewarded: boolean('registration_rewarded').notNull().default(false),
+  birthYear: integer('birth_year'),                         // Gregorian year
+  birthMonth: integer('birth_month'),                       // 1-12
+  birthDay: integer('birth_day'),                           // 1-31
+  birthCalendar: text('birth_calendar'),                    // jalali | gregorian
+  birthdayRewarded: boolean('birthday_rewarded').notNull().default(false),
+  anonLinkCode: text('anon_link_code').unique(),
+  lastInviteAt: integer('last_invite_at', { mode: 'timestamp' }),
+  pendingFriendInvite: text('pending_friend_invite'),
+  botBlocked: boolean('bot_blocked').notNull().default(false),
+  reminderStage: integer('reminder_stage').notNull().default(0),
+  lastReminderAt: integer('last_reminder_at', { mode: 'timestamp' }),
+  anonNotify: boolean('anon_notify').notNull().default(true),
+  showGiftCoins: boolean('show_gift_coins').notNull().default(false),
+}, (t) => ({
+  balanceCheck: check('ck_user_nonnegative_balance', sql`${t.coinBalance} >= 0`),
+  statusSeenIdx: index('ix_users_status_seen').on(t.status, t.lastSeenAt),
+  usernameIdx: index('ix_users_username').on(sql`lower(${t.username})`),
+  referredByIdx: index('ix_users_referred_by').on(t.referredById),
+  registeredIdx: index('ix_users_registered_at').on(t.registeredAt),
+}));
+
+// ------------------------------------------------------------ matchmaking ----
+export const queueEntries = table('queue_entries', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull().unique(),
+  ageGroup: text('age_group').notNull(),                    // 13-17 | 18-60
+  gender: text('gender').notNull(),                         // male | female
+  genderFilter: text('gender_filter').notNull().default('everyone'), // everyone | male | female
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  notifiedAt: integer('notified_at', { mode: 'timestamp' }),
+}, (t) => ({
+  createdIdx: index('ix_queue_created').on(t.createdAt),
+}));
+
+export const chats = table('chats', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  kind: text('kind').notNull().default('anon'),             // anon | friend
+  userAId: integer('user_a_id').notNull(),
+  userBId: integer('user_b_id').notNull(),
+  status: text('status').notNull().default('active'),       // active | ended
+  startedAt: integer('started_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  endedAt: integer('ended_at', { mode: 'timestamp' }),
+  endedById: integer('ended_by_id'),
+  endReason: text('end_reason'),
+  lastMessageAt: integer('last_message_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  messageCount: integer('message_count').notNull().default(0),
+  cardMsgA: integer('card_msg_a'),
+  cardMsgB: integer('card_msg_b'),
+  liveBalMsgA: integer('live_bal_msg_a'),
+  liveBalMsgB: integer('live_bal_msg_b'),
+  liveBalTextA: text('live_bal_text_a'),
+  liveBalTextB: text('live_bal_text_b'),
+  meta: json('meta'),
+}, (t) => ({
+  userAStatusIdx: index('ix_chats_user_a_status').on(t.userAId, t.status),
+  userBStatusIdx: index('ix_chats_user_b_status').on(t.userBId, t.status),
+  statusLastIdx: index('ix_chats_status_last').on(t.status, t.lastMessageAt),
+}));
+
+export const chatMessages = table('chat_messages', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: integer('chat_id').notNull(),
+  senderId: integer('sender_id').notNull(),
+  recipientId: integer('recipient_id').notNull(),
+  msgType: text('msg_type').notNull().default('text'),
+  textContent: text('text_content'),
+  mediaFileId: text('media_file_id'),
+  srcMsgId: integer('src_msg_id'),
+  dstMsgId: integer('dst_msg_id'),
+  filtered: boolean('filtered').notNull().default(false),
+  filterReason: text('filter_reason'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  chatCreatedIdx: index('ix_chat_msgs_chat_created').on(t.chatId, t.createdAt),
+  senderIdx: index('ix_chat_msgs_sender').on(t.senderId, t.createdAt),
+  chatSrcMsgIdx: index('ix_chat_msgs_src').on(t.chatId, t.srcMsgId),
+  chatDstMsgIdx: index('ix_chat_msgs_dst').on(t.chatId, t.dstMsgId),
+}));
+
+export const blocks = table('blocks', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  blockerId: integer('blocker_id').notNull(),
+  blockedId: integer('blocked_id').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  pairUq: uniqueIndex('uq_blocks_pair').on(t.blockerId, t.blockedId),
+  blockedIdx: index('ix_blocks_blocked').on(t.blockedId),
+}));
+
+export const recentPairs = table('recent_pairs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userAId: integer('user_a_id').notNull(),
+  userBId: integer('user_b_id').notNull(),
+  endedAt: integer('ended_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  pairUq: uniqueIndex('uq_recent_pair').on(t.userAId, t.userBId),
+  endedIdx: index('ix_recent_ended').on(t.endedAt),
+}));
+
+// --------------------------------------------------- friends & profile ----
+export const friends = table('friends', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  friendId: integer('friend_id').notNull(),
+  sourceChatId: integer('source_chat_id'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  pairUq: uniqueIndex('uq_friends_pair').on(t.userId, t.friendId),
+  friendIdx: index('ix_friends_friend').on(t.friendId),
+}));
+
+export const friendshipInvites = table('friendship_invites', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  ownerId: integer('owner_id').notNull().unique(),
+  code: text('code').notNull().unique(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const profileLikes = table('profile_likes', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  likerId: integer('liker_id').notNull(),
+  likedId: integer('liked_id').notNull(),
+  chatId: integer('chat_id'),
+  notified: boolean('notified').notNull().default(false),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  pairUq: uniqueIndex('uq_profile_likes_pair').on(t.likerId, t.likedId),
+  likedIdx: index('ix_profile_likes_liked').on(t.likedId),
+}));
+
+// -------------------------------------------------- reports / moderation ---
+export const reports = table('reports', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  reporterId: integer('reporter_id').notNull(),
+  reportedId: integer('reported_id').notNull(),
+  chatId: integer('chat_id'),
+  anonMessageId: integer('anon_message_id'),
+  reason: text('reason').notNull(),
+  evidence: json('evidence'),                               // selected message IDs / snapshot
+  trusted: boolean('trusted').notNull().default(false),
+  status: text('status').notNull().default('pending'),      // pending | dismissed | false_report | warned | banned
+  moderatorId: integer('moderator_id'),
+  moderatorNote: text('moderator_note'),
+  resolvedAt: integer('resolved_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  statusCreatedIdx: index('ix_reports_status_created').on(t.status, t.createdAt),
+  reportedIdx: index('ix_reports_reported').on(t.reportedId, t.createdAt),
+  reporterIdx: index('ix_reports_reporter').on(t.reporterId, t.createdAt),
+}));
+
+export const bans = table('bans', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  reason: text('reason').notNull(),
+  createdById: integer('created_by_id'),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }),  // null = permanent
+  active: boolean('active').notNull().default(true),
+  revokedAt: integer('revoked_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userActiveIdx: index('ix_bans_user_active').on(t.userId, t.active),
+  expiresIdx: index('ix_bans_expires').on(t.active, t.expiresAt),
+}));
+
+export const appeals = table('appeals', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  banId: integer('ban_id'),
+  message: text('message').notNull(),
+  status: text('status').notNull().default('pending'),      // pending | approved | rejected
+  reviewerId: integer('reviewer_id'),
+  note: text('note'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  resolvedAt: integer('resolved_at', { mode: 'timestamp' }),
+}, (t) => ({
+  statusIdx: index('ix_appeals_status').on(t.status, t.createdAt),
+}));
+
+export const violationLogs = table('violation_logs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  chatId: integer('chat_id'),
+  kind: text('kind').notNull(),                             // profanity | url | phone | email | handle | instagram
+  matched: text('matched'),
+  snippet: text('snippet'),
+  action: text('action').notNull().default('block_and_warn'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userIdx: index('ix_violations_user').on(t.userId, t.createdAt),
+}));
+
+export const dictionaryWords = table('dictionary_words', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  word: text('word').notNull().unique(),
+  severity: text('severity').notNull().default('medium'),   // low | medium | high
+  action: text('action').notNull().default('block_and_warn'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const allowlistPhrases = table('allowlist_phrases', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  phrase: text('phrase').notNull().unique(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+// -------------------------------------------------- economy & commerce -----
+export const coinTransactions = table('coin_transactions', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  amount: integer('amount').notNull(),                      // + credit, - debit
+  balanceAfter: integer('balance_after').notNull(),
+  txType: text('tx_type').notNull(),
+  reference: text('reference').unique(),                    // idempotency key
+  note: text('note'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userCreatedIdx: index('ix_coin_tx_user_created').on(t.userId, t.createdAt),
+}));
+
+export const invoiceOrders = table('invoice_orders', {
+  id: text('id').primaryKey(),
+  payerId: integer('payer_id').notNull(),
+  recipientId: integer('recipient_id').notNull(),
+  packageId: text('package_id'),
+  coins: integer('coins').notNull(),
+  amount: integer('amount').notNull(),                      // Telegram Stars (XTR)
+  currency: text('currency').notNull().default('XTR'),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  paidAt: integer('paid_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  amountCheck: check('ck_order_positive_amount', sql`${t.amount} > 0`),
+  coinsCheck: check('ck_order_positive_coins', sql`${t.coins} > 0`),
+  payerIdx: index('ix_orders_payer').on(t.payerId, t.createdAt),
+}));
+
+export const payments = table('payments', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),                     // payer/buyer user id
+  recipientId: integer('recipient_id').notNull(),
+  packageId: text('package_id'),
+  coins: integer('coins').notNull(),
+  amount: integer('amount').notNull(),                      // Stars (XTR)
+  currency: text('currency').notNull().default('XTR'),
+  status: text('status').notNull().default('succeeded'),    // succeeded | refunded
+  chargeId: text('charge_id').notNull().unique(),
+  invoicePayload: text('invoice_payload').notNull(),
+  refundedAt: integer('refunded_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userIdx: index('ix_payments_user').on(t.userId, t.createdAt),
+  statusIdx: index('ix_payments_status').on(t.status, t.createdAt),
+}));
+
+export const storePackages = table('store_packages', {
+  id: text('id').primaryKey(),
+  labelFa: text('label_fa').notNull(),
+  labelEn: text('label_en').notNull(),
+  labelRu: text('label_ru').notNull(),
+  coins: integer('coins').notNull(),
+  starsPrice: integer('stars_price').notNull(),
+  sortOrder: integer('sort_order').notNull().default(0),
+  active: boolean('active').notNull().default(true),
+});
+
+export const memberProfiles = table('member_profiles', {
+  userId: integer('user_id').primaryKey(),
+  theme: text('theme').notNull().default('default'),
+  nameEmoji: text('name_emoji').notNull().default(''),
+  vipUntil: integer('vip_until', { mode: 'timestamp' }),
+  messagePassUntil: integer('message_pass_until', { mode: 'timestamp' }),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const memberGrants = table('member_grants', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  sku: text('sku').notNull(),
+  purchaseId: text('purchase_id').notNull().unique(),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }),  // null = permanent
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userSkuIdx: index('ix_grants_user_sku').on(t.userId, t.sku),
+}));
+
+export const shopQuotes = table('shop_quotes', {
+  id: text('id').primaryKey(),
+  payerId: integer('payer_id').notNull(),
+  recipientId: integer('recipient_id').notNull(),
+  chatId: integer('chat_id'),
+  sku: text('sku').notNull(),
+  basePrice: integer('base_price').notNull(),
+  finalPrice: integer('final_price').notNull(),
+  promoCode: text('promo_code'),
+  status: text('status').notNull().default('quoted'),       // quoted | paid | refunded | expired
+  expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  payerIdx: index('ix_quotes_payer').on(t.payerId, t.createdAt),
+}));
+
+export const promoCodes = table('promo_codes', {
+  code: text('code').primaryKey(),
+  kind: text('kind').notNull().default('discount_pct'),     // discount_pct | bonus_coins
+  value: integer('value').notNull(),
+  maxUses: integer('max_uses').notNull().default(100),
+  usedCount: integer('used_count').notNull().default(0),
+  skuFilter: text('sku_filter'),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }),
+  active: boolean('active').notNull().default(true),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const promoUses = table('promo_uses', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  code: text('code').notNull(),
+  userId: integer('user_id').notNull(),
+  quoteId: text('quote_id'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  codeUserUq: uniqueIndex('uq_promo_code_user').on(t.code, t.userId),
+}));
+
+export const giftEvents = table('gift_events', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  senderId: integer('sender_id').notNull(),
+  recipientId: integer('recipient_id').notNull(),
+  chatId: integer('chat_id'),
+  kind: text('kind').notNull(),                             // visual | coins
+  sku: text('sku').notNull(),
+  coins: integer('coins').notNull().default(0),
+  paidAmount: integer('paid_amount').notNull().default(0),
+  status: text('status').notNull().default('pending'),      // pending | delivered | refunded
+  idempotencyKey: text('idempotency_key').notNull().unique(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  recipientIdx: index('ix_gifts_recipient').on(t.recipientId, t.status),
+  senderIdx: index('ix_gifts_sender').on(t.senderId, t.createdAt),
+}));
+
+// -------------------------------------------------- referrals & wallet -----
+export const referrals = table('referrals', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  referrerId: integer('referrer_id').notNull(),
+  referredId: integer('referred_id').notNull().unique(),
+  source: text('source').notNull().default('direct'),       // direct | friend_link
+  rewarded: boolean('rewarded').notNull().default(false),
+  rewardedAt: integer('rewarded_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  referrerIdx: index('ix_referrals_referrer').on(t.referrerId, t.rewarded),
+}));
+
+export const refWalletTxns = table('ref_wallet_txns', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  amountToman: integer('amount_toman').notNull(),           // + commission, - convert/withdraw/reversal
+  balanceAfter: integer('balance_after').notNull(),
+  txType: text('tx_type').notNull(),                        // commission | reversal | convert | withdraw | withdraw_refund
+  reference: text('reference').unique(),
+  paymentId: integer('payment_id'),
+  note: text('note'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userIdx: index('ix_ref_txns_user').on(t.userId, t.createdAt),
+}));
+
+export const withdrawalRequests = table('withdrawal_requests', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  amountToman: integer('amount_toman').notNull(),
+  destType: text('dest_type').notNull(),                    // card | iban
+  destMasked: text('dest_masked').notNull(),
+  destFull: text('dest_full').notNull(),                    // masked in list endpoints; full revealed on audited admin request
+  status: text('status').notNull().default('pending'),      // pending | paid | rejected
+  trackingCode: text('tracking_code'),
+  adminNote: text('admin_note'),
+  handledById: integer('handled_by_id'),
+  handledAt: integer('handled_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  statusIdx: index('ix_withdrawals_status').on(t.status, t.createdAt),
+  userIdx: index('ix_withdrawals_user').on(t.userId, t.createdAt),
+}));
+
+export const dailyClaims = table('daily_claims', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  day: text('day').notNull(),                               // YYYY-MM-DD (Tehran)
+  streak: integer('streak').notNull().default(1),
+  reward: integer('reward').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userDayUq: uniqueIndex('uq_daily_user_day').on(t.userId, t.day),
+}));
+
+// ------------------------------------------------ anonymous messages -------
+export const anonThreads = table('anon_threads', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  ownerId: integer('owner_id').notNull(),
+  senderId: integer('sender_id').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  pairUq: uniqueIndex('uq_anon_thread_pair').on(t.ownerId, t.senderId),
+}));
+
+export const anonMessages = table('anon_messages', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  threadId: integer('thread_id').notNull(),
+  ownerId: integer('owner_id').notNull(),
+  senderId: integer('sender_id').notNull(),
+  direction: text('direction').notNull().default('to_owner'), // to_owner | reply
+  msgType: text('msg_type').notNull().default('text'),
+  textContent: text('text_content'),
+  mediaFileId: text('media_file_id'),
+  ownerMsgId: integer('owner_msg_id'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  ownerIdx: index('ix_anon_msgs_owner').on(t.ownerId, t.createdAt),
+  senderIdx: index('ix_anon_msgs_sender').on(t.senderId, t.createdAt),
+  threadIdx: index('ix_anon_msgs_thread').on(t.threadId, t.createdAt),
+}));
+
+// -------------------------------------------------- games & reconnect ------
+export const reconnectRequests = table('reconnect_requests', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: integer('chat_id').notNull().unique(),
+  requesterId: integer('requester_id').notNull(),
+  targetId: integer('target_id').notNull(),
+  status: text('status').notNull().default('pending'),      // pending | accepted | declined | expired
+  costCoins: integer('cost_coins').notNull().default(0),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  targetIdx: index('ix_reconnect_target').on(t.targetId, t.status),
+}));
+
+export const socialGames = table('social_games', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: integer('chat_id').notNull(),
+  kind: text('kind').notNull(),                             // ttt | coop | compat | wyr | icebreaker | truthdare | guess
+  status: text('status').notNull().default('invited'),      // invited | active | finished | declined | cancelled
+  initiatorId: integer('initiator_id').notNull(),
+  opponentId: integer('opponent_id').notNull(),
+  turnUserId: integer('turn_user_id'),
+  version: integer('version').notNull().default(0),
+  state: json('state'),
+  result: text('result'),
+  msgA: integer('msg_a'),
+  msgB: integer('msg_b'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  chatStatusIdx: index('ix_games_chat_status').on(t.chatId, t.status),
+}));
+
+export const gameInvites = table('game_invites', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  token: text('token').notNull().unique(),                  // g<16 hex>
+  creatorId: integer('creator_id').notNull(),
+  targetId: integer('target_id'),
+  gameKind: text('game_kind').notNull(),
+  status: text('status').notNull().default('open'),         // open | accepted | declined | expired
+  chatId: integer('chat_id'),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  creatorIdx: index('ix_game_invites_creator').on(t.creatorId, t.status),
+  expiresIdx: index('ix_game_invites_expires').on(t.status, t.expiresAt),
+}));
+
+// -------------------------------------------------- settings & admin -------
+export const appSettings = table('app_settings', {
+  key: text('key').primaryKey(),
+  value: json('value').notNull(),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const mediaTypes = table('media_types', {
+  key: text('key').primaryKey(),
+  enabled: boolean('enabled').notNull().default(true),
+  maxBytes: integer('max_bytes').notNull().default(20 * 1024 * 1024),
+});
+
+export const botAdmins = table('bot_admins', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  tgId: integer('tg_id').notNull().unique(),
+  role: text('role').notNull().default('moderator'),        // owner | senior_admin | moderator | support
+  note: text('note'),
+  active: boolean('active').notNull().default(true),
+  addedById: integer('added_by_id'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const rolePermissions = table('role_permissions', {
+  role: text('role').primaryKey(),
+  permissions: json('permissions').notNull(),
+});
+
+export const auditLogs = table('audit_logs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  actorTgId: integer('actor_tg_id'),
+  actorRole: text('actor_role'),
+  action: text('action').notNull(),
+  targetType: text('target_type'),
+  targetId: text('target_id'),
+  detail: json('detail'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  createdIdx: index('ix_audit_created').on(t.createdAt),
+  actionIdx: index('ix_audit_action').on(t.action, t.createdAt),
+}));
+
+export const securityEvents = table('security_events', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  kind: text('kind').notNull(),
+  severity: text('severity').notNull().default('info'),     // info | warn | error
+  actorTgId: integer('actor_tg_id'),
+  detail: json('detail'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  createdIdx: index('ix_sec_events_created').on(t.createdAt),
+}));
+
+export const adminNotifications = table('admin_notifications', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  kind: text('kind').notNull(),
+  title: text('title').notNull(),
+  body: text('body').notNull(),
+  read: boolean('read').notNull().default(false),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  readCreatedIdx: index('ix_admin_notif_read').on(t.read, t.createdAt),
+}));
+
+export const adminNotes = table('admin_notes', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  authorTgId: integer('author_tg_id').notNull(),
+  body: text('body').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userIdx: index('ix_admin_notes_user').on(t.userId, t.createdAt),
+}));
+
+export const adminTags = table('admin_tags', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  tag: text('tag').notNull(),
+  authorTgId: integer('author_tg_id'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userTagUq: uniqueIndex('uq_admin_user_tag').on(t.userId, t.tag),
+}));
+
+export const userPins = table('user_pins', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  adminTgId: integer('admin_tg_id').notNull(),
+  userId: integer('user_id').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  adminUserUq: uniqueIndex('uq_user_pin').on(t.adminTgId, t.userId),
+}));
+
+// -------------------------------------------------- broadcasts & support ---
+export const broadcastCampaigns = table('broadcast_campaigns', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  createdByTgId: integer('created_by_tg_id').notNull(),
+  audience: text('audience').notNull().default('all'),      // all | vip | non_vip | new_24h | new_7d | new_30d
+  kind: text('kind').notNull().default('text'),             // text | photo | video | animation | voice | audio | document | forward
+  textContent: text('text_content'),
+  mediaFileId: text('media_file_id'),
+  sourceChatId: integer('source_chat_id'),
+  sourceMessageId: integer('source_message_id'),
+  withAttribution: boolean('with_attribution').notNull().default(false),
+  status: text('status').notNull().default('queued'),       // scheduled | queued | running | completed | cancelled | failed
+  scheduledAt: integer('scheduled_at', { mode: 'timestamp' }),
+  cursorUserId: integer('cursor_user_id').notNull().default(0),
+  totalTarget: integer('total_target').notNull().default(0),
+  sentCount: integer('sent_count').notNull().default(0),
+  failedCount: integer('failed_count').notNull().default(0),
+  blockedCount: integer('blocked_count').notNull().default(0),
+  startedAt: integer('started_at', { mode: 'timestamp' }),
+  finishedAt: integer('finished_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  statusIdx: index('ix_broadcast_status').on(t.status, t.scheduledAt),
+}));
+
+export const supportTickets = table('support_tickets', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  subject: text('subject').notNull(),
+  status: text('status').notNull().default('open'),         // open | answered | closed
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  statusIdx: index('ix_tickets_status').on(t.status, t.updatedAt),
+  userIdx: index('ix_tickets_user').on(t.userId),
+}));
+
+export const supportMessages = table('support_messages', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  ticketId: integer('ticket_id').notNull(),
+  senderRole: text('sender_role').notNull(),                // user | admin
+  senderTgId: integer('sender_tg_id'),
+  body: text('body').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  ticketIdx: index('ix_ticket_msgs_ticket').on(t.ticketId, t.createdAt),
+}));
+
+// ---------------------------------------------- backups & durable outbox ---
+export const backupRecords = table('backup_records', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  kind: text('kind').notNull().default('logical_json'),
+  status: text('status').notNull().default('completed'),    // running | completed | failed
+  parts: integer('parts').notNull().default(1),
+  bytes: integer('bytes').notNull().default(0),
+  sha256: text('sha256'),
+  fileIds: json('file_ids'),
+  triggeredBy: text('triggered_by').notNull().default('schedule'),
+  note: text('note'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  createdIdx: index('ix_backups_created').on(t.createdAt),
+}));
+
+export const outboundMessages = table('outbound_messages', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: integer('chat_id').notNull(),
+  method: text('method').notNull().default('sendMessage'),
+  params: json('params').notNull(),
+  priority: integer('priority').notNull().default(5),       // 1 = high, 5 = normal, 9 = bulk
+  attempts: integer('attempts').notNull().default(0),
+  maxAttempts: integer('max_attempts').notNull().default(5),
+  nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  status: text('status').notNull().default('pending'),      // pending | sending | sent | dead
+  lastError: text('last_error'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  dueIdx: index('ix_outbox_due').on(t.status, t.nextAttemptAt, t.priority),
+}));

@@ -1,0 +1,49 @@
+import { db, EndpointError } from 'sdk';
+import { eq, asc, and, lte } from 'sdk/db';
+import { reports, chatMessages, users } from '../schema.js';
+import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { addSeconds } from '../lib/text.js';
+
+export default async function (input, ctx) {
+  const admin = await requireEndpointAdmin(ctx, 'chats.view_reported');
+  const reportId = Number(input?.reportId);
+  if (!Number.isSafeInteger(reportId) || reportId <= 0) {
+    throw new EndpointError('Valid reportId required', { code: 'INVALID_REPORT_ID' });
+  }
+  const rep = await db.select().from(reports).where(eq(reports.id, reportId)).get();
+  if (!rep) throw new EndpointError('Report not found', { code: 'NOT_FOUND' });
+
+  await logAudit(admin.tgId, admin.role, 'reports.conversation_viewed', 'report', String(reportId));
+
+  if (!rep.chatId) {
+    return { kind: 'anon_message', report: rep, messages: [], participants: [] };
+  }
+
+  const cutoff = addSeconds(rep.createdAt, 5 * 60);
+  const msgs = await db.select().from(chatMessages)
+    .where(and(eq(chatMessages.chatId, rep.chatId), lte(chatMessages.createdAt, cutoff)))
+    .orderBy(asc(chatMessages.createdAt))
+    .limit(200)
+    .all();
+
+  const [reporter, reported] = await Promise.all([
+    db.select({ id: users.id, publicId: users.publicId, displayName: users.displayName }).from(users).where(eq(users.id, rep.reporterId)).get(),
+    db.select({ id: users.id, publicId: users.publicId, displayName: users.displayName }).from(users).where(eq(users.id, rep.reportedId)).get(),
+  ]);
+
+  return {
+    kind: 'chat',
+    report: rep,
+    participants: [reporter, reported].filter(Boolean),
+    messages: msgs.map((m) => ({
+      id: m.id,
+      senderId: m.senderId,
+      msgType: m.msgType,
+      text: m.textContent,
+      fileId: m.mediaFileId || null, // full file_id preserved (v2.21)
+      filtered: m.filtered,
+      filterReason: m.filterReason,
+      createdAt: m.createdAt,
+    })),
+  };
+}

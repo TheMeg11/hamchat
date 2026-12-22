@@ -1,0 +1,47 @@
+{
+  "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json",
+  // Mini App static hosting — deployed to https://app<app_id>.tgcloud.ai/
+  // No X-Frame-Options header: Telegram Web opens Mini Apps inside an iframe.
+  "static": {
+    "source": "webapp",
+    "spa": true,
+    "headers": [
+      {
+        "path": "/",
+        "set": { "Cache-Control": "no-store" }
+      },
+      {
+        "path": "/index.html",
+        "set": { "Cache-Control": "no-store" }
+      },
+      {
+        "path": "/fonts/*",
+        "set": { "Cache-Control": "public, max-age=31536000, immutable" }
+      }
+    ]
+  },
+  // UTC cron schedules (5 fields, minute resolution).
+  // Kept lightweight so ticks finish fast; heavy work chains via tasks.enqueue.
+  "schedules": {
+    "maintenance-tick": {
+      "task": "maintenanceTick",
+      "cron": "* * * * *",
+      "input": {}
+    },
+    "drain-outbox": {
+      "task": "drainOutbox",
+      "cron": "* * * * *",
+      "input": {}
+    },
+    "daily-maintenance": {
+      "task": "dailyMaintenance",
+      "cron": "25 23 * * *",
+      "input": {}
+    },
+    "daily-backup": {
+      "task": "sendBackup",
+      "cron": "30 23 * * *",
+      "input": { "scheduled": true }
+    }
+  }
+}

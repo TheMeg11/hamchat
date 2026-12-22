@@ -1,0 +1,324 @@
+// Serverless configuration, default settings, and kv-backed owner/runtime config.
+// No process.env or Railway variables exist on Telegram Serverless.
+// Bootstrap owner IDs once via:
+//   await kv.set('config:owner_ids', [123456789])
+import { db, kv, cache } from 'sdk';
+import { eq } from 'sdk/db';
+import { appSettings, mediaTypes, rolePermissions, dictionaryWords, allowlistPhrases, storePackages } from '../schema.js';
+import { DEFAULT_DICTIONARY, DEFAULT_ALLOWLIST } from './profanity.js';
+
+export const BOT_SETUP_VERSION = '3.0.0';
+
+export const OWNER_IDS_KV_KEY = 'config:owner_ids';
+export const BOT_USERNAME_KV_KEY = 'config:bot_username';
+export const WEBAPP_URL_KV_KEY = 'config:webapp_url';
+
+export const DEFAULT_SETTINGS = {
+  economy: {
+    initialReward: 20,
+    messageCost: 1,
+    dailyBonus: 5,
+    genderFilterMatchCost: 5,
+    referralRewardPerParty: 50,
+    nameChangeCost: 10,
+    ageChangeCost: 10,
+    birthdayReward: 10,
+    referralCommissionPercent: 20,
+    referralMinWithdrawToman: 100000,
+    updatedBy: 'system',
+    updatedAt: null,
+  },
+  growth: {
+    rescueEnabled: true,
+    rescueMaxPerDay: 200,
+    reminderHours: [6, 24, 72],
+    maxFriends: 50,
+    updatedBy: 'system',
+    updatedAt: null,
+  },
+  matching: {
+    enabled: true,
+    maxQueueSize: 1000,
+    searchTimeoutSec: 300,
+    idleTimeoutSec: 900,
+    repeatMatchCooldownMin: 30,
+    genderFilterEnabled: true,
+    ageGroupSeparation: false,
+  },
+  moderation: {
+    blockUrls: true,
+    blockTelegramHandles: true,
+    blockPhoneNumbers: true,
+    blockInstagramIds: true,
+    autoBanReportThreshold: 3,
+    autoBanWindowHours: 24,
+    autoBanDurationHours: 24,
+    profanityEscalationHours: [24, 168, 720, 0], // 0 = permanent
+    reportMinChatSeconds: 20,
+    reportMinPartnerMessages: 1,
+    reportDailyLimit: 5,
+    reportFalseLimit: 2,
+    reportSuspendDays: 7,
+    autoBanMinReporterAgeHours: 24,
+    autoBanMinReporterChats: 3,
+  },
+  app: {
+    maintenanceMode: false,
+    maintenanceMessage: 'سیستم در حال به‌روزرسانی است.',
+    allowNewRegistrations: true,
+    enableReferralSystem: true,
+    enableDailyRewards: true,
+    enableGenderFilter: true,
+    enableSupportTickets: true,
+    defaultLanguage: 'fa',
+    maxMessageLength: 4000,
+    supportBotHandle: '@kanarchatbot',
+    paymentsTelegramEnabled: true,
+  },
+  privacy: {
+    chatRetentionDays: 30,
+    accountDeletionGraceHours: 0,
+    deleteChatsOnAccountDeletion: true,
+    privacyPolicyFa: '',
+    rulesFa: '',
+    autoPurgeSchedule: 'daily',
+  },
+  backup: {
+    autoBackupEnabled: true,
+    scheduleTimeUtc: '23:30', // 03:00 Tehran
+    retentionDays: 90,
+    lastRunDate: '',
+  },
+  store: {
+    tomanPerCoin: 200,
+    coinsPerStar: 20,
+    customMinCoins: 10,
+    customMaxCoins: 5000,
+    updatedBy: 'system',
+    updatedAt: null,
+  },
+  monetization: {
+    enabled: true,
+    games: 25,
+    theme_ocean: 15,
+    theme_garden: 15,
+    rose: 5,
+    candy: 6,
+    heart: 7,
+    coffee: 8,
+    book: 10,
+    balloon: 12,
+    cake: 15,
+    bouquet: 25,
+    teddy: 50,
+    reconnectToman: 1000,
+    firstBaseCoins: 100,
+    firstBonusPct: 50,
+    emojiStars: 1,
+    emojiToman: 1000,
+  },
+};
+
+export const ROLE_DEFAULT_PERMISSIONS = {
+  owner: ['*'],
+  senior_admin: [
+    'dashboard.view', 'users.view', 'users.edit', 'users.ban', 'users.coins',
+    'chats.view_reported', 'reports.view', 'reports.resolve', 'moderation.manage',
+    'bans.manage', 'economy.view', 'store.manage', 'payments.view', 'payments.refund',
+    'referrals.view', 'withdrawals.manage', 'daily_rewards.manage', 'media.configure',
+    'broadcast.send', 'support.view', 'support.reply', 'audit.view', 'backups.view',
+    'backups.create', 'monitoring.view',
+  ],
+  moderator: [
+    'dashboard.view', 'users.view', 'chats.view_reported', 'reports.view',
+    'reports.resolve', 'moderation.manage', 'bans.manage', 'appeals.review',
+    'support.view', 'audit.view',
+  ],
+  support: [
+    'dashboard.view', 'users.view', 'support.view', 'support.reply',
+    'reports.view', 'payments.view',
+  ],
+};
+
+export const MEDIA_KEYS = [
+  'text', 'photo', 'voice', 'video', 'document', 'audio',
+  'sticker', 'animation', 'location', 'contact', 'video_note', 'poll',
+];
+
+export const DEFAULT_STORE_PACKAGES = [
+  { id: 'pack_100', labelFa: '🪙 ۱۰۰ سکه', labelEn: '🪙 100 Coins', labelRu: '🪙 100 монет', coins: 100, starsPrice: 5, sortOrder: 1, active: true },
+  { id: 'pack_300', labelFa: '🪙 ۳۰۰ سکه', labelEn: '🪙 300 Coins', labelRu: '🪙 300 монет', coins: 300, starsPrice: 15, sortOrder: 2, active: true },
+  { id: 'pack_700', labelFa: '🪙 ۷۰۰ سکه', labelEn: '🪙 700 Coins', labelRu: '🪙 700 монет', coins: 700, starsPrice: 35, sortOrder: 3, active: true },
+  { id: 'pack_1500', labelFa: '💎 ۱۵۰۰ سکه', labelEn: '💎 1500 Coins', labelRu: '💎 1500 монет', coins: 1500, starsPrice: 75, sortOrder: 4, active: true },
+];
+
+export const AUDIENCE_LABELS = {
+  all: { fa: '👥 همه کاربران', en: '👥 All users', ru: '👥 Все пользователи' },
+  vip: { fa: '⭐ VIP', en: '⭐ VIP', ru: '⭐ VIP' },
+  non_vip: { fa: '👤 غیر VIP', en: '👤 Non-VIP', ru: '👤 Не VIP' },
+  new_24h: { fa: '🆕 جدیدِ امروز', en: '🆕 New today (24h)', ru: '🆕 Новые за 24ч' },
+  new_7d: { fa: '🌱 تازهٔ این هفته', en: '🌱 New this week (7d)', ru: '🌱 Новые за 7д' },
+  new_30d: { fa: '📅 جدیدِ این ماه', en: '📅 New this month (30d)', ru: '📅 Новые за 30д' },
+};
+
+function clone(val) {
+  return JSON.parse(JSON.stringify(val));
+}
+
+export async function getOwnerIds() {
+  const cached = await cache.get('cfg:owner_ids');
+  if (Array.isArray(cached)) return cached.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
+  const stored = await kv.get(OWNER_IDS_KV_KEY);
+  const ids = Array.isArray(stored)
+    ? stored.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0)
+    : [];
+  await cache.set('cfg:owner_ids', ids, { ttl: 60 });
+  return ids;
+}
+
+export async function setOwnerIds(ids) {
+  const clean = [...new Set((ids ?? []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+  await kv.set(OWNER_IDS_KV_KEY, clean);
+  await cache.set('cfg:owner_ids', clean, { ttl: 60 });
+  return clean;
+}
+
+export async function getBotUsername() {
+  const cached = await cache.get('cfg:bot_username');
+  if (typeof cached === 'string' && cached) return cached;
+  const stored = await kv.get(BOT_USERNAME_KV_KEY);
+  if (typeof stored === 'string' && stored) {
+    await cache.set('cfg:bot_username', stored, { ttl: 3600 });
+    return stored;
+  }
+  return '';
+}
+
+export async function getWebAppUrl() {
+  const stored = await kv.get(WEBAPP_URL_KV_KEY);
+  return typeof stored === 'string' ? stored : '';
+}
+
+export async function getSetting(key) {
+  const cacheKey = `setting:${key}`;
+  const cached = await cache.get(cacheKey);
+  if (cached !== null) return clone(cached);
+  const row = await db.select().from(appSettings).where(eq(appSettings.key, key)).get();
+  const base = DEFAULT_SETTINGS[key];
+  const merged = row?.value
+    ? (base && typeof base === 'object' && !Array.isArray(base) ? { ...clone(base), ...clone(row.value) } : clone(row.value))
+    : (base ? clone(base) : null);
+  if (merged !== null) {
+    await cache.set(cacheKey, merged, { ttl: 30 });
+  }
+  return merged;
+}
+
+export async function setSetting(key, value) {
+  const base = DEFAULT_SETTINGS[key];
+  const next = base && typeof base === 'object' && !Array.isArray(base)
+    ? { ...clone(base), ...clone(value), updatedAt: new Date().toISOString() }
+    : clone(value);
+  await db.insert(appSettings)
+    .values({ key, value: next, updatedAt: new Date() })
+    .onConflictDoUpdate({
+      target: appSettings.key,
+      set: { value: next, updatedAt: new Date() },
+    })
+    .run();
+  await cache.set(`setting:${key}`, next, { ttl: 30 });
+  return next;
+}
+
+export async function getMediaRules() {
+  const cached = await cache.get('cfg:media_types');
+  if (cached && typeof cached === 'object') return cached;
+  const rows = await db.select().from(mediaTypes).all();
+  const map = {};
+  for (const key of MEDIA_KEYS) {
+    map[key] = { enabled: true, maxBytes: 20 * 1024 * 1024 };
+  }
+  for (const row of rows) {
+    map[row.key] = { enabled: Boolean(row.enabled), maxBytes: Number(row.maxBytes || 20 * 1024 * 1024) };
+  }
+  await cache.set('cfg:media_types', map, { ttl: 60 });
+  return map;
+}
+
+export async function invalidateMediaRules() {
+  await cache.delete('cfg:media_types');
+}
+
+export async function getModerationDictionary() {
+  const cached = await cache.get('cfg:mod_dict');
+  if (cached && Array.isArray(cached.words) && Array.isArray(cached.allow)) {
+    return cached;
+  }
+  const [dictRows, allowRows] = await Promise.all([
+    db.select().from(dictionaryWords).all(),
+    db.select().from(allowlistPhrases).all(),
+  ]);
+  const words = dictRows.length
+    ? dictRows.map((r) => ({ word: r.word, severity: r.severity, action: r.action }))
+    : DEFAULT_DICTIONARY;
+  const allow = allowRows.length
+    ? allowRows.map((r) => r.phrase)
+    : DEFAULT_ALLOWLIST;
+  const data = { words, allow };
+  await cache.set('cfg:mod_dict', data, { ttl: 120 });
+  return data;
+}
+
+export async function invalidateModerationDictionary() {
+  await cache.delete('cfg:mod_dict');
+}
+
+export async function seedDefaults() {
+  const seeded = await cache.get('cfg:seeded_v3');
+  if (seeded) return;
+
+  for (const [key, val] of Object.entries(DEFAULT_SETTINGS)) {
+    await db.insert(appSettings)
+      .values({ key, value: val, updatedAt: new Date() })
+      .onConflictDoNothing({ target: appSettings.key })
+      .run();
+  }
+  for (const [role, permissions] of Object.entries(ROLE_DEFAULT_PERMISSIONS)) {
+    await db.insert(rolePermissions)
+      .values({ role, permissions })
+      .onConflictDoNothing({ target: rolePermissions.role })
+      .run();
+  }
+  for (const key of MEDIA_KEYS) {
+    await db.insert(mediaTypes)
+      .values({ key, enabled: true, maxBytes: 20 * 1024 * 1024 })
+      .onConflictDoNothing({ target: mediaTypes.key })
+      .run();
+  }
+  for (const pkg of DEFAULT_STORE_PACKAGES) {
+    await db.insert(storePackages)
+      .values(pkg)
+      .onConflictDoNothing({ target: storePackages.id })
+      .run();
+  }
+  const dictCount = await db.$count(dictionaryWords);
+  if (dictCount === 0) {
+    const chunk = DEFAULT_DICTIONARY.map((d) => ({
+      word: d.word,
+      severity: d.severity,
+      action: d.action,
+    }));
+    await db.insert(dictionaryWords)
+      .values(chunk)
+      .onConflictDoNothing({ target: dictionaryWords.word })
+      .run();
+  }
+  const allowCount = await db.$count(allowlistPhrases);
+  if (allowCount === 0) {
+    await db.insert(allowlistPhrases)
+      .values(DEFAULT_ALLOWLIST.map((phrase) => ({ phrase })))
+      .onConflictDoNothing({ target: allowlistPhrases.phrase })
+      .run();
+  }
+  await cache.set('cfg:seeded_v3', true, { ttl: 3600 });
+}

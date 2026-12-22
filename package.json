@@ -1,18 +1,25 @@
 {
-  "name": "hamchat-maintenance",
+  "name": "hamchat-telegram-serverless",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
+  "description": "HamChat (هم‌چت) anonymous chat, social games, economy & Mini App admin panel running natively on Telegram Serverless (tgcloud).",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
-    "build:panel": "node scripts/build-panel.mjs",
-    "check:panel": "node --check webadmin/panel.js",
-    "test:postgres": "node scripts/test-postgres.mjs",
-    "test:panel": "node scripts/test-panel.mjs"
+    "check": "node scripts/check.mjs",
+    "test": "node --test --experimental-loader ./tests/mocks/register.mjs tests/*.test.mjs",
+    "status": "tgcloud status --no-pager",
+    "diff": "tgcloud diff --no-pager",
+    "deploy": "npm run check && tgcloud push --no-pager",
+    "push": "tgcloud push --no-pager",
+    "migrate": "tgcloud migrate --no-pager",
+    "migrate:safe": "tgcloud migrate --safe --no-pager",
+    "webhook": "tgcloud webhook --no-pager",
+    "tasks": "tgcloud tasks --no-pager"
   },
   "devDependencies": {
-    "@sparticuz/chromium": "141.0.0",
-    "embedded-postgres": "18.4.0-beta.17",
-    "esbuild": "0.27.0",
-    "playwright-core": "1.56.1",
-    "prettier": "3.6.2"
+    "@tgcloud/cli": "0.3.0"
   }
 }

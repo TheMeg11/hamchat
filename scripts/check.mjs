@@ -1,0 +1,167 @@
+// Static & contract validator for HamChat Telegram Serverless (no network required).
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const ROOT = process.cwd();
+const TGCLOUD = path.join(ROOT, 'tgcloud');
+const WEBAPP = path.join(ROOT, 'webapp');
+
+const ALLOWED_HANDLERS = new Set([
+  'message', 'edited_message', 'channel_post', 'edited_channel_post',
+  'business_connection', 'business_message', 'edited_business_message',
+  'deleted_business_messages', 'message_reaction', 'message_reaction_count',
+  'inline_query', 'chosen_inline_result', 'callback_query', 'shipping_query',
+  'pre_checkout_query', 'purchased_paid_media', 'poll', 'poll_answer',
+  'my_chat_member', 'chat_member', 'chat_join_request', 'chat_boost',
+  'removed_chat_boost',
+]);
+
+const ALLOWED_SDK = new Set(['sdk', 'sdk/db', 'sdk/api', 'sdk/kv', 'sdk/cache', 'sdk/tasks']);
+const FORBIDDEN_PATTERNS = [
+  { name: 'process.env', re: /\bprocess\.env\b/ },
+  { name: 'node: import', re: /from\s+['"]node:/ },
+  { name: 'require()', re: /\brequire\s*\(/ },
+  { name: 'setTimeout/setInterval', re: /\bset(?:Timeout|Interval)\s*\(/ },
+  { name: 'Bale API reference', re: /\btapi\.bale\.ai\b|\bbale_id\b|\bBALE_TOKEN\b/i },
+  { name: 'Railway reference', re: /\bRAILWAY_[A-Z_]+\b|\brailway\.app\b/i },
+  { name: 'foreignKey/.references', re: /\.references\s*\(|\bforeignKey\s*\(/ },
+];
+
+const errors = [];
+const warnings = [];
+
+function walk(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) out.push(...walk(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+// 1) Parse tgcloud.jsonc (strip comments)
+const jsoncPath = path.join(ROOT, 'tgcloud.jsonc');
+let config = null;
+try {
+  const raw = fs.readFileSync(jsoncPath, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  config = JSON.parse(raw);
+} catch (e) {
+  errors.push(`tgcloud.jsonc parse error: ${e.message}`);
+}
+
+if (config?.schedules) {
+  for (const [name, sched] of Object.entries(config.schedules)) {
+    const taskFile = path.join(TGCLOUD, 'tasks', `${sched.task}.js`);
+    if (!fs.existsSync(taskFile)) {
+      errors.push(`Schedule "${name}" points to missing task file: ${path.relative(ROOT, taskFile)}`);
+    }
+    const fields = String(sched.cron ?? '').trim().split(/\s+/);
+    if (fields.length !== 5) {
+      errors.push(`Schedule "${name}" cron must have 5 fields (got ${fields.length}): ${sched.cron}`);
+    }
+  }
+}
+
+// 2) Validate handlers are flat & valid update types
+const handlersDir = path.join(TGCLOUD, 'handlers');
+if (fs.existsSync(handlersDir)) {
+  for (const ent of fs.readdirSync(handlersDir, { withFileTypes: true })) {
+    if (ent.isDirectory()) {
+      errors.push(`tgcloud/handlers/ must be flat; found directory: ${ent.name}`);
+      continue;
+    }
+    if (!ent.name.endsWith('.js')) continue;
+    const base = ent.name.slice(0, -3);
+    if (!ALLOWED_HANDLERS.has(base)) {
+      errors.push(`Invalid Telegram update handler name: ${ent.name}`);
+    }
+  }
+}
+
+// 3) Check every JS file inside tgcloud/
+const files = walk(TGCLOUD).filter((f) => f.endsWith('.js'));
+let maxBytes = 0;
+for (const file of files) {
+  const rel = path.relative(ROOT, file);
+  const src = fs.readFileSync(file, 'utf8');
+  const bytes = Buffer.byteLength(src, 'utf8');
+  if (bytes > maxBytes) maxBytes = bytes;
+  if (bytes > 1024 * 1024) {
+    errors.push(`Module exceeds 1 MiB limit (${bytes} B): ${rel}`);
+  }
+
+  // Syntax check using Node itself
+  try {
+    execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+  } catch (e) {
+    errors.push(`Syntax error in ${rel}: ${e.stderr?.toString() || e.message}`);
+  }
+
+  // Forbidden platform constructs (scan code without comments)
+  const codeOnly = src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
+  for (const pat of FORBIDDEN_PATTERNS) {
+    if (pat.re.test(codeOnly)) {
+      errors.push(`Forbidden ${pat.name} in ${rel}`);
+    }
+  }
+
+  // Import validation (relative .js or allowed sdk/* only)
+  const importRe = /(?:from|import)\s*\(?['"]([^'"]+)['"]\)?/g;
+  let m;
+  while ((m = importRe.exec(src)) !== null) {
+    const spec = m[1];
+    if (ALLOWED_SDK.has(spec)) continue;
+    if (spec.startsWith('./') || spec.startsWith('../')) {
+      if (!spec.endsWith('.js')) {
+        errors.push(`Relative import missing .js extension in ${rel}: ${spec}`);
+        continue;
+      }
+      const target = path.resolve(path.dirname(file), spec);
+      if (!fs.existsSync(target)) {
+        errors.push(`Broken relative import in ${rel}: ${spec}`);
+      }
+    } else if (!spec.startsWith('http')) {
+      errors.push(`Disallowed bare/npm import in ${rel}: ${spec}`);
+    }
+  }
+}
+
+// 4) Validate static webapp files
+const webappFiles = walk(WEBAPP);
+if (!fs.existsSync(path.join(WEBAPP, 'index.html'))) {
+  errors.push('Missing webapp/index.html');
+}
+const appJsPath = path.join(WEBAPP, 'app.js');
+if (fs.existsSync(appJsPath)) {
+  const appJs = fs.readFileSync(appJsPath, 'utf8');
+  try {
+    execFileSync(process.execPath, ['--check', appJsPath], { stdio: 'pipe' });
+  } catch (e) {
+    errors.push(`Syntax error in webapp/app.js: ${e.stderr?.toString() || e.message}`);
+  }
+  const epRe = /callEndpoint\(\s*['"]([A-Za-z0-9_]+)['"]/g;
+  let m;
+  while ((m = epRe.exec(appJs)) !== null) {
+    const epFile = path.join(TGCLOUD, 'endpoints', `${m[1]}.js`);
+    if (!fs.existsSync(epFile)) {
+      errors.push(`webapp/app.js calls missing endpoint: ${m[1]}`);
+    }
+  }
+}
+
+console.log(`Checked ${files.length} tgcloud modules (largest ${(maxBytes / 1024).toFixed(1)} KiB), ${webappFiles.length} webapp files.`);
+if (warnings.length) {
+  console.warn('Warnings:\n' + warnings.map((w) => `  - ${w}`).join('\n'));
+}
+if (errors.length) {
+  console.error('Errors:\n' + errors.map((e) => `  - ${e}`).join('\n'));
+  process.exit(1);
+}
+console.log('✅ All Telegram Serverless static checks passed!');
