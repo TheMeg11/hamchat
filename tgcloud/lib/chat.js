@@ -162,9 +162,10 @@ export async function relayChatMessage(sender, msg) {
         msgType: media.msgType,
         textContent: sanitizeSnippet(textContent, 500),
         mediaFileId: media.fileId,
-        srcMsgId: msg.message_id ?? null,
+        srcMsgId: msg.message_id ?? 0,
         filtered: true,
         filterReason: res.reason,
+        createdAt: nowDate(),
       }).run();
       const viol = await applyViolation(sender, chat.id, res.reason, res.matched, textContent);
       await sendText(sender.tgId, viol.banned
@@ -273,8 +274,9 @@ export async function relayChatMessage(sender, msg) {
     msgType: media.msgType,
     textContent: textContent || null,
     mediaFileId: media.fileId,
-    srcMsgId: msg.message_id ?? null,
+    srcMsgId: msg.message_id ?? 0,
     dstMsgId,
+    createdAt: nowDate(),
   }).run();
 
   await db.update(chats)
