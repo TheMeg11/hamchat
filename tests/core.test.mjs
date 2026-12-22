@@ -7,6 +7,7 @@ import { normalizeQuery, escapeLike } from '../tgcloud/lib/search.js';
 import { moderateText, checkProfanity, checkContact, checkDisplayName } from '../tgcloud/lib/moderation.js';
 import { tr } from '../tgcloud/lib/i18n.js';
 import { STRINGS } from '../tgcloud/lib/i18nData.js';
+import { homeReplyKeyboard, chatReplyKeyboard, matchCardKeyboard, actionForLabel } from '../tgcloud/lib/keyboards.js';
 
 test('text helpers: digits, HTML escape, strict int, sha256', async () => {
   assert.equal(toAsciiDigits('۱۲۳۴۵۶۷۸۹۰'), '1234567890');
@@ -72,4 +73,31 @@ test('i18n: trilingual lookup and zero Bale/account-link strings', () => {
   const blob = JSON.stringify(STRINGS).toLowerCase();
   assert.equal(/پیام[\u200c ]?رسان بله|ربات بله|بله‌ای|\bbale\b/.test(blob), false, 'i18n should not mention Bale messenger');
   assert.equal(blob.includes('tapi.bale.ai'), false);
+});
+
+test('keyboards: zero raw i18n keys, all reply buttons map to actions in fa/en/ru', () => {
+  const rawKeyRe = /^[a-z]+_[a-z0-9_]+$/;
+  for (const lang of ['fa', 'en', 'ru']) {
+    for (const kb of [
+      homeReplyKeyboard(lang, { searching: false, isAdmin: true }),
+      homeReplyKeyboard(lang, { searching: true, isAdmin: false }),
+      chatReplyKeyboard(lang, { isFriendRoom: false }),
+      chatReplyKeyboard(lang, { isFriendRoom: true }),
+    ]) {
+      for (const row of kb.keyboard) {
+        for (const button of row) {
+          assert.equal(rawKeyRe.test(button.text), false, `Raw key shown on ${lang} button: ${button.text}`);
+          assert.ok(actionForLabel(button.text), `Button label has no action mapping (${lang}): ${button.text}`);
+        }
+      }
+    }
+    const mc = matchCardKeyboard(lang, 123, { liked: false, isFriendRoom: false });
+    for (const row of mc.inline_keyboard) {
+      for (const button of row) {
+        assert.equal(rawKeyRe.test(button.text), false, `Raw key shown on ${lang} matchCard button: ${button.text}`);
+      }
+    }
+  }
+  assert.ok(tr('fa', 'accept') !== 'accept');
+  assert.ok(tr('fa', 'chat_started_hint') !== 'chat_started_hint');
 });

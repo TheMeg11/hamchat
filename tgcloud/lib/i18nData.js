@@ -1865,6 +1865,11 @@ export const STRINGS = {
     "en": "👋🌟 Hi there!\nWelcome to HamChat — Anonymous Chat 🎭✨\nTalk to new people without revealing your identity 💬🔥\n\n🚀 To start, pick your language 👇",
     "ru": "👋🌟 Привет!\nДобро пожаловать в анонимный чат HamChat 🎭✨\nОбщайтесь с новыми людьми, не раскрывая личность 💬🔥\n\n🚀 Для начала выберите язык 👇"
   },
+  "chat_started_hint": {
+    "fa": "💬 گفتگو شروع شد! پیامت رو بنویس یا از دکمه‌های زیر استفاده کن 👇",
+    "en": "💬 Chat started! Send a message or use the buttons below 👇",
+    "ru": "💬 Чат начался! Напишите сообщение или используйте кнопки ниже 👇"
+  },
   "yes": {
     "fa": "✅ بله",
     "en": "✅ Yes",

@@ -55,18 +55,18 @@ function rbtn(text, style) {
 export function homeReplyKeyboard(lang, { searching = false, isAdmin = false } = {}) {
   const rows = searching
     ? [
-      [rbtn(tr(lang, 'btn_stop_search'), 'danger'), rbtn(tr(lang, 'btn_anon_dm_home'))],
+      [rbtn(tr(lang, 'btn_stop_search'), 'danger'), rbtn(tr(lang, 'btn_anon_hub'))],
       [rbtn(tr(lang, 'btn_games_hub')), rbtn(tr(lang, 'btn_friends'))],
-      [rbtn(tr(lang, 'btn_profile')), rbtn(tr(lang, 'btn_more'))],
+      [rbtn(tr(lang, 'btn_profile')), rbtn(tr(lang, 'btn_home_more'))],
     ]
     : [
-      [rbtn(tr(lang, 'btn_search'), 'primary'), rbtn(tr(lang, 'btn_anon_dm_home'))],
+      [rbtn(tr(lang, 'btn_search'), 'primary'), rbtn(tr(lang, 'btn_anon_hub'))],
       [rbtn(tr(lang, 'btn_games_hub')), rbtn(tr(lang, 'btn_friends'))],
       [rbtn(tr(lang, 'btn_profile')), rbtn(tr(lang, 'btn_coins'), 'success')],
-      [rbtn(tr(lang, 'btn_free_coins'), 'success'), rbtn(tr(lang, 'btn_more'))],
+      [rbtn(tr(lang, 'btn_rewards'), 'success'), rbtn(tr(lang, 'btn_home_more'))],
     ];
   if (isAdmin) {
-    rows.push([rbtn(tr(lang, 'btn_admin_panel'))]);
+    rows.push([rbtn(tr(lang, 'btn_admin'))]);
   }
   return { keyboard: rows, resize_keyboard: true, is_persistent: true };
 }
@@ -75,8 +75,8 @@ export function chatReplyKeyboard(lang, { isFriendRoom = false } = {}) {
   if (isFriendRoom) {
     return {
       keyboard: [
-        [rbtn(tr(lang, 'btn_chat_fun')), rbtn(tr(lang, 'btn_chat_card'))],
-        [rbtn(tr(lang, 'btn_friend_room_end'), 'danger')],
+        [rbtn(tr(lang, 'btn_rk_fun')), rbtn(tr(lang, 'btn_chat_partner'))],
+        [rbtn(tr(lang, 'btn_room_end'), 'danger')],
       ],
       resize_keyboard: true,
       is_persistent: true,
@@ -84,9 +84,9 @@ export function chatReplyKeyboard(lang, { isFriendRoom = false } = {}) {
   }
   return {
     keyboard: [
-      [rbtn(tr(lang, 'btn_chat_next'), 'primary'), rbtn(tr(lang, 'btn_chat_end'), 'danger')],
-      [rbtn(tr(lang, 'btn_chat_fun')), rbtn(tr(lang, 'btn_chat_card'))],
-      [rbtn(tr(lang, 'btn_chat_report_block'), 'danger'), rbtn(tr(lang, 'btn_chat_more'))],
+      [rbtn(tr(lang, 'btn_next'), 'primary'), rbtn(tr(lang, 'btn_end'), 'danger')],
+      [rbtn(tr(lang, 'btn_rk_fun')), rbtn(tr(lang, 'btn_chat_partner'))],
+      [rbtn(tr(lang, 'btn_chat_safety'), 'danger'), rbtn(tr(lang, 'btn_chat_more'))],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -107,17 +107,17 @@ export function matchCardKeyboard(lang, chatId, { liked = false, isFriendRoom = 
   const likeLabel = liked ? '❤️' : '🤍';
   if (isFriendRoom) {
     return inline([
-      [btn(likeLabel, `like:${chatId}`), btn(tr(lang, 'btn_friend_room_end'), 'chat_end')],
+      [btn(likeLabel, `like:${chatId}`), btn(tr(lang, 'btn_room_end'), 'chat_end')],
     ]);
   }
   return inline([
     [
       btn(likeLabel, `like:${chatId}`),
-      btn(tr(lang, 'btn_chat_next'), 'chat_next'),
+      btn(tr(lang, 'btn_next'), 'chat_next'),
     ],
     [
-      btn(tr(lang, 'btn_chat_end'), 'chat_end'),
-      btn(tr(lang, 'btn_chat_report_block'), 'chat_report_menu'),
+      btn(tr(lang, 'btn_end'), 'chat_end'),
+      btn(tr(lang, 'btn_chat_safety'), 'chat_report_menu'),
     ],
   ]);
 }
@@ -127,20 +127,20 @@ export function matchCardKeyboard(lang, chatId, { liked = false, isFriendRoom = 
 const ACTION_KEYS = [
   ['btn_search', 'search'],
   ['btn_stop_search', 'stop_search'],
-  ['btn_anon_dm_home', 'anon_hub'],
+  ['btn_anon_hub', 'anon_hub'],
   ['btn_games_hub', 'games_hub'],
   ['btn_friends', 'friends'],
   ['btn_profile', 'profile'],
   ['btn_coins', 'coins'],
-  ['btn_free_coins', 'free_coins'],
-  ['btn_more', 'home_more'],
-  ['btn_admin_panel', 'admin_panel'],
-  ['btn_chat_next', 'chat_next'],
-  ['btn_chat_end', 'chat_end'],
-  ['btn_friend_room_end', 'chat_end'],
-  ['btn_chat_fun', 'chat_fun'],
-  ['btn_chat_card', 'chat_card'],
-  ['btn_chat_report_block', 'chat_report_menu'],
+  ['btn_rewards', 'free_coins'],
+  ['btn_home_more', 'home_more'],
+  ['btn_admin', 'admin_panel'],
+  ['btn_next', 'chat_next'],
+  ['btn_end', 'chat_end'],
+  ['btn_room_end', 'chat_end'],
+  ['btn_rk_fun', 'chat_fun'],
+  ['btn_chat_partner', 'chat_card'],
+  ['btn_chat_safety', 'chat_report_menu'],
   ['btn_chat_more', 'chat_more'],
 ];
 

@@ -156,6 +156,30 @@ if (fs.existsSync(appJsPath)) {
   }
 }
 
+// 5) Validate all literal tr() i18n keys exist in tgcloud/lib/i18nData.js
+const i18nPath = path.join(TGCLOUD, 'lib', 'i18nData.js');
+if (fs.existsSync(i18nPath)) {
+  const { STRINGS } = await import(`file://${i18nPath}`);
+  for (const [k, v] of Object.entries(STRINGS)) {
+    for (const lang of ['fa', 'en', 'ru']) {
+      if (!v?.[lang] || typeof v[lang] !== 'string') {
+        errors.push(`i18n key "${k}" missing "${lang}" translation`);
+      }
+    }
+  }
+  const trRe = /\btr\s*\([^,]+,\s*['"]([A-Za-z0-9_]+)['"]/g;
+  for (const file of files) {
+    const rel = path.relative(ROOT, file);
+    const src = fs.readFileSync(file, 'utf8');
+    let m;
+    while ((m = trRe.exec(src)) !== null) {
+      if (!(m[1] in STRINGS)) {
+        errors.push(`Missing i18n key "${m[1]}" referenced in ${rel}`);
+      }
+    }
+  }
+}
+
 console.log(`Checked ${files.length} tgcloud modules (largest ${(maxBytes / 1024).toFixed(1)} KiB), ${webappFiles.length} webapp files.`);
 if (warnings.length) {
   console.warn('Warnings:\n' + warnings.map((w) => `  - ${w}`).join('\n'));

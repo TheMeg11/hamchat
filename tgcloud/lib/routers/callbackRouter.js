@@ -239,7 +239,7 @@ export async function routeCallback(cq) {
   // Anonymous DM hub & actions
   if (data === 'anon_hub:send') {
     await setState(user.id, { step: 'anon_lookup' });
-    await sendText(user.tgId, '🔎 آیدی عددی یا `@username` گیرنده را بفرست (یا `/cancel`):');
+    await sendText(user.tgId, '🔎 آیدی عددی یا @username گیرنده را بفرست (یا /cancel):');
     return;
   }
   if (data === 'anon_hub:recv') {
@@ -249,7 +249,7 @@ export async function routeCallback(cq) {
   if (data.startsWith('anon_send:')) {
     const targetId = Number(data.slice('anon_send:'.length));
     await setState(user.id, { step: 'anon_send', targetUserId: targetId });
-    await sendText(user.tgId, '💌 پیامت رو بنویس (یا `/cancel`):');
+    await sendText(user.tgId, '💌 پیامت رو بنویس (یا /cancel):');
     return;
   }
   if (data.startsWith('anon_reply:')) {
@@ -257,7 +257,7 @@ export async function routeCallback(cq) {
     const am = await db.select().from(anonMessages).where(eq(anonMessages.id, amId)).get();
     if (!am || am.ownerId !== user.id) return;
     await setState(user.id, { step: 'anon_reply', targetUserId: am.senderId, threadId: am.threadId });
-    await sendText(user.tgId, '↩️ پاسخت رو بنویس (یا `/cancel`):');
+    await sendText(user.tgId, '↩️ پاسخت رو بنویس (یا /cancel):');
     return;
   }
   if (data.startsWith('anon_report:')) {
@@ -288,7 +288,7 @@ export async function routeCallback(cq) {
   if (data.startsWith('frdm:')) {
     const fid = Number(data.slice('frdm:'.length));
     await setState(user.id, { step: 'friend_dm', targetUserId: fid });
-    await sendText(user.tgId, '💬 پیام رایگان به دوستت رو بنویس (یا `/cancel`):');
+    await sendText(user.tgId, '💬 پیام رایگان به دوستت رو بنویس (یا /cancel):');
     return;
   }
   if (data.startsWith('frdel:')) {
@@ -355,7 +355,7 @@ export async function routeCallback(cq) {
   }
   if (data === 'buy_custom') {
     await setState(user.id, { step: 'custom_coins' });
-    await sendText(user.tgId, '✏️ تعداد سکه دلخواه را وارد کن (یا `/cancel`):');
+    await sendText(user.tgId, '✏️ تعداد سکه دلخواه را وارد کن (یا /cancel):');
     return;
   }
   if (data.startsWith('buy_pkg:')) {
@@ -507,7 +507,7 @@ export async function routeCallback(cq) {
   }
   if (data === 'rw:withdraw') {
     await setState(user.id, { step: 'rw_withdraw' });
-    await sendText(user.tgId, '🏦 شماره کارت ۱۶ رقمی یا شبا (`IR...`) را بفرست:');
+    await sendText(user.tgId, '🏦 شماره کارت ۱۶ رقمی یا شبا (IR...) را بفرست:');
     return;
   }
 

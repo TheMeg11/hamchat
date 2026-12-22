@@ -85,7 +85,7 @@ export async function handleAdminCallback(adminUser, data) {
     }
     if (data === 'adm:search') {
       await setState(adminUser.id, { step: 'adm_search_user' });
-      await sendText(adminUser.tgId, '🔎 آیدی عددی، `@username` یا شناسه عمومی (مثلاً `U1A2B3C4`) کاربر را بفرستید (یا `/cancel`):');
+      await sendText(adminUser.tgId, '🔎 آیدی عددی، @username یا شناسه عمومی (مثلاً U1A2B3C4) کاربر را بفرستید (یا /cancel):');
       return true;
     }
     if (data === 'adm:reports') {
@@ -159,7 +159,7 @@ export async function handleAdminCallback(adminUser, data) {
       await sendText(
         adminUser.tgId,
         `📢 مخاطب: <b>${AUDIENCE_LABELS[audience].fa}</b> (${formatInt(count)} نفر)\n\n` +
-        'حالا متن، عکس، ویدیو، GIF، ویس، موزیک، فایل یا پیام فورواردشده را بفرستید (یا `/cancel`):',
+        'حالا متن، عکس، ویدیو، GIF، ویس، موزیک، فایل یا پیام فورواردشده را بفرستید (یا /cancel):',
         { parse_mode: 'HTML' },
       );
       return true;
@@ -236,7 +236,7 @@ export async function handleAdminCallback(adminUser, data) {
     if (data.startsWith('adm:coins:')) {
       const uid = Number(data.slice('adm:coins:'.length));
       await setState(adminUser.id, { step: 'adm_adjust_coins', targetUserId: uid });
-      await sendText(adminUser.tgId, '🪙 مقدار تغییر سکه را بفرستید (مثلاً `+50` یا `-20`):');
+      await sendText(adminUser.tgId, '🪙 مقدار تغییر سکه را بفرستید (مثلاً +50 یا -20):');
       return true;
     }
     if (data.startsWith('adm:export:')) {
@@ -303,7 +303,7 @@ export async function handleAdminTextStep(adminUser, msg) {
       const delta = parseIntStrict(msg.text ?? '');
       await setState(adminUser.id, null);
       if (delta === null || delta === 0 || Math.abs(delta) > 1000000) {
-        await sendText(adminUser.tgId, '⚠️ عدد نامعتبر است. مثلاً `+50` یا `-20`.');
+        await sendText(adminUser.tgId, '⚠️ عدد نامعتبر است. مثلاً +50 یا -20.');
         return true;
       }
       const res = delta > 0
@@ -351,7 +351,7 @@ export async function handleAdminTextStep(adminUser, msg) {
 
     // Unknown/stale admin step — disarm and explain explicitly (never swallow silently!)
     await setState(adminUser.id, null);
-    await sendText(adminUser.tgId, '⚠️ مرحله قبلی مدیریت نامعتبر بود و پاک شد. از `/admin` دوباره شروع کنید.');
+    await sendText(adminUser.tgId, '⚠️ مرحله قبلی مدیریت نامعتبر بود و پاک شد. از /admin دوباره شروع کنید.');
     return true;
   } catch (e) {
     console.error('handleAdminTextStep error:', st.step, e?.message);
