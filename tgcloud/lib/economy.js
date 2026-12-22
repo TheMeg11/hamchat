@@ -20,6 +20,14 @@ import { getSetting } from './config.js';
 import { addSeconds, newToken, nowDate } from './text.js';
 import { onPaymentCommission, onPaymentRefundCommission } from './refWallet.js';
 
+function ledgerConflict(existing, userId, amount, txType = null) {
+  return existing && (
+    Number(existing.userId) !== Number(userId)
+    || Number(existing.amount) !== Number(amount)
+    || (txType && existing.txType !== txType)
+  );
+}
+
 export async function creditCoins(userId, amount, txType, { reference = null, note = null } = {}) {
   const amt = Math.trunc(Number(amount));
   if (!Number.isSafeInteger(amt) || amt <= 0) {
@@ -29,6 +37,7 @@ export async function creditCoins(userId, amount, txType, { reference = null, no
     const existing = await db.select().from(coinTransactions)
       .where(eq(coinTransactions.reference, reference)).get();
     if (existing) {
+      if (ledgerConflict(existing, userId, amt, txType)) return { ok: false, reason: 'IDEMPOTENCY_CONFLICT', balance: null };
       return { ok: true, duplicate: true, balance: existing.balanceAfter };
     }
   }
@@ -38,16 +47,23 @@ export async function creditCoins(userId, amount, txType, { reference = null, no
     .returning({ coinBalance: users.coinBalance });
   if (!updated) return { ok: false, reason: 'USER_NOT_FOUND', balance: null };
 
-  const inserted = await db.insert(coinTransactions).values({
-    userId: Number(userId),
-    amount: amt,
-    balanceAfter: updated.coinBalance,
-    txType,
-    reference,
-    note,
-  }).onConflictDoNothing({ target: coinTransactions.reference }).returning({ id: coinTransactions.id });
+  let inserted;
+  try {
+    inserted = await db.insert(coinTransactions).values({
+      userId: Number(userId),
+      amount: amt,
+      balanceAfter: updated.coinBalance,
+      txType,
+      reference,
+      note,
+    }).onConflictDoNothing({ target: coinTransactions.reference }).returning({ id: coinTransactions.id });
+  } catch (error) {
+    await db.update(users).set({ coinBalance: sql`${users.coinBalance} - ${amt}` })
+      .where(and(eq(users.id, Number(userId)), gte(users.coinBalance, amt))).run().catch(() => {});
+    return { ok: false, reason: 'LEDGER_WRITE_FAILED', error: error?.message, balance: null };
+  }
 
-  // Roll back balance if a concurrent invocation won the unique reference race
+  // Roll back balance if a concurrent invocation won the unique reference race.
   if (reference && inserted.length === 0) {
     await db.update(users)
       .set({ coinBalance: sql`${users.coinBalance} - ${amt}` })
@@ -55,7 +71,8 @@ export async function creditCoins(userId, amount, txType, { reference = null, no
       .run();
     const winner = await db.select().from(coinTransactions)
       .where(eq(coinTransactions.reference, reference)).get();
-    return { ok: true, duplicate: true, balance: winner?.balanceAfter ?? updated.coinBalance };
+    if (!winner || ledgerConflict(winner, userId, amt, txType)) return { ok: false, reason: 'IDEMPOTENCY_CONFLICT', balance: null };
+    return { ok: true, duplicate: true, balance: winner.balanceAfter };
   }
 
   return { ok: true, duplicate: false, balance: updated.coinBalance };
@@ -76,6 +93,7 @@ export async function debitCoins(userId, amount, txType, { reference = null, not
     const existing = await db.select().from(coinTransactions)
       .where(eq(coinTransactions.reference, reference)).get();
     if (existing) {
+      if (ledgerConflict(existing, userId, -amt, txType)) return { ok: false, reason: 'IDEMPOTENCY_CONFLICT', charged: 0, balance: null };
       return { ok: true, duplicate: true, charged: amt, balance: existing.balanceAfter };
     }
   }
@@ -91,14 +109,21 @@ export async function debitCoins(userId, amount, txType, { reference = null, not
     return { ok: false, reason: 'INSUFFICIENT_COINS', charged: 0, balance: u?.coinBalance ?? 0 };
   }
 
-  const inserted = await db.insert(coinTransactions).values({
-    userId: Number(userId),
-    amount: -amt,
-    balanceAfter: updated.coinBalance,
-    txType,
-    reference,
-    note,
-  }).onConflictDoNothing({ target: coinTransactions.reference }).returning({ id: coinTransactions.id });
+  let inserted;
+  try {
+    inserted = await db.insert(coinTransactions).values({
+      userId: Number(userId),
+      amount: -amt,
+      balanceAfter: updated.coinBalance,
+      txType,
+      reference,
+      note,
+    }).onConflictDoNothing({ target: coinTransactions.reference }).returning({ id: coinTransactions.id });
+  } catch (error) {
+    await db.update(users).set({ coinBalance: sql`${users.coinBalance} + ${amt}` })
+      .where(eq(users.id, Number(userId))).run().catch(() => {});
+    return { ok: false, reason: 'LEDGER_WRITE_FAILED', error: error?.message, charged: 0, balance: null };
+  }
 
   if (reference && inserted.length === 0) {
     await db.update(users)
@@ -107,7 +132,8 @@ export async function debitCoins(userId, amount, txType, { reference = null, not
       .run();
     const winner = await db.select().from(coinTransactions)
       .where(eq(coinTransactions.reference, reference)).get();
-    return { ok: true, duplicate: true, charged: amt, balance: winner?.balanceAfter ?? updated.coinBalance };
+    if (!winner || ledgerConflict(winner, userId, -amt, txType)) return { ok: false, reason: 'IDEMPOTENCY_CONFLICT', charged: 0, balance: null };
+    return { ok: true, duplicate: true, charged: amt, balance: winner.balanceAfter };
   }
 
   return { ok: true, duplicate: false, charged: amt, balance: updated.coinBalance };
@@ -163,38 +189,126 @@ export async function validateStarOrder(payload, fromTgId, currency, totalAmount
   return { ok: true, order, payer, recipient };
 }
 
+function paymentMatchesOrder(payment, order) {
+  return payment && order
+    && String(payment.orderId ?? order.id) === String(order.id)
+    && Number(payment.userId) === Number(order.payerId)
+    && Number(payment.recipientId) === Number(order.recipientId)
+    && Number(payment.coins) === Number(order.coins)
+    && Number(payment.amount) === Number(order.amount)
+    && payment.currency === 'XTR' && order.currency === 'XTR';
+}
+
+async function fulfillStarPayment(order, payment, chargeId) {
+  if (!paymentMatchesOrder(payment, order)) return { ok: false, reason: 'PAYMENT_ORDER_MISMATCH', payment, order };
+  if (payment.status !== 'succeeded') return { ok: true, duplicate: true, payment, order };
+  if ((order.packageId ?? '').startsWith('emoji:')) {
+    const key = order.packageId.slice(6);
+    if (!key) return { ok: false, reason: 'INVALID_PACKAGE', payment, order };
+    const [grant] = await db.insert(memberGrants).values({
+      userId: order.recipientId,
+      sku: `emoji_${key}`,
+      purchaseId: `emoji:${chargeId}`,
+    }).onConflictDoNothing({ target: memberGrants.purchaseId }).returning();
+    if (!grant) {
+      const existing = await db.select().from(memberGrants).where(eq(memberGrants.purchaseId, `emoji:${chargeId}`)).get();
+      if (!existing || Number(existing.userId) !== Number(order.recipientId) || existing.sku !== `emoji_${key}`) {
+        return { ok: false, reason: 'GRANT_CONFLICT', payment, order };
+      }
+    }
+    const prof = await db.select().from(memberProfiles).where(eq(memberProfiles.userId, order.recipientId)).get();
+    if (!prof) await db.insert(memberProfiles).values({ userId: order.recipientId, nameEmoji: key }).run();
+    else if (!prof.nameEmoji) {
+      await db.update(memberProfiles).set({ nameEmoji: key, updatedAt: nowDate() })
+        .where(eq(memberProfiles.userId, order.recipientId)).run();
+    }
+  } else {
+    const isGift = order.recipientId !== order.payerId;
+    const credit = await creditCoins(order.recipientId, order.coins, isGift ? 'gift_coins_received' : 'star_purchase', {
+      reference: `star:${chargeId}`,
+      note: order.packageId ?? 'custom',
+    });
+    if (!credit.ok) return { ok: false, reason: credit.reason === 'IDEMPOTENCY_CONFLICT' ? 'LEDGER_CONFLICT' : 'CREDIT_FAILED', payment, order };
+    if (isGift) {
+      const [gift] = await db.insert(giftEvents).values({
+        senderId: order.payerId,
+        recipientId: order.recipientId,
+        kind: 'coins', sku: 'coins', coins: order.coins, paidAmount: order.amount,
+        status: 'delivered', idempotencyKey: `gift:coins:${chargeId}`,
+      }).onConflictDoNothing({ target: giftEvents.idempotencyKey }).returning();
+      if (!gift) {
+        const existing = await db.select().from(giftEvents).where(eq(giftEvents.idempotencyKey, `gift:coins:${chargeId}`)).get();
+        if (!existing || Number(existing.senderId) !== Number(order.payerId) || Number(existing.recipientId) !== Number(order.recipientId)) {
+          return { ok: false, reason: 'GIFT_CONFLICT', payment, order };
+        }
+      }
+    }
+  }
+  try {
+    await onPaymentCommission(order, payment);
+  } catch (e) {
+    // The coin/grant fulfillment is already durable and idempotent. Commission
+    // recovery remains a separate ledger operation and must not block it.
+    console.error('referral commission failed:', chargeId, e?.message);
+  }
+  return { ok: true, payment, order };
+}
+
+async function recordSettledPayment(order, payment, chargeId) {
+  const { recordAnalyticsEvent } = await import('./analytics.js');
+  await recordAnalyticsEvent('payment_succeeded', {
+    userId: order.payerId, at: nowDate(), value: payment.amount,
+    dedupeKey: `payment:${chargeId}`,
+  }).catch(() => {});
+}
+
 export async function settleStarPayment(msg) {
   const sp = msg?.successful_payment;
   const fromTgId = msg?.from?.id;
-  if (!sp || !fromTgId) return { ok: false, reason: 'INVALID_PAYMENT' };
+  if (!sp || !fromTgId || typeof sp.invoice_payload !== 'string'
+    || !Number.isInteger(sp.total_amount) || typeof sp.currency !== 'string') {
+    return { ok: false, reason: 'INVALID_PAYMENT' };
+  }
   const chargeId = sp.telegram_payment_charge_id;
   if (typeof chargeId !== 'string' || chargeId.length < 1 || chargeId.length > 128) {
     return { ok: false, reason: 'INVALID_CHARGE_ID' };
   }
-
-  // Idempotency check on chargeId
-  const existing = await db.select().from(payments).where(eq(payments.chargeId, chargeId)).get();
-  if (existing) {
-    if (existing.invoicePayload !== sp.invoice_payload) {
-      return { ok: false, reason: 'PAYMENT_CHARGE_CONFLICT' };
-    }
-    return { ok: true, duplicate: true, payment: existing };
-  }
+  if (msg.chat?.id && Number(msg.chat.id) !== Number(fromTgId)) return { ok: false, reason: 'PAYER_MISMATCH' };
 
   const check = await validateStarOrder(sp.invoice_payload, fromTgId, sp.currency, sp.total_amount, { checkExpiry: false });
   if (!check.ok) return check;
-  const { order } = check;
-
-  // Claim order atomically (paid_at IS NULL)
-  const claimed = await db.update(invoiceOrders)
-    .set({ paidAt: nowDate() })
-    .where(and(eq(invoiceOrders.id, order.id), sql`${invoiceOrders.paidAt} IS NULL`))
-    .returning({ id: invoiceOrders.id });
-  if (claimed.length === 0) {
-    return { ok: true, duplicate: true, order };
+  let order = check.order;
+  let existing = await db.select().from(payments).where(eq(payments.chargeId, chargeId)).get();
+  if (existing) {
+    if (existing.invoicePayload !== sp.invoice_payload) return { ok: false, reason: 'PAYMENT_CHARGE_CONFLICT' };
+    if (existing.orderId && String(existing.orderId) !== String(order.id)) return { ok: false, reason: 'PAYMENT_CHARGE_CONFLICT' };
+    if (!paymentMatchesOrder(existing, order)) return { ok: false, reason: 'PAYMENT_ORDER_MISMATCH' };
+    if (order.chargeId && order.chargeId !== chargeId) return { ok: false, reason: 'PAYMENT_CHARGE_CONFLICT' };
+    if (existing.status === 'refunded' || order.status === 'refunded') {
+      return { ok: true, duplicate: true, payment: existing, order };
+    }
+    const fulfilled = await fulfillStarPayment(order, existing, chargeId);
+    if (fulfilled.ok) await recordSettledPayment(order, existing, chargeId);
+    return { ...fulfilled, duplicate: true };
   }
 
-  const [payment] = await db.insert(payments).values({
+  if (order.status === 'refunded') return { ok: false, reason: 'ORDER_REFUNDED' };
+  if (order.chargeId && order.chargeId !== chargeId) return { ok: false, reason: 'PAYMENT_CHARGE_CONFLICT' };
+  const priorForOrder = await db.select().from(payments).where(eq(payments.orderId, order.id)).get();
+  if (priorForOrder && priorForOrder.chargeId !== chargeId) return { ok: false, reason: 'PAYMENT_CHARGE_CONFLICT' };
+
+  const wasClaimed = Boolean(order.paidAt || order.chargeId);
+  // Attaching the charge is conditional. If a previous invocation crashed after
+  // this statement, the same charge can be reconciled without claiming a new
+  // order or accepting a different charge.
+  if (!order.chargeId) {
+    await db.update(invoiceOrders).set({ paidAt: order.paidAt ?? nowDate(), status: 'paid', chargeId })
+      .where(and(eq(invoiceOrders.id, order.id), sql`${invoiceOrders.chargeId} IS NULL`, sql`${invoiceOrders.status} != 'refunded'`)).run();
+    order = await db.select().from(invoiceOrders).where(eq(invoiceOrders.id, order.id)).get();
+    if (!order || order.chargeId !== chargeId || order.status === 'refunded') return { ok: false, reason: 'PAYMENT_CHARGE_CONFLICT' };
+  }
+
+  let [inserted] = await db.insert(payments).values({
     userId: order.payerId,
     recipientId: order.recipientId,
     packageId: order.packageId,
@@ -202,80 +316,24 @@ export async function settleStarPayment(msg) {
     amount: order.amount,
     currency: 'XTR',
     status: 'succeeded',
+    orderId: order.id,
     chargeId,
     invoicePayload: sp.invoice_payload,
   }).onConflictDoNothing({ target: payments.chargeId }).returning();
-
-  if (!payment) {
-    return { ok: true, duplicate: true, order };
+  existing = inserted ?? await db.select().from(payments).where(eq(payments.chargeId, chargeId)).get();
+  if (!existing) return { ok: false, reason: 'PAYMENT_RECORD_FAILED' };
+  if (existing.invoicePayload !== sp.invoice_payload || !paymentMatchesOrder(existing, order)) {
+    return { ok: false, reason: 'PAYMENT_CHARGE_CONFLICT' };
   }
-
-  // Emoji-set orders grant permanent ownership instead of coins
-  if ((order.packageId ?? '').startsWith('emoji:')) {
-    const key = order.packageId.slice(6);
-    await db.insert(memberGrants).values({
-      userId: order.recipientId,
-      sku: `emoji_${key}`,
-      purchaseId: `emoji:${chargeId}`,
-    }).onConflictDoNothing({ target: memberGrants.purchaseId }).run();
-
-    const prof = await db.select().from(memberProfiles).where(eq(memberProfiles.userId, order.recipientId)).get();
-    if (!prof) {
-      await db.insert(memberProfiles).values({ userId: order.recipientId, nameEmoji: key }).run();
-    } else if (!prof.nameEmoji) {
-      await db.update(memberProfiles)
-        .set({ nameEmoji: key, updatedAt: nowDate() })
-        .where(eq(memberProfiles.userId, order.recipientId))
-        .run();
-    }
-  } else {
-    // Credit coins (own purchase or gift)
-    const isGift = order.recipientId !== order.payerId;
-    await creditCoins(order.recipientId, order.coins, isGift ? 'gift_coins_received' : 'star_purchase', {
-      reference: `star:${chargeId}`,
-      note: order.packageId ?? 'custom',
-    });
-    if (isGift) {
-      await db.insert(giftEvents).values({
-        senderId: order.payerId,
-        recipientId: order.recipientId,
-        kind: 'coins',
-        sku: 'coins',
-        coins: order.coins,
-        paidAmount: order.amount,
-        status: 'delivered',
-        idempotencyKey: `gift:coins:${chargeId}`,
-      }).onConflictDoNothing({ target: giftEvents.idempotencyKey }).run();
-    }
-  }
-
-  // Lifetime referral commission (isolated — never blocks crediting buyer)
-  try {
-    await onPaymentCommission(order, payment);
-  } catch (e) {
-    console.error('referral commission failed:', chargeId, e?.message);
-  }
-
-  return { ok: true, duplicate: false, payment, order };
+  const fulfilled = await fulfillStarPayment(order, existing, chargeId);
+  if (fulfilled.ok) await recordSettledPayment(order, existing, chargeId);
+  return { ...fulfilled, duplicate: Boolean(wasClaimed || !inserted) };
 }
 
-export async function refundStarPaymentRecord(paymentId) {
-  const payment = await db.select().from(payments).where(eq(payments.id, Number(paymentId))).get();
-  if (!payment || payment.status !== 'succeeded') {
-    return { ok: false, reason: 'NOT_REFUNDABLE' };
-  }
-  const updated = await db.update(payments)
-    .set({ status: 'refunded', refundedAt: nowDate() })
-    .where(and(eq(payments.id, payment.id), eq(payments.status, 'succeeded')))
-    .returning();
-  if (!updated.length) return { ok: false, reason: 'ALREADY_REFUNDED' };
-
-  try {
-    await onPaymentRefundCommission(payment);
-  } catch (e) {
-    console.error('commission reversal failed:', payment.id, e?.message);
-  }
-  return { ok: true, payment: updated[0] };
+// Kept as a fail-closed compatibility export. Database-only refunds are no
+// longer accepted; use the authorized Telegram API workflow in refunds.js.
+export async function refundStarPaymentRecord() {
+  return { ok: false, reason: 'USE_AUTHORIZED_REFUND_WORKFLOW' };
 }
 
 // v2.22: Superadmin-only free coin grant (for self or gifting).

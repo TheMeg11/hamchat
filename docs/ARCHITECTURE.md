@@ -1,52 +1,50 @@
-# HamChat Telegram Serverless — Architecture & Deployment Guide
+# HamChat Telegram Serverless architecture
 
-## 1. Runtime & Platform Constraints
+HamChat is a JavaScript ES-module Telegram bot and Mini App admin panel. It runs natively on Telegram Serverless with `@tgcloud/cli` 0.3.0. There is no Python service, PostgreSQL database, Railway deployment, Bale adapter, or external payment gateway in this branch.
 
-- **CLI**: `@tgcloud/cli@0.3.0` (`tgcloud.jsonc`)
-- **Modules**: Strict ESM with explicit `.js` relative imports inside `tgcloud/`. Zero npm runtime dependencies, zero Node built-ins, zero `process.env`.
-- **Database**: `sdk/db` (SQLite). Foreign keys are forbidden by the runtime; referential integrity is enforced in `tgcloud/lib/`. Drops require `.deprecated('reason')` + `tgcloud migrate`.
-- **Limits respected**:
-  - Modules well below `1 MiB` (largest is ~141 KiB).
-  - Tasks stay far under `~3s` CPU / `~30s` wall time (15 recipients per `runBroadcast` batch, 15 rows per `drainOutbox` tick, bounded `DELETE ... LIMIT 5000` retention cleanup).
-  - `pre_checkout_query` bypasses outbox and rate gates to answer well inside Telegram's 10-second deadline.
+## Runtime layout
 
-## 2. Scheduled Jobs (UTC, defined in `tgcloud.jsonc`)
+- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 55 physical tables and no foreign keys.
+- `tgcloud/handlers/`: `message`, `callback_query`, `pre_checkout_query`, and `my_chat_member` update entry points.
+- `tgcloud/lib/`: registration, matching/chat, economy/refunds, support, analytics, recovery, backup, and shared domain logic.
+- `tgcloud/tasks/`: `maintenanceTick`, `drainOutbox`, `dailyMaintenance`, `sendBackup`, and the self-chaining `runBroadcast` task.
+- `tgcloud/endpoints/`: 20 Mini App RPC endpoints authenticated from verified `ctx.initData.user` data and RBAC permissions.
+- `webapp/`: zero-build static Mini App panel.
+- `tests/`: Node 22 `node:test` suite with an in-memory SQLite/SDK mock.
 
-| Schedule Name | Cron (UTC) | Task | Purpose |
+Runtime code inside `tgcloud/` uses only `sdk` modules and relative `.js` imports. It does not use Node built-ins, `process.env`, timers, or npm runtime dependencies. Database integrity uses guarded single-statement updates, unique constraints, idempotency references, and explicit recovery states; multi-statement transactions are not available.
+
+## Schedules
+
+`tgcloud.jsonc` defines four UTC cron schedules:
+
+| Schedule | Cron (UTC) | Task | Purpose |
 | --- | --- | --- | --- |
-| `maintenance-tick` | `* * * * *` | `maintenanceTick` | Ban expiry, stale invite/reconnect expiry, matchmaking cycle, timeouts, promoting queued/scheduled broadcasts |
-| `drain-outbox` | `* * * * *` | `drainOutbox` | Delivers rate-limited/retried Bot API calls from `outbound_messages` (max 15/run) |
-| `daily-maintenance` | `25 23 * * *` | `dailyMaintenance` | Retention cleanup, expired order/quote sweep, daily birthday rewards |
-| `daily-backup` | `30 23 * * *` | `sendBackup` | Sends bounded logical JSON backup (`InputFile`) + SHA-256 checksum to owner |
+| `maintenance-tick` | `* * * * *` | `maintenanceTick` | Ban/invite/reconnect expiry, search timeouts, matching, idle chats, stale task recovery, broadcast promotion/re enqueue |
+| `drain-outbox` | `* * * * *` | `drainOutbox` | Bounded lease-based delivery of durable outbound messages |
+| `daily-maintenance` | `25 23 * * *` | `dailyMaintenance` | Retention cleanup, expired-order/quote cleanup, birthday rewards |
+| `daily-backup` | `30 23 * * *` | `sendBackup` | Encrypted logical backup delivery to the configured owner |
 
-## 3. Configuration (`sdk/kv` & `sdk/cache`)
+`runBroadcast` is enqueued by the broadcast endpoint and by maintenance recovery; it is not a separate cron schedule. Tasks are bounded and chain work through `tasks.enqueue`; there are no continuously running timers.
 
-Persistent `kv` keys:
-- `config:owner_ids` — array of numeric Telegram user IDs with `owner` (`*`) permissions (also exempt from feature fees; `message_cost` and visual gifts still charge all users).
-- `config:bot_username` — cached bot username for deep links.
-- `config:webapp_url` — Mini App admin URL (`https://app<id>.tgcloud.ai/`).
-- `setup:done:3.0.0` — one-time `setMyCommands` / menu button guard.
+## Configuration and secrets
 
-Runtime `app_settings` table stores editable JSON configs for `economy`, `growth`, `matching`, `moderation`, `app`, `privacy`, `backup`, `store`, and `monetization`.
+Persistent KV keys include:
 
-## 4. Mini App Admin Panel (`webapp/`)
+- `config:owner_ids`: positive numeric Telegram owner IDs.
+- `config:bot_username`: cached bot username for deep links.
+- `config:webapp_url`: Mini App URL when configured.
+- `config:backup_encryption_key`: raw backup key material encoded for KV; protect and back it up independently.
+- `setup:done:4.0.0`: one-time bot command/menu setup guard.
 
-Served directly by Telegram Serverless static hosting (`static: { source: "webapp", spa: true }`). Calls 20 endpoints in `tgcloud/endpoints/` via `Telegram.WebApp.Serverless.call(name, input, cb)`.
+Editable JSON configuration is stored in `app_settings`. No bot token, Railway variable, or production secret is committed to the repository.
 
-Every endpoint validates `ctx.initData.user.id` via `requireEndpointAdmin(ctx, permission)` and logs sensitive mutations/reveals to `audit_logs`.
+## Backup and recovery
 
-## 5. Deployment Checklist
+Backups are encrypted logical JSON exports with SHA-256 integrity and chunk checksums, not raw SQLite files. Restore is restricted to an empty isolated database with explicit flags. See [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md).
 
-### Manual deploy
-1. Authenticate CLI: `npx tgcloud login`
-2. Verify diff: `npm run diff`
-3. Deploy code & static Mini App: `npm run deploy`
-4. Apply schema migrations: `npm run migrate:safe` (or `npx tgcloud migrate --yes` for intentional changes)
-5. Bootstrap `kv`: set `config:owner_ids` (and optionally `config:webapp_url`)
-6. Send `/start` and `/admin` from the owner Telegram account to confirm setup, commands, and Mini App button.
+External Telegram calls and SQLite writes are not atomic. Outbox, broadcast, and refund rows use leases and `ambiguous` states so an interrupted external call is reviewed rather than blindly repeated.
 
-### Automatic deploy (GitHub Actions)
-`.github/workflows/deploy.yml` runs on every push to `main` (and manual `workflow_dispatch`):
-1. Run `npx tgcloud login` locally once and copy the `app<id>:<secret>` token from `.tgcloud/credentials`.
-2. Save it as the repository secret **`TGCLOUD_TOKEN`** (**Settings → Secrets and variables → Actions**).
-3. On merge/push to `main`, CI runs `npm run check`, `npm test`, `npx tgcloud push --force --no-pager`, `npx tgcloud migrate --safe --no-pager`, and checks `webhook` / `tasks`.
+## Verification and deployment
+
+Run `npm test` and `npm run check` locally. See [TESTING.md](TESTING.md) for coverage and [DEPLOYMENT.md](DEPLOYMENT.md) for the future operator workflow. No deployment or production migration is performed by the local tests.

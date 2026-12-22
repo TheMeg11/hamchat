@@ -19,7 +19,7 @@ import {
   claimDailyBonus,
   resolveUser,
 } from '../users.js';
-import { getActiveChat, enqueueSearch, dequeueSearch, isInQueue, partnerIdOf, formatPartnerCard, runMatchCycle } from '../matching.js';
+import { getActiveChat, enqueueSearch, dequeueSearch, isInQueue, partnerIdOf, formatPartnerCard, runMatchCycle, getSearchStatus } from '../matching.js';
 import { relayChatMessage, endChat, extractMedia } from '../chat.js';
 import { deliverAnonMessage, getAnonOwnerByCode } from '../anonDm.js';
 import { listFriends, countLikesReceived, addMutualFriend, getFriendInviteOwner } from '../friends.js';
@@ -44,9 +44,49 @@ import {
 } from '../keyboards.js';
 import { tr, genderLabel } from '../i18n.js';
 import { sendText, deleteMsgSafe } from '../outbox.js';
-import { isValidGregorianDate, isValidJalaliDate, jalaliToGregorian, computeAge } from '../dates.js';
+import { beginSupportTicket, createSupportTicket } from '../support.js';
+import {
+  beginBirthday,
+  showBirthdayStep,
+  restartBirthday,
+  applyBirthdayCallback,
+  birthdayCallbackData,
+} from '../birthday.js';
 import { normalizeDisplayName, normalizeBio } from '../validators.js';
-import { escapeHtml, formatInt, parseIntStrict, toAsciiDigits } from '../text.js';
+import { escapeHtml, formatInt, parseIntStrict } from '../text.js';
+
+function elapsedLabel(lang, seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  return tr(lang, 'search_elapsed', { minutes: Math.floor(total / 60), seconds: total % 60 });
+}
+
+export async function showSearchStatus(user) {
+  const status = await getSearchStatus(user);
+  if (status.status === 'idle') {
+    await showHomeMenu(user);
+    return status;
+  }
+  if (status.status !== 'waiting') {
+    await showHomeMenu(user, tr(user.language, 'search_timeout'));
+    return status;
+  }
+  const botUsername = await getBotUsername();
+  const tgLink = botUsername ? `https://t.me/${botUsername}?start=r${user.referralCode}` : `r${user.referralCode}`;
+  const key = status.hasCandidates ? 'search_waiting' : 'search_empty';
+  const elapsed = elapsedLabel(user.language, status.elapsedSeconds);
+  await sendText(user.tgId, `${tr(user.language, key, { elapsed })}\n${tr(user.language, 'search_recover')}`, {
+    reply_markup: inline([
+      [btn(tr(user.language, 'btn_stop_search'), 'stop_search')],
+      [copyBtn(tr(user.language, 'search_invite'), tgLink)],
+      [btn(tr(user.language, 'btn_home_more'), 'home_more')],
+    ]),
+  });
+  return status;
+}
+
+function telegramLanguage(from) {
+  return from?.language_code?.startsWith('en') ? 'en' : from?.language_code?.startsWith('ru') ? 'ru' : 'fa';
+}
 
 export async function showHomeMenu(user, text = null) {
   const [queued, role] = await Promise.all([
@@ -66,54 +106,51 @@ export async function showHomeMenu(user, text = null) {
   );
 }
 
+function registrationProgress(user, step) {
+  const steps = { lang: 1, rules: 2, reg_name: 3, reg_birth: 4, reg_gender: 5 };
+  return tr(user.language, 'registration_progress', { step: steps[step] ?? 1, total: 5 });
+}
+
 export async function promptRegistrationStep(user, step) {
+  // Old photo drafts are intentionally not resurrected: photo setup now lives
+  // only in profile settings, while every required field remains enforced.
+  if (step === 'reg_photo') step = 'reg_birth';
   if (step === 'lang') {
     await setState(user.id, { step: 'lang' });
-    await sendText(user.tgId, tr(user.language, 'welcome'), { reply_markup: languageKeyboard() });
+    await sendText(user.tgId, `${registrationProgress(user, step)}\n${tr(user.language, 'welcome')}`, { reply_markup: languageKeyboard() });
     return;
   }
   if (step === 'rules') {
     await setState(user.id, { step: 'rules' });
-    await sendText(user.tgId, tr(user.language, 'rules_full'), {
-      reply_markup: inline([[btn(tr(user.language, 'accept'), 'reg_accept')]]),
+    await sendText(user.tgId, `${registrationProgress(user, step)}\n${tr(user.language, 'rules_full')}`, {
+      reply_markup: inline([
+        [btn(tr(user.language, 'accept'), 'reg_accept')],
+        [btn(tr(user.language, 'btn_cancel'), 'reg_cancel')],
+      ]),
     });
     return;
   }
   if (step === 'reg_name') {
     await setState(user.id, { step: 'reg_name' });
-    await sendText(user.tgId, tr(user.language, 'ask_name') || '📝 نام نمایشی خودت رو بنویس (۲ تا ۴۰ حرف):');
-    return;
-  }
-  if (step === 'reg_photo') {
-    await setState(user.id, { step: 'reg_photo' });
-    await sendText(user.tgId, tr(user.language, 'ask_photo_reg'), {
-      reply_markup: inline([[btn('⏭ رد کردن', 'reg_skip_photo')]]),
+    await sendText(user.tgId, `${registrationProgress(user, step)}\n${tr(user.language, 'ask_name')}`, {
+      reply_markup: inline([[btn(tr(user.language, 'btn_cancel'), 'reg_cancel')]]),
     });
     return;
   }
   if (step === 'reg_birth') {
-    await setState(user.id, { step: 'reg_birth' });
-    await sendText(
-      user.tgId,
-      user.language === 'en'
-        ? '🎂 Send your birthdate (e.g. 2000-05-14 or Jalali 1380-02-24). Minimum age is 13.'
-        : user.language === 'ru'
-          ? '🎂 Отправьте дату рождения (например, 2000-05-14). Минимальный возраст — 13 лет.'
-          : '🎂 تاریخ تولدت رو به صورت شمسی یا میلادی بفرست (مثلاً 1380-02-24 یا 2001-05-14). حداقل سن ۱۳ سال است.',
-    );
+    const draft = await beginBirthday(user);
+    await sendText(user.tgId, registrationProgress(user, step));
+    await showBirthdayStep(user, draft);
     return;
   }
   if (step === 'reg_gender') {
     await setState(user.id, { step: 'reg_gender' });
-    await sendText(
-      user.tgId,
-      user.language === 'en' ? '⚧ Select your gender:' : '⚧ جنسیتت رو انتخاب کن:',
-      {
-        reply_markup: inline([
-          [btn(genderLabel('male', user.language), 'reg_gender:male'), btn(genderLabel('female', user.language), 'reg_gender:female')],
-        ]),
-      },
-    );
+    await sendText(user.tgId, `${registrationProgress(user, step)}\n${tr(user.language, 'reg_gender_prompt')}`, {
+      reply_markup: inline([
+        [btn(genderLabel('male', user.language), 'reg_gender:male'), btn(genderLabel('female', user.language), 'reg_gender:female')],
+        [btn(tr(user.language, 'btn_cancel'), 'reg_cancel')],
+      ]),
+    });
   }
 }
 
@@ -236,7 +273,11 @@ async function handleAction(user, action) {
   }
   if (action === 'stop_search') {
     await dequeueSearch(user.id);
-    await showHomeMenu(user, '🛑 جستجو متوقف شد.');
+    await showHomeMenu(user, tr(user.language, 'search_cancelled'));
+    return;
+  }
+  if (action === 'search_status') {
+    await showSearchStatus(user);
     return;
   }
   if (action === 'anon_hub') {
@@ -355,10 +396,10 @@ export async function routeMessage(msg) {
   if (msg.successful_payment) {
     const res = await settleStarPayment(msg);
     if (res.ok && !res.duplicate) {
-      await sendText(msg.from.id, `✅ پرداخت با موفقیت انجام شد! ${formatInt(res.order.coins)} سکه اضافه شد.`);
+      await sendText(msg.from.id, tr(telegramLanguage(msg.from), 'payment_success', { coins: formatInt(res.order.coins) }));
     } else if (!res.ok) {
       console.error('Stars settlement rejected:', res.reason);
-      await sendText(msg.from.id, '⚠️ پرداخت دریافت شد اما نیاز به بررسی پشتیبانی دارد.');
+      await sendText(msg.from.id, tr(telegramLanguage(msg.from), res.reason === 'INVALID_PAYMENT' ? 'payment_invalid' : 'payment_review'));
     }
     return;
   }
@@ -380,12 +421,26 @@ export async function routeMessage(msg) {
 
   // 2) Commands that always win (/help, /cancel, /admin, /file)
   if (cmd === '/cancel') {
+    const registered = isRegistered(user);
     await setState(user.id, null);
-    await showHomeMenu(user, '✅ مرحله فعلی لغو شد.');
+    if (!registered) await promptRegistrationStep(user, nextRegistrationStep(user) ?? 'lang');
+    else await showHomeMenu(user, tr(user.language, 'reg_cancelled'));
     return;
   }
   if (cmd === '/help') {
     await sendText(user.tgId, tr(user.language, 'help_body'));
+    return;
+  }
+  if (cmd === '/terms') {
+    await sendText(user.tgId, tr(user.language, 'terms_body'));
+    return;
+  }
+  if (cmd === '/support') {
+    await showSupportMenu(user, 'general');
+    return;
+  }
+  if (cmd === '/paysupport') {
+    await showSupportMenu(user, 'payment');
     return;
   }
   if (cmd === '/admin') {
@@ -447,7 +502,8 @@ export async function routeMessage(msg) {
       await promptRegistrationStep(user, user.state?.step === 'lang' ? 'lang' : (step ?? 'lang'));
       return;
     }
-    await showHomeMenu(user);
+    if (await isInQueue(user.id)) await showSearchStatus(user);
+    else await showHomeMenu(user);
     return;
   }
 
@@ -464,7 +520,26 @@ export async function routeMessage(msg) {
     return;
   }
 
-  // 7) Registration FSM enforcement
+  // 7) Support composition must precede keyboard labels and active-chat relay.
+  if (user.state?.step === 'support_compose' && !isCommand && rawText) {
+    if (Math.floor(Date.now() / 1000) - Number(user.state.startedAt ?? 0) > 900) {
+      await setState(user.id, null);
+      await sendText(user.tgId, tr(user.language, 'birthday_expired'));
+      return;
+    }
+    const kind = user.state.supportKind === 'payment' ? 'payment' : 'general';
+    const result = await createSupportTicket(user, kind, { body: rawText });
+    await setState(user.id, null);
+    if (!result.ok) {
+      const key = result.reason === 'RATE_LIMITED' ? 'support_ticket_rate' : result.reason === 'INVALID_CONTENT' ? 'support_no_private_content' : 'payment_invalid';
+      await sendText(user.tgId, tr(user.language, key));
+    } else {
+      await sendText(user.tgId, tr(user.language, result.duplicate ? 'support_ticket_exists' : 'support_ticket_created', { id: result.ticket?.id ?? '—' }));
+    }
+    return;
+  }
+
+  // 8) Registration FSM enforcement
   if (!isRegistered(user)) {
     const st = user.state?.step ?? nextRegistrationStep(user);
     if (st === 'reg_name' && rawText && !isCommand) {
@@ -474,63 +549,16 @@ export async function routeMessage(msg) {
         await sendText(user.tgId, '⚠️ نام نامعتبر یا نامناسب است. یک نام ساده (۲ تا ۴۰ حرف) بنویس:');
         return;
       }
-      await db.update(users).set({ displayName: name }).where(eq(users.id, user.id)).run();
-      await promptRegistrationStep(user, 'reg_photo');
+      await db.update(users).set({ displayName: name, state: { step: 'reg_birth' } }).where(eq(users.id, user.id)).run();
+      user.displayName = name;
+      user.state = { step: 'reg_birth' };
+      await promptRegistrationStep(user, 'reg_birth');
       return;
     }
-    if (st === 'reg_photo') {
-      if (cmd === '/skip') {
-        await promptRegistrationStep(user, 'reg_birth');
-        return;
-      }
-      if (msg.photo?.length) {
-        const fid = msg.photo[msg.photo.length - 1].file_id;
-        await db.update(users).set({ photoFileId: fid }).where(eq(users.id, user.id)).run();
-        await sendText(user.tgId, '✅ عکس پروفایل ذخیره شد!');
-        await promptRegistrationStep(user, 'reg_birth');
-        return;
-      }
-      await sendText(user.tgId, '📷 لطفاً یک عکس ارسال کن یا «⏭ رد کردن» را بزن:', {
-        reply_markup: inline([[btn('⏭ رد کردن', 'reg_skip_photo')]]),
-      });
-      return;
-    }
-    if (st === 'reg_birth' && rawText && !isCommand) {
-      const normalized = toAsciiDigits(rawText).replace(/[\/\.]/g, '-');
-      const parts = normalized.split('-').map(Number);
-      if (parts.length !== 3 || parts.some((n) => !Number.isInteger(n))) {
-        await sendText(user.tgId, '⚠️ فرمت تاریخ نامعتبر است. مثال: 1380-02-24 یا 2001-05-14');
-        return;
-      }
-      let gy, gm, gd, cal;
-      if (parts[0] >= 1300 && parts[0] <= 1420) {
-        if (!isValidJalaliDate(parts[0], parts[1], parts[2])) {
-          await sendText(user.tgId, '⚠️ تاریخ شمسی نامعتبر است.');
-          return;
-        }
-        ({ gy, gm, gd } = jalaliToGregorian(parts[0], parts[1], parts[2]));
-        cal = 'jalali';
-      } else {
-        if (!isValidGregorianDate(parts[0], parts[1], parts[2])) {
-          await sendText(user.tgId, '⚠️ تاریخ میلادی نامعتبر است.');
-          return;
-        }
-        [gy, gm, gd] = parts;
-        cal = 'gregorian';
-      }
-      const age = computeAge(gy, gm, gd);
-      if (age < 13 || age > 90) {
-        await sendText(user.tgId, '⛔ حداقل سن مجاز برای استفاده از هم‌چت ۱۳ سال است.');
-        return;
-      }
-      await db.update(users).set({
-        age,
-        birthYear: gy,
-        birthMonth: gm,
-        birthDay: gd,
-        birthCalendar: cal,
-      }).where(eq(users.id, user.id)).run();
-      await promptRegistrationStep(user, 'reg_gender');
+    if (st === 'reg_birth') {
+      // Birthday input is button-only. Text is never treated as a date and
+      // cannot bypass server-side validation.
+      await promptRegistrationStep(user, 'reg_birth');
       return;
     }
     await promptRegistrationStep(user, st === 'lang' ? 'lang' : (nextRegistrationStep(user) ?? 'rules'));

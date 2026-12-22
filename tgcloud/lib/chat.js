@@ -4,6 +4,7 @@ import { db } from 'sdk';
 import { eq, and, or, sql } from 'sdk/db';
 import {
   chats,
+  chatParticipants,
   chatMessages,
   users,
   recentPairs,
@@ -300,17 +301,31 @@ export async function relayChatMessage(sender, msg) {
 }
 
 export async function endChat(chatId, actorUserId = null, reason = 'ended') {
+  const endedAt = nowDate();
   const claimed = await db.update(chats)
     .set({
       status: 'ended',
-      endedAt: nowDate(),
+      endedAt,
       endedById: actorUserId ? Number(actorUserId) : null,
       endReason: reason,
     })
     .where(and(eq(chats.id, Number(chatId)), eq(chats.status, 'active')))
     .returning();
-  if (!claimed.length) return null;
+  if (!claimed.length) {
+    // A previous invocation may have ended the chat row and crashed before its
+    // participation rows were closed. Finish that cleanup without sending
+    // duplicate end notifications or awarding a second first-chat reward.
+    const existing = await db.select({ id: chats.id, endedAt: chats.endedAt }).from(chats)
+      .where(eq(chats.id, Number(chatId))).get();
+    if (existing) {
+      await db.update(chatParticipants).set({ status: 'ended', endedAt: existing.endedAt ?? endedAt })
+        .where(and(eq(chatParticipants.chatId, existing.id), eq(chatParticipants.status, 'active'))).run();
+    }
+    return null;
+  }
   const chat = claimed[0];
+  await db.update(chatParticipants).set({ status: 'ended', endedAt: chat.endedAt ?? endedAt })
+    .where(and(eq(chatParticipants.chatId, chat.id), eq(chatParticipants.status, 'active'))).run();
 
   // Record recent pair for anti-repeat cooldown (only anonymous chats)
   if (chat.kind === 'anon') {

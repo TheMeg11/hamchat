@@ -27,7 +27,13 @@ async function makeActiveUser(tgId, name, gender = 'male', age = 24) {
     displayName: name,
     gender,
     age,
+    birthDate: '2000-01-01',
+    birthYear: 2000,
+    birthMonth: 1,
+    birthDay: 1,
+    birthCalendar: 'gregorian',
     acceptedRulesAt: new Date(),
+    registrationCompletedAt: new Date(),
   }).where(eq(users.id, u.id)).run();
   await awardRegistrationBonus(u.id);
   return await db.select().from(users).where(eq(users.id, u.id)).get();

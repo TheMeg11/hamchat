@@ -3,7 +3,7 @@
 import { db } from 'sdk';
 import { eq, and } from 'sdk/db';
 import { gameInvites, chats, users } from '../schema.js';
-import { isBlockedPair, formatPartnerCard, getActiveChat } from './matching.js';
+import { isBlockedPair, formatPartnerCard, getActiveChat, createChatAtomic } from './matching.js';
 import { sendText } from './outbox.js';
 import { chatReplyKeyboard, matchCardKeyboard } from './keyboards.js';
 import { startTttGame, startCompatGame, sendPromptGame } from './socialGames.js';
@@ -53,15 +53,14 @@ export async function acceptGameInvite(joiner, token) {
     .returning();
   if (!claimed.length) return { ok: false, reason: 'INVITE_INVALID' };
 
-  const [chat] = await db.insert(chats).values({
-    kind: 'friend',
-    userAId: inv.creatorId,
-    userBId: joiner.id,
-    status: 'active',
-    startedAt: nowDate(),
-    lastMessageAt: nowDate(),
-    meta: { gameKind: inv.gameKind },
-  }).returning();
+  const created = await createChatAtomic(inv.creatorId, joiner.id, {
+    kind: 'friend', meta: { gameKind: inv.gameKind },
+  });
+  if (!created.ok) {
+    await db.update(gameInvites).set({ status: 'open' }).where(eq(gameInvites.id, inv.id)).run();
+    return { ok: false, reason: created.reason };
+  }
+  const chat = created.chat;
 
   await db.update(gameInvites).set({ chatId: chat.id }).where(eq(gameInvites.id, inv.id)).run();
 

@@ -1,14 +1,19 @@
-// Scheduled/on-demand task: deliver logical JSON backup document to the owner.
+// Scheduled/on-demand encrypted logical backup task with durable observability.
 import { runLogicalBackup } from '../lib/backup.js';
 import { getSetting } from '../lib/config.js';
+import { withTaskObservability } from '../lib/taskObservability.js';
 
-export default async function (input, _ctx) {
+async function send(input) {
   if (input?.scheduled) {
     const cfg = await getSetting('backup');
-    if (cfg?.autoBackupEnabled === false) return;
+    if (cfg?.autoBackupEnabled === false) return { ok: true, skipped: true };
   }
-  await runLogicalBackup({
+  return await runLogicalBackup({
     targetTgId: input?.targetTgId ?? null,
     triggeredBy: input?.triggeredBy ?? 'schedule',
   });
+}
+
+export default async function (input, _ctx) {
+  return await withTaskObservability('sendBackup', () => send(input));
 }

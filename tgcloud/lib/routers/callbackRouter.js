@@ -3,7 +3,7 @@
 import { api, db } from 'sdk';
 import { eq, and } from 'sdk/db';
 import { users, chats, blocks, anonMessages, storePackages, memberProfiles } from '../../schema.js';
-import { ensureUser, setState, awardRegistrationBonus, claimDailyBonus, getActiveBan } from '../users.js';
+import { ensureUser, setState, awardRegistrationBonus, claimDailyBonus, getActiveBan, nextRegistrationStep, isRegistered } from '../users.js';
 import { enqueueSearch, dequeueSearch, getActiveChat, partnerIdOf, runMatchCycle } from '../matching.js';
 import { endChat } from '../chat.js';
 import { toggleProfileLike, addMutualFriend, removeMutualFriend } from '../friends.js';
@@ -15,11 +15,27 @@ import { createStarOrder, grantFreeCoins } from '../economy.js';
 import { VISUAL_GIFTS, GIFT_ORDER, EMOJI_SETS, SHOP_PRODUCTS, createQuote, confirmQuote, getOwnedEmojiSets, createEmojiSetOrder, getGiftSummary } from '../commerce.js';
 import { handleAdminCallback } from '../adminBot.js';
 import { getBotUsername, getSetting } from '../config.js';
-import { showHomeMenu, promptRegistrationStep, showAnonReceiveLinks, showWalletAndStore } from './messageRouter.js';
+import { showHomeMenu, promptRegistrationStep, showAnonReceiveLinks, showWalletAndStore, showSearchStatus } from './messageRouter.js';
+import { beginSupportTicket, listSupportTickets, showSupportMenu } from '../support.js';
 import { ackCallback, sendText, editText } from '../outbox.js';
 import { inline, btn, copyBtn, languageKeyboard } from '../keyboards.js';
 import { tr } from '../i18n.js';
 import { escapeHtml, formatInt, nowDate } from '../text.js';
+import {
+  applyBirthdayCallback,
+  showBirthdayStep,
+  restartBirthday,
+  birthdayCallbackData,
+} from '../birthday.js';
+
+async function sendBirthdayError(user, reason) {
+  const key = reason === 'FUTURE_DATE' ? 'birthday_future'
+    : reason === 'AGE_TOO_YOUNG' ? 'birthday_age_too_young'
+      : reason === 'AGE_TOO_OLD' ? 'birthday_age_too_old'
+        : reason === 'EXPIRED_CALLBACK' ? 'birthday_expired' : 'birthday_invalid';
+  const vars = reason === 'AGE_TOO_YOUNG' ? { minAge: 13 } : reason === 'AGE_TOO_OLD' ? { maxAge: 90 } : {};
+  await sendText(user.tgId, tr(user.language, key, vars));
+}
 
 export async function routeCallback(cq) {
   if (!cq?.from || cq.from.is_bot) return;
@@ -45,6 +61,38 @@ export async function routeCallback(cq) {
     return;
   }
 
+  // Inline birthday picker. Every callback is checked against the server-side
+  // draft nonce and stage; old/repeated callbacks cannot persist a date twice.
+  if (data.startsWith('bd:')) {
+    const result = await applyBirthdayCallback(user, data);
+    if (!result.ok) {
+      await sendBirthdayError(user, result.reason);
+      return;
+    }
+    if (result.cancelled) {
+      await sendText(user.tgId, tr(user.language, 'birthday_cancelled'), {
+        reply_markup: inline([[btn(tr(user.language, 'birthday_restart'), 'reg_birth_start')]]),
+      });
+      return;
+    }
+    if (result.completed) {
+      await promptRegistrationStep(user, 'reg_gender');
+      return;
+    }
+    await showBirthdayStep(user, result.draft);
+    return;
+  }
+  if (data === 'reg_birth_start') {
+    const draft = await restartBirthday(user);
+    await showBirthdayStep(user, draft);
+    return;
+  }
+  if (data === 'reg_cancel') {
+    await setState(user.id, null);
+    await sendText(user.tgId, tr(user.language, 'reg_cancelled'));
+    return;
+  }
+
   // Language selection
   if (data.startsWith('lang:')) {
     const lang = data.slice(5);
@@ -62,18 +110,46 @@ export async function routeCallback(cq) {
 
   // Registration steps
   if (data === 'reg_accept') {
-    await db.update(users).set({ acceptedRulesAt: nowDate() }).where(eq(users.id, user.id)).run();
-    await promptRegistrationStep(user, 'reg_name');
+    if (isRegistered(user) && !user.state?.step) {
+      await showHomeMenu(user, tr(user.language, 'registration_complete'));
+      return;
+    }
+    if (!user.acceptedRulesAt) {
+      await db.update(users).set({ acceptedRulesAt: nowDate(), state: { step: 'reg_name' } }).where(eq(users.id, user.id)).run();
+      user.acceptedRulesAt = nowDate();
+      user.state = { step: 'reg_name' };
+      await promptRegistrationStep(user, 'reg_name');
+      return;
+    }
+    await promptRegistrationStep(user, nextRegistrationStep(user) ?? 'reg_name');
     return;
   }
+  // Obsolete photo callback is harmless and never makes a photo mandatory.
   if (data === 'reg_skip_photo') {
-    await promptRegistrationStep(user, 'reg_birth');
+    if (isRegistered(user) && !user.state?.step) {
+      await showHomeMenu(user, tr(user.language, 'registration_complete'));
+    } else {
+      await promptRegistrationStep(user, nextRegistrationStep(user) ?? 'reg_birth');
+    }
     return;
   }
   if (data.startsWith('reg_gender:')) {
     const gender = data.slice('reg_gender:'.length);
     if (gender !== 'male' && gender !== 'female') return;
-    await db.update(users).set({ gender, state: null }).where(eq(users.id, user.id)).run();
+    if (user.state?.step !== 'reg_gender') {
+      if (isRegistered(user) && !user.state?.step) await showHomeMenu(user, tr(user.language, 'registration_complete'));
+      else await promptRegistrationStep(user, nextRegistrationStep(user) ?? 'reg_name');
+      return;
+    }
+    if (!user.birthDate || !user.acceptedRulesAt || user.age < 13) {
+      await sendText(user.tgId, tr(user.language, 'birthday_expired'));
+      return;
+    }
+    const completedAt = user.registrationCompletedAt ?? nowDate();
+    await db.update(users).set({ gender, state: null, registrationCompletedAt: completedAt }).where(eq(users.id, user.id)).run();
+    user.gender = gender;
+    user.state = null;
+    user.registrationCompletedAt = completedAt;
     const bonus = await awardRegistrationBonus(user.id);
     if (user.pendingFriendInvite) {
       const { getFriendInviteOwner } = await import('../friends.js');
@@ -81,10 +157,7 @@ export async function routeCallback(cq) {
       if (invOwner && invOwner.id !== user.id) await addMutualFriend(user.id, invOwner.id);
       await db.update(users).set({ pendingFriendInvite: null }).where(eq(users.id, user.id)).run();
     }
-    await showHomeMenu(
-      user,
-      `🎉 ثبت‌نامت کامل شد!${bonus.awarded && bonus.coins > 0 ? `\n🎁 پاداش خوش‌آمدگویی: +${bonus.coins} سکه` : ''}`,
-    );
+    await showHomeMenu(user, tr(user.language, 'registration_complete') + (bonus.awarded && bonus.coins > 0 ? `\n${tr(user.language, 'pay_stars', { stars: bonus.coins, coins: bonus.coins })}` : ''));
     return;
   }
 
@@ -93,17 +166,21 @@ export async function routeCallback(cq) {
     const filter = data.startsWith('search_f:') ? data.slice('search_f:'.length) : 'everyone';
     const res = await enqueueSearch(user, filter);
     if (!res.ok) {
-      await sendText(user.tgId, `⚠️ امکان جستجو نیست (${res.reason}).`);
+      await sendText(user.tgId, tr(user.language, 'search_unavailable', { reason: res.reason }));
       return;
     }
-    await showHomeMenu(user, tr(user.language, 'searching'));
-    // Attempt an immediate match pass without waiting for the 1-min cron
+    await showSearchStatus(user);
+    // Attempt an immediate match pass without waiting for the 1-min cron.
     await runMatchCycle({ maxPairs: 2 }).catch(() => {});
     return;
   }
   if (data === 'stop_search') {
     await dequeueSearch(user.id);
-    await showHomeMenu(user, '🛑 جستجو متوقف شد.');
+    await showHomeMenu(user, tr(user.language, 'search_cancelled'));
+    return;
+  }
+  if (data === 'search_status') {
+    await showSearchStatus(user);
     return;
   }
 
@@ -517,8 +594,27 @@ export async function routeCallback(cq) {
   if (data === 'prof:photo') { await setState(user.id, { step: 'prof_photo' }); await sendText(user.tgId, '📷 عکس پروفایل جدید را بفرست:'); return; }
   if (data === 'prof:lang') { await sendText(user.tgId, '🌐 زبان را انتخاب کن:', { reply_markup: languageKeyboard() }); return; }
   if (data === 'help_show') { await sendText(user.tgId, tr(user.language, 'help_body')); return; }
-  if (data === 'support:new') {
-    const appCfg = await getSetting('app');
-    await sendText(user.tgId, `🆘 پشتیبانی: ${appCfg?.supportBotHandle || '@kanarchatbot'}`);
+  if (data === 'support:new' || data === 'support:menu:general' || data === 'support:menu:payment') {
+    await showSupportMenu(user, data.endsWith('payment') ? 'payment' : 'general');
+    return;
+  }
+  if (data === 'support:create' || data === 'support:create:payment') {
+    const kind = data.endsWith('payment') ? 'payment' : 'general';
+    const result = await beginSupportTicket(user, kind);
+    if (!result.ok) {
+      await sendText(user.tgId, tr(user.language, 'support_ticket_rate'));
+      return;
+    }
+    if (result.duplicate) await sendText(user.tgId, tr(user.language, 'support_ticket_exists', { id: result.ticket?.id ?? '—' }));
+    return;
+  }
+  if (data.startsWith('support:status:')) {
+    const ticketId = Number(data.slice('support:status:'.length));
+    const tickets = await listSupportTickets({ userId: user.id, limit: 100 });
+    const ticket = tickets.find((item) => item.id === ticketId);
+    if (!ticket) { await sendText(user.tgId, tr(user.language, 'payment_invalid')); return; }
+    const messages = ticket.resolution ? `\n${tr(user.language, 'support_resolution_sent', { id: ticket.id, status: ticket.status, resolution: ticket.resolution })}` : '';
+    await sendText(user.tgId, `${tr(user.language, 'support_status_line', { id: ticket.id, kind: ticket.kind, status: ticket.status })}${messages}`);
+    return;
   }
 }

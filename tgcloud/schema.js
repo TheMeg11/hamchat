@@ -57,6 +57,11 @@ export const users = table('users', {
   birthDay: integer('birth_day'),                           // 1-31
   birthCalendar: text('birth_calendar'),                    // jalali | gregorian
   birthdayRewarded: boolean('birthday_rewarded').notNull().default(false),
+  // Canonical Gregorian calendar date (YYYY-MM-DD, timezone independent) and
+  // the user's original calendar representation for display.
+  birthDate: text('birth_date'),
+  birthDisplay: json('birth_display'),
+  registrationCompletedAt: integer('registration_completed_at', { mode: 'timestamp' }),
   anonLinkCode: text('anon_link_code'),                     // unique via uq_users_anon_link_code (ALTER TABLE safe)
   lastInviteAt: integer('last_invite_at', { mode: 'timestamp' }),
   pendingFriendInvite: text('pending_friend_invite'),
@@ -83,9 +88,19 @@ export const queueEntries = table('queue_entries', {
   gender: text('gender'),                                   // male | female
   genderFilter: text('gender_filter').notNull().default('everyone'), // everyone | male | female
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }),
+  // Row presence alone is not a safe search state. These fields make claims,
+  // cancellation, expiration, and delayed matcher callbacks distinguishable.
+  status: text('status').notNull().default('waiting'), // waiting | matching | matched | cancelled | expired
+  searchToken: text('search_token'),
+  claimToken: text('claim_token'),
+  chatId: integer('chat_id'),
   notifiedAt: integer('notified_at', { mode: 'timestamp' }),
 }, (t) => ({
   createdIdx: index('ix_queue_created').on(t.createdAt),
+  statusExpiryIdx: index('ix_queue_status_expiry').on(t.status, t.expiresAt),
+  searchTokenIdx: index('ix_queue_search_token').on(t.searchToken),
 }));
 
 export const chats = table('chats', {
@@ -111,6 +126,28 @@ export const chats = table('chats', {
   userAStatusIdx: index('ix_chats_user_a_status').on(t.userAId, t.status),
   userBStatusIdx: index('ix_chats_user_b_status').on(t.userBId, t.status),
   statusLastIdx: index('ix_chats_status_last').on(t.status, t.lastMessageAt),
+  // All chat writers canonicalize userAId < userBId. These partial unique
+  // indexes are the database-level guard against two active chats for a user,
+  // including a user appearing on opposite sides of two rows.
+  activeUserAUq: uniqueIndex('uq_chats_active_user_a').on(t.userAId).where(sql`${t.status} = 'active'`),
+  activeUserBUq: uniqueIndex('uq_chats_active_user_b').on(t.userBId).where(sql`${t.status} = 'active'`),
+}));
+
+// A separate participation ledger makes the single-active-chat rule true even
+// when two rows use opposite participant columns. The partial unique index is
+// the authoritative cross-side guard; chats.user_a/user_b indexes remain useful
+// for lookups and for databases created before this table was introduced.
+export const chatParticipants = table('chat_participants', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: integer('chat_id').notNull(),
+  userId: integer('user_id').notNull(),
+  status: text('status').notNull().default('active'),       // active | ended
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  endedAt: integer('ended_at', { mode: 'timestamp' }),
+}, (t) => ({
+  chatUserUq: uniqueIndex('uq_chat_participant_pair').on(t.chatId, t.userId),
+  activeUserUq: uniqueIndex('uq_chat_participant_active_user').on(t.userId).where(sql`${t.status} = 'active'`),
+  chatIdx: index('ix_chat_participants_chat').on(t.chatId, t.status),
 }));
 
 export const chatMessages = table('chat_messages', {
@@ -282,6 +319,8 @@ export const invoiceOrders = table('invoice_orders', {
   coins: integer('coins').notNull(),
   amount: integer('amount').notNull(),                      // Telegram Stars (XTR)
   currency: text('currency').notNull().default('XTR'),
+  status: text('status').notNull().default('pending'), // pending | paid | refunded | failed
+  chargeId: text('charge_id'),
   expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
   paidAt: integer('paid_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
@@ -289,6 +328,7 @@ export const invoiceOrders = table('invoice_orders', {
   amountCheck: check('ck_order_positive_amount', sql`${t.amount} > 0`),
   coinsCheck: check('ck_order_positive_coins', sql`${t.coins} > 0`),
   payerIdx: index('ix_orders_payer').on(t.payerId, t.createdAt),
+  chargeIdx: uniqueIndex('uq_orders_charge').on(t.chargeId),
 }));
 
 export const payments = table('payments', {
@@ -299,7 +339,8 @@ export const payments = table('payments', {
   coins: integer('coins').notNull(),
   amount: integer('amount').notNull(),                      // Stars (XTR)
   currency: text('currency').notNull().default('XTR'),
-  status: text('status').notNull().default('succeeded'),    // succeeded | refunded
+  status: text('status').notNull().default('succeeded'),    // succeeded | refunded | failed
+  orderId: text('order_id'),
   chargeId: text('charge_id').notNull().unique(),
   invoicePayload: text('invoice_payload').notNull(),
   refundedAt: integer('refunded_at', { mode: 'timestamp' }),
@@ -307,6 +348,7 @@ export const payments = table('payments', {
 }, (t) => ({
   userIdx: index('ix_payments_user').on(t.userId, t.createdAt),
   statusIdx: index('ix_payments_status').on(t.status, t.createdAt),
+  orderIdx: index('ix_payments_order').on(t.orderId),
 }));
 
 export const storePackages = table('store_packages', {
@@ -639,21 +681,36 @@ export const broadcastCampaigns = table('broadcast_campaigns', {
   blockedCount: integer('blocked_count').notNull().default(0),
   startedAt: integer('started_at', { mode: 'timestamp' }),
   finishedAt: integer('finished_at', { mode: 'timestamp' }),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  lastError: text('last_error'),
+  cancelledByTgId: integer('cancelled_by_tg_id'),
+  cancelledAt: integer('cancelled_at', { mode: 'timestamp' }),
+  ambiguousCount: integer('ambiguous_count').notNull().default(0),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   statusIdx: index('ix_broadcast_status').on(t.status, t.scheduledAt),
+  updatedIdx: index('ix_broadcast_updated').on(t.status, t.updatedAt),
 }));
 
 export const supportTickets = table('support_tickets', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   userId: integer('user_id').notNull(),
+  kind: text('kind').notNull().default('general'),          // general | payment
   subject: text('subject').notNull(),
   status: text('status').notNull().default('open'),         // open | answered | closed
+  // Non-null only while a ticket is open. SQLite unique indexes allow many
+  // NULLs, giving a database-level guard against duplicate open requests.
+  openKey: text('open_key'),
+  resolution: text('resolution'),
+  resolvedById: integer('resolved_by_id'),
+  resolvedAt: integer('resolved_at', { mode: 'timestamp' }),
+  lastMessageAt: integer('last_message_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   statusIdx: index('ix_tickets_status').on(t.status, t.updatedAt),
   userIdx: index('ix_tickets_user').on(t.userId),
+  openKeyUq: uniqueIndex('uq_tickets_open_key').on(t.openKey),
 }));
 
 export const supportMessages = table('support_messages', {
@@ -672,12 +729,20 @@ export const backupRecords = table('backup_records', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   kind: text('kind').notNull().default('logical_json'),
   status: text('status').notNull().default('completed'),    // running | completed | failed
+  formatVersion: text('format_version').notNull().default('1'),
+  schemaVersion: text('schema_version').notNull().default('4.0.0'),
+  encrypted: boolean('encrypted').notNull().default(true),
+  checksumAlgorithm: text('checksum_algorithm').notNull().default('SHA-256'),
+  keyReference: text('key_reference'),
   parts: integer('parts').notNull().default(1),
   bytes: integer('bytes').notNull().default(0),
   sha256: text('sha256'),
   fileIds: json('file_ids'),
   triggeredBy: text('triggered_by').notNull().default('schedule'),
   note: text('note'),
+  error: text('error'),
+  startedAt: integer('started_at', { mode: 'timestamp' }),
+  finishedAt: integer('finished_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   createdIdx: index('ix_backups_created').on(t.createdAt),
@@ -692,9 +757,109 @@ export const outboundMessages = table('outbound_messages', {
   attempts: integer('attempts').notNull().default(0),
   maxAttempts: integer('max_attempts').notNull().default(5),
   nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
-  status: text('status').notNull().default('pending'),      // pending | sending | sent | dead
+  status: text('status').notNull().default('pending'),      // pending | processing | retryable | ambiguous | sent | failed | dead_letter
+  leaseUntil: integer('lease_until', { mode: 'timestamp' }),
+  apiAttempted: boolean('api_attempted').notNull().default(false),
+  ambiguous: boolean('ambiguous').notNull().default(false), // response may have reached Telegram
   lastError: text('last_error'),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  deadAt: integer('dead_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   dueIdx: index('ix_outbox_due').on(t.status, t.nextAttemptAt, t.priority),
+  leaseIdx: index('ix_outbox_lease').on(t.status, t.leaseUntil),
+}));
+
+// ---------------------------------------------------------- operational ----
+export const analyticsEvents = table('analytics_events', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  event: text('event').notNull(),
+  occurredAt: integer('occurred_at', { mode: 'timestamp' }).notNull(),
+  day: text('day').notNull(),                              // UTC YYYY-MM-DD
+  userId: integer('user_id'),                              // internal ID only; no profile/content
+  value: integer('value'),                                 // optional numeric metric (seconds, Stars, coins)
+  metadata: json('metadata'),
+  dedupeKey: text('dedupe_key').unique(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  eventDayIdx: index('ix_analytics_event_day').on(t.event, t.day),
+  dayIdx: index('ix_analytics_day').on(t.day),
+  userIdx: index('ix_analytics_user').on(t.userId, t.occurredAt),
+}));
+
+export const taskRuns = table('task_runs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  taskName: text('task_name').notNull(),
+  status: text('status').notNull().default('running'),      // running | succeeded | failed
+  startedAt: integer('started_at', { mode: 'timestamp' }).notNull(),
+  finishedAt: integer('finished_at', { mode: 'timestamp' }),
+  durationMs: integer('duration_ms'),
+  attempts: integer('attempts').notNull().default(1),
+  leaseUntil: integer('lease_until', { mode: 'timestamp' }),
+  error: text('error'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  taskStartedIdx: index('ix_task_runs_task_started').on(t.taskName, t.startedAt),
+  statusIdx: index('ix_task_runs_status').on(t.status, t.startedAt),
+}));
+
+export const refunds = table('refunds', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  paymentId: integer('payment_id').notNull().unique(),
+  chargeId: text('charge_id').notNull().unique(),
+  adminTgId: integer('admin_tg_id').notNull(),
+  reason: text('reason').notNull(),
+  status: text('status').notNull().default('requested'),    // requested | approved | processing | completed | failed
+  attempts: integer('attempts').notNull().default(0),
+  requestedAt: integer('requested_at', { mode: 'timestamp' }).notNull(),
+  approvedAt: integer('approved_at', { mode: 'timestamp' }),
+  processingAt: integer('processing_at', { mode: 'timestamp' }),
+  completedAt: integer('completed_at', { mode: 'timestamp' }),
+  failedAt: integer('failed_at', { mode: 'timestamp' }),
+  lastError: text('last_error'),
+  ambiguous: boolean('ambiguous').notNull().default(false),
+  leaseUntil: integer('lease_until', { mode: 'timestamp' }),
+  apiAttempted: boolean('api_attempted').notNull().default(false),
+  attemptToken: text('attempt_token'),
+  telegramResult: json('telegram_result'),
+  coinAdjustmentStatus: text('coin_adjustment_status').notNull().default('pending'), // pending | completed | manual_review
+  commissionAdjustmentStatus: text('commission_adjustment_status').notNull().default('pending'), // pending | completed | not_applicable | manual_review
+  idempotencyKey: text('idempotency_key').notNull().unique(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  statusIdx: index('ix_refunds_status').on(t.status, t.createdAt),
+  adminIdx: index('ix_refunds_admin').on(t.adminTgId, t.createdAt),
+}));
+
+export const paymentAdjustments = table('payment_adjustments', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  paymentId: integer('payment_id').notNull(),
+  kind: text('kind').notNull(),                            // paid_coins_reversal
+  amount: integer('amount').notNull(),
+  status: text('status').notNull().default('pending'),      // pending | completed | manual_review
+  reference: text('reference').notNull().unique(),
+  note: text('note'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const broadcastRecipients = table('broadcast_recipients', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  campaignId: integer('campaign_id').notNull(),
+  userId: integer('user_id').notNull(),
+  status: text('status').notNull().default('pending'),      // pending | processing | sent | failed | blocked | cancelled
+  attempts: integer('attempts').notNull().default(0),
+  maxAttempts: integer('max_attempts').notNull().default(5),
+  nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  leaseUntil: integer('lease_until', { mode: 'timestamp' }),
+  apiAttempted: boolean('api_attempted').notNull().default(false),
+  ambiguous: boolean('ambiguous').notNull().default(false),
+  lastError: text('last_error'),
+  sentAt: integer('sent_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  pairUq: uniqueIndex('uq_broadcast_recipient').on(t.campaignId, t.userId),
+  campaignStatusIdx: index('ix_broadcast_recipient_status').on(t.campaignId, t.status),
+  leaseIdx: index('ix_broadcast_recipient_lease').on(t.status, t.leaseUntil),
 }));

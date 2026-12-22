@@ -1870,6 +1870,256 @@ export const STRINGS = {
     "en": "💬 Chat started! Send a message or use the buttons below 👇",
     "ru": "💬 Чат начался! Напишите сообщение или используйте кнопки ниже 👇"
   },
+  "btn_cancel": {
+    "fa": "❌ لغو",
+    "en": "❌ Cancel",
+    "ru": "❌ Отмена"
+  },
+  "birthday_confirm": {
+    "fa": "✅ تأیید تاریخ تولد",
+    "en": "✅ Confirm birthday",
+    "ru": "✅ Подтвердить дату рождения"
+  },
+  "birthday_select_calendar": {
+    "fa": "🎂 تاریخ تولدت رو انتخاب کن\nاول تقویم مورد نظرت رو انتخاب کن. سن مجاز {minAge} تا {maxAge} سال است.",
+    "en": "🎂 Choose your birthday\nFirst choose a calendar. Eligible ages are {minAge}–{maxAge}.",
+    "ru": "🎂 Выберите дату рождения\nСначала выберите календарь. Допустимый возраст: {minAge}–{maxAge} лет."
+  },
+  "birthday_select_year": {
+    "fa": "🔢 سال تولدت رو انتخاب کن",
+    "en": "🔢 Select your birth year",
+    "ru": "🔢 Выберите год рождения"
+  },
+  "birthday_select_month": {
+    "fa": "📆 ماه تولدت رو انتخاب کن",
+    "en": "📆 Select your birth month",
+    "ru": "📆 Выберите месяц рождения"
+  },
+  "birthday_select_day": {
+    "fa": "📅 روز تولدت رو انتخاب کن",
+    "en": "📅 Select your birth day",
+    "ru": "📅 Выберите день рождения"
+  },
+  "birthday_confirm_prompt": {
+    "fa": "🎂 تاریخ تولد: {date}\nلطفاً قبل از تأیید بررسی کن.",
+    "en": "🎂 Birthday: {date}\nPlease check it before confirming.",
+    "ru": "🎂 Дата рождения: {date}\nПроверьте её перед подтверждением."
+  },
+  "birthday_cancelled": {
+    "fa": "✅ انتخاب تاریخ تولد لغو شد. برای ادامه ثبت‌نام دوباره شروع کن.",
+    "en": "Birthday selection cancelled. Restart registration to continue.",
+    "ru": "Выбор даты рождения отменён. Начните регистрацию заново."
+  },
+  "birthday_restart": {
+    "fa": "🔄 شروع دوباره انتخاب تاریخ",
+    "en": "🔄 Choose birthday again",
+    "ru": "🔄 Выбрать дату заново"
+  },
+  "birthday_expired": {
+    "fa": "⌛ این انتخاب منقضی شده است. لطفاً از ابتدا دوباره انتخاب کن.",
+    "en": "This selection expired. Please choose your birthday again.",
+    "ru": "Этот выбор истёк. Выберите дату рождения заново."
+  },
+  "birthday_invalid": {
+    "fa": "⚠️ تاریخ انتخاب‌شده معتبر نیست. روزهای ماه را دوباره بررسی کن.",
+    "en": "The selected date is invalid. Please check the day and month again.",
+    "ru": "Выбранная дата недействительна. Проверьте день и месяц."
+  },
+  "birthday_future": {
+    "fa": "⚠️ تاریخ تولد نمی‌تواند در آینده باشد.",
+    "en": "Your birthday cannot be in the future.",
+    "ru": "Дата рождения не может быть в будущем."
+  },
+  "birthday_age_too_young": {
+    "fa": "⛔ حداقل سن مجاز {minAge} سال است.",
+    "en": "The minimum eligible age is {minAge} years.",
+    "ru": "Минимальный допустимый возраст — {minAge} года."
+  },
+  "birthday_age_too_old": {
+    "fa": "⛔ حداکثر سن مجاز {maxAge} سال است.",
+    "en": "The maximum eligible age is {maxAge} years.",
+    "ru": "Максимальный допустимый возраст — {maxAge} лет."
+  },
+  "reg_gender_prompt": {
+    "fa": "⚧ جنسیتت رو انتخاب کن:",
+    "en": "Select your gender:",
+    "ru": "Выберите пол:"
+  },
+  "reg_cancelled": {
+    "fa": "✅ مرحله فعلی لغو شد. برای ادامه با /start برگرد.",
+    "en": "This step was cancelled. Use /start to continue registration.",
+    "ru": "Текущий шаг отменён. Используйте /start для продолжения."
+  },
+  "registration_progress": {
+    "fa": "مرحله {step} از {total}",
+    "en": "Step {step} of {total}",
+    "ru": "Шаг {step} из {total}"
+  },
+  "registration_complete": {
+    "fa": "🎉 ثبت‌نامت کامل شد! عکس پروفایل اختیاری است و بعداً از تنظیمات پروفایل قابل اضافه کردن است.",
+    "en": "Registration complete! A profile photo is optional and can be added later in profile settings.",
+    "ru": "Регистрация завершена! Фото профиля необязательно и доступно позже в настройках."
+  },
+  "profile_photo_later": {
+    "fa": "📷 عکس پروفایل اختیاری است؛ از بخش پروفایل می‌توانی آن را اضافه کنی.",
+    "en": "A profile photo is optional; you can add one later in Profile.",
+    "ru": "Фото профиля необязательно; его можно добавить позже в профиле."
+  },
+  "search_empty": {
+    "fa": "🔎 در حال حاضر هیچ همدستی مناسبی در صف نیست. جستجو ذخیره شده و وقتی کاربری جدید وارد شود اعلان می‌گیری. زمان انتظار: {elapsed}",
+    "en": "No suitable partner is in the queue right now. Your search is saved and we’ll notify you when someone joins. Waiting time: {elapsed}",
+    "ru": "Сейчас нет подходящего собеседника в очереди. Поиск сохранён, мы уведомим вас при появлении нового пользователя. Ожидание: {elapsed}"
+  },
+  "search_waiting": {
+    "fa": "⏳ جستجو فعال است. زمان انتظار: {elapsed}. اگر همدستی مناسب پیدا شود اعلان می‌گیری.",
+    "en": "Search is active. Waiting time: {elapsed}. You’ll be notified when a suitable partner is found.",
+    "ru": "Поиск активен. Время ожидания: {elapsed}. Мы уведомим вас при нахождении собеседника."
+  },
+  "search_unavailable": {
+    "fa": "⚠️ جستجو در دسترس نیست ({reason}).",
+    "en": "Search is unavailable ({reason}).",
+    "ru": "Поиск недоступен ({reason})."
+  },
+  "search_cancelled": {
+    "fa": "🛑 جستجو متوقف شد.",
+    "en": "Search stopped.",
+    "ru": "Поиск остановлен."
+  },
+  "search_invite": {
+    "fa": "👉 لینک دعوت دوستان",
+    "en": "Invite friends",
+    "ru": "Пригласить друзей"
+  },
+  "search_elapsed": {
+    "fa": "{minutes} دقیقه {seconds} ثانیه",
+    "en": "{minutes}m {seconds}s",
+    "ru": "{minutes} мин {seconds} сек"
+  },
+  "search_no_partner": {
+    "fa": "همچنان منتظر همدستی مناسب هستیم؛ صف خالی یا فیلترها را پوشش نمی‌دهد.",
+    "en": "Still waiting for a suitable partner; no eligible queue entry is available.",
+    "ru": "Ждём подходящего собеседника; подходящих записей в очереди нет."
+  },
+  "search_recover": {
+    "fa": "می‌توانی ربات رو ببندی و بعد با /start برگردی؛ جستجوی ذخیره‌شده ادامه پیدا می‌کنه.",
+    "en": "You can leave and return with /start; your saved search will resume.",
+    "ru": "Можно выйти и вернуться через /start; поиск продолжится."
+  },
+  "partner_found": {
+    "fa": "🎭 همچت پیدا شد!",
+    "en": "Partner found!",
+    "ru": "Собеседник найден!"
+  },
+  "private_room_opened": {
+    "fa": "🎮 اتاق بازی خصوصی باز شد!",
+    "en": "Private game room opened!",
+    "ru": "Открыта игровая комната!"
+  },
+  "chat_instructions": {
+    "fa": "💬 گفتگو شروع شد! هویت همدیگر رو فاش نکنید. پیام بنویسید یا از دکمه‌های زیر استفاده کنید.",
+    "en": "Chat started! Do not reveal each other’s identity. Send a message or use the controls below.",
+    "ru": "Чат начался! Не раскрывайте身份 друг друга. Напишите сообщение или используйте кнопки."
+  },
+  "chat_starters": {
+    "fa": "💡 ایده‌های اختیاری برای شروع گفتگو (فقط برای تو ارسال می‌شود):\n• چطور روزت گذشت؟\n• چه موسیقی گوش می‌دهی؟\n• دوست داری درباره چه چیزی صحبت کنیم؟",
+    "en": "Optional conversation starters (sent only to you):\n• How was your day?\n• What music do you listen to?\n• What would you like to talk about?",
+    "ru": "Необязательные фразы для начала (только вам):\n• Как прошёл день?\n• Какую музыку слушаете?\n• О чём хотите поговорить?"
+  },
+  "chat_not_active": {
+    "fa": "ℹ️ الان در هیچ چت فعالی نیستی.",
+    "en": "You are not in an active chat.",
+    "ru": "Сейчас вы не в активном чате."
+  },
+  "chat_next_started": {
+    "fa": "⏭ چت قبلی پایان یافت. جستجوی نفر بعدی شروع شد.",
+    "en": "The previous chat ended. Search for the next partner has started.",
+    "ru": "Предыдущий чат завершён. Поиск следующего собеседника запущен."
+  },
+  "terms_body": {
+    "fa": "📜 قوانین و شرایط هم‌چت\n\nهم‌چت یک سرویس چت ناشناس است. اطلاعات هویتی دیگران را فاش نکنید، محتوای غیرقانونی یا آزاردهنده ارسال نکنید، و از ربات برای سوءاستفاده مالی استفاده نکنید. خریدهای Telegram Stars طبق اطلاعات پرداخت تلگرام انجام می‌شود. برای گزارش مشکل از /support و برای پرداخت از /paysupport استفاده کنید.",
+    "en": "HamChat terms of service\n\nHamChat is an anonymous chat service. Do not reveal another person’s identity, send unlawful or abusive content, or use the bot for financial abuse. Telegram Stars purchases are processed using Telegram payment data. Use /support for general issues and /paysupport for purchase issues.",
+    "ru": "Условия HamChat\n\nHamChat — сервис анонимного чата. Не раскрывайте личность собеседника, не отправляйте противоправный или оскорбительный контент и не используйте бота для злоупотреблений. Покупки Telegram Stars обрабатываются по данным платёжной системы Telegram. Используйте /support для общих вопросов и /paysupport для покупок."
+  },
+  "support_body": {
+    "fa": "🆘 پشتیبانی هم‌چت\nمشکل رو توضیح بده و در صورت امکان زمان و شناسه عمومی رو بفرست. محتوای خصوصی چت‌ها به پشتیبانی ارسال نمی‌شود. برای ایجاد تیکت دکمه زیر رو بزن.",
+    "en": "HamChat support\nDescribe the issue and, if possible, include the time and your public ID. Private chat content is not sent to support by default. Tap below to create a ticket.",
+    "ru": "Поддержка HamChat\nОпишите проблему и, если возможно, укажите время и публичный ID. Личное содержимое чатов по умолчанию не передаётся поддержке. Нажмите ниже, чтобы создать тикет."
+  },
+  "payment_support_body": {
+    "fa": "💳 پشتیبانی پرداخت\nاگر پرداخت انجام شده اما سکه اضافه نشده، چند دقیقه صبر کن و /coins رو بررسی کن. سپس تیکت پرداخت بساز؛ شناسه شارژ لازم نیست و نباید اطلاعات بانکی بفرستی.",
+    "en": "Payment support\nIf payment succeeded but coins were not added, wait a few minutes and check /coins. Then create a payment ticket. Do not send card or bank details.",
+    "ru": "Поддержка платежей\nЕсли оплата прошла, но монеты не зачислены, подождите и проверьте /coins. Затем создайте тикет. Не отправляйте данные банковской карты."
+  },
+  "support_general": {
+    "fa": "📩 تیکت پشتیبانی عمومی",
+    "en": "General support ticket",
+    "ru": "Тикет общей поддержки"
+  },
+  "support_payment": {
+    "fa": "💳 تیکت پشتیبانی پرداخت",
+    "en": "Payment support ticket",
+    "ru": "Тикет поддержки платежей"
+  },
+  "support_create": {
+    "fa": "✅ ایجاد تیکت",
+    "en": "Create ticket",
+    "ru": "Создать тикет"
+  },
+  "support_ticket_created": {
+    "fa": "✅ تیکت #{id} ایجاد شد. وضعیت و پاسخ در همین مسیر پیگیری می‌شود.",
+    "en": "Ticket #{id} created. Follow its status and replies here.",
+    "ru": "Тикет #{id} создан. Статус и ответы доступны здесь."
+  },
+  "support_ticket_exists": {
+    "fa": "ℹ️ تیکت باز #{id} already وجود دارد؛ درخواست تکراری ایجاد نشد.",
+    "en": "Open ticket #{id} already exists; no duplicate was created.",
+    "ru": "Открытый тикет #{id} уже существует; дубликат не создан."
+  },
+  "support_ticket_rate": {
+    "fa": "⏳ لطفاً کمی صبر کن و دوباره تلاش کن.",
+    "en": "Please wait a little before trying again.",
+    "ru": "Подождите немного и попробуйте ещё раз."
+  },
+  "support_no_private_content": {
+    "fa": "ℹ️ برای حفظ حریم خصوصی، محتوای چت‌ها را در تیکت ننویس.",
+    "en": "Do not include private chat content in the ticket.",
+    "ru": "Не включайте содержимое чатов в тикет."
+  },
+  "support_compose_prompt": {
+    "fa": "متن درخواست خود برای «{kind}» را بنویسید. محتویات خصوصی چت یا اطلاعات بانکی نفرستید.",
+    "en": "Write your request for {kind}. Do not include private chat content or banking details.",
+    "ru": "Напишите запрос по разделу «{kind}». Не включайте личные сообщения или банковские данные."
+  },
+  "support_open_ticket": {
+    "fa": "تیکت باز #{id} ({status})",
+    "en": "Open ticket #{id} ({status})",
+    "ru": "Открытый тикет #{id} ({status})"
+  },
+  "support_status_line": {
+    "fa": "تیکت #{id} · نوع: {kind} · وضعیت: {status}",
+    "en": "Ticket #{id} · Type: {kind} · Status: {status}",
+    "ru": "Тикет #{id} · Раздел: {kind} · Статус: {status}"
+  },
+  "support_resolution_sent": {
+    "fa": "پاسخ مدیریت به تیکت #{id} (وضعیت: {status}):\n{resolution}",
+    "en": "Support reply for ticket #{id} (status: {status}):\n{resolution}",
+    "ru": "Ответ поддержки по тикету #{id} (статус: {status}):\n{resolution}"
+  },
+  "payment_success": {
+    "fa": "✅ پرداخت موفقیت‌آمیز بود! {coins} سکه اضافه شد.",
+    "en": "Payment successful! {coins} coins were added.",
+    "ru": "Оплата успешна! {coins} монет зачислено."
+  },
+  "payment_review": {
+    "fa": "⚠️ پرداخت دریافت شد اما نیاز به بررسی پشتیبانی دارد. /paysupport",
+    "en": "Payment received but needs support review. Use /paysupport.",
+    "ru": "Платёж получен, но требует проверки поддержки. Используйте /paysupport."
+  },
+  "payment_invalid": {
+    "fa": "⚠️ اطلاعات پرداخت معتبر نیست. لطفاً دوباره تلاش کن یا /paysupport رو باز کن.",
+    "en": "Payment data is invalid. Try again or open /paysupport.",
+    "ru": "Данные платежа недействительны. Попробуйте ещё раз или откройте /paysupport."
+  },
   "yes": {
     "fa": "✅ بله",
     "en": "✅ Yes",
