@@ -73,6 +73,7 @@ export async function ensureUser(tgFrom, { lang = 'fa' } = {}) {
       ? 'ru'
       : lang;
 
+  const now = nowDate();
   const [created] = await db.insert(users).values({
     tgId,
     publicId: newPublicId(),
@@ -81,6 +82,8 @@ export async function ensureUser(tgFrom, { lang = 'fa' } = {}) {
     age: 0,
     gender: '',
     language: safeLang,
+    registeredAt: now,
+    lastSeenAt: now,
     referralCode: newReferralCode(),
     anonLinkCode: newToken(6),
     state: { step: 'lang', ts: nowUnixSec() },

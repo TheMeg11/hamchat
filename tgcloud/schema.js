@@ -22,11 +22,11 @@ import {
 export const users = table('users', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   tgId: integer('tg_id').notNull().unique(),
-  publicId: text('public_id').notNull().unique(),
+  publicId: text('public_id'),                                // unique via uq_users_public_id (ALTER TABLE safe)
   username: text('username'),
-  displayName: text('display_name').notNull(),
+  displayName: text('display_name').notNull().default(''),
   age: integer('age').notNull().default(0),
-  gender: text('gender').notNull().default(''),             // male | female | ''
+  gender: text('gender'),                                   // male | female | '' | null
   bio: text('bio'),
   photoFileId: text('photo_file_id'),
   language: text('language').notNull().default('fa'),       // fa | en | ru
@@ -35,9 +35,9 @@ export const users = table('users', {
   status: text('status').notNull().default('active'),       // active | banned | deleted
   state: json('state'),                                     // bot FSM step + ts
   acceptedRulesAt: integer('accepted_rules_at', { mode: 'timestamp' }),
-  registeredAt: integer('registered_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
-  lastSeenAt: integer('last_seen_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
-  referralCode: text('referral_code').notNull().unique(),
+  registeredAt: integer('registered_at', { mode: 'timestamp' }).notNull().default(0),
+  lastSeenAt: integer('last_seen_at', { mode: 'timestamp' }).notNull().default(0),
+  referralCode: text('referral_code'),                      // unique via uq_users_referral_code (ALTER TABLE safe)
   referredById: integer('referred_by_id'),                  // logical ref -> users.id
   referralCount: integer('referral_count').notNull().default(0),
   refBalance: integer('ref_balance').notNull().default(0),          // Toman commission balance
@@ -57,7 +57,7 @@ export const users = table('users', {
   birthDay: integer('birth_day'),                           // 1-31
   birthCalendar: text('birth_calendar'),                    // jalali | gregorian
   birthdayRewarded: boolean('birthday_rewarded').notNull().default(false),
-  anonLinkCode: text('anon_link_code').unique(),
+  anonLinkCode: text('anon_link_code'),                     // unique via uq_users_anon_link_code (ALTER TABLE safe)
   lastInviteAt: integer('last_invite_at', { mode: 'timestamp' }),
   pendingFriendInvite: text('pending_friend_invite'),
   botBlocked: boolean('bot_blocked').notNull().default(false),
@@ -66,7 +66,9 @@ export const users = table('users', {
   anonNotify: boolean('anon_notify').notNull().default(true),
   showGiftCoins: boolean('show_gift_coins').notNull().default(false),
 }, (t) => ({
-  balanceCheck: check('ck_user_nonnegative_balance', sql`${t.coinBalance} >= 0`),
+  publicIdUq: uniqueIndex('uq_users_public_id').on(t.publicId),
+  referralCodeUq: uniqueIndex('uq_users_referral_code').on(t.referralCode),
+  anonLinkCodeUq: uniqueIndex('uq_users_anon_link_code').on(t.anonLinkCode),
   statusSeenIdx: index('ix_users_status_seen').on(t.status, t.lastSeenAt),
   usernameIdx: index('ix_users_username').on(sql`lower(${t.username})`),
   referredByIdx: index('ix_users_referred_by').on(t.referredById),
@@ -77,8 +79,8 @@ export const users = table('users', {
 export const queueEntries = table('queue_entries', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   userId: integer('user_id').notNull().unique(),
-  ageGroup: text('age_group').notNull(),                    // 13-17 | 18-60
-  gender: text('gender').notNull(),                         // male | female
+  ageGroup: text('age_group').notNull().default('18-60'),   // 13-17 | 18-60
+  gender: text('gender'),                                   // male | female
   genderFilter: text('gender_filter').notNull().default('everyone'), // everyone | male | female
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   notifiedAt: integer('notified_at', { mode: 'timestamp' }),
@@ -89,14 +91,14 @@ export const queueEntries = table('queue_entries', {
 export const chats = table('chats', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   kind: text('kind').notNull().default('anon'),             // anon | friend
-  userAId: integer('user_a_id').notNull(),
-  userBId: integer('user_b_id').notNull(),
+  userAId: integer('user_a_id').notNull().default(0),
+  userBId: integer('user_b_id').notNull().default(0),
   status: text('status').notNull().default('active'),       // active | ended
   startedAt: integer('started_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   endedAt: integer('ended_at', { mode: 'timestamp' }),
   endedById: integer('ended_by_id'),
   endReason: text('end_reason'),
-  lastMessageAt: integer('last_message_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  lastMessageAt: integer('last_message_at', { mode: 'timestamp' }).notNull().default(0),
   messageCount: integer('message_count').notNull().default(0),
   cardMsgA: integer('card_msg_a'),
   cardMsgB: integer('card_msg_b'),
@@ -115,15 +117,15 @@ export const chatMessages = table('chat_messages', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: integer('chat_id').notNull(),
   senderId: integer('sender_id').notNull(),
-  recipientId: integer('recipient_id').notNull(),
+  recipientId: integer('recipient_id').notNull().default(0),
   msgType: text('msg_type').notNull().default('text'),
   textContent: text('text_content'),
   mediaFileId: text('media_file_id'),
-  srcMsgId: integer('src_msg_id'),
+  srcMsgId: integer('src_msg_id').notNull().default(0),
   dstMsgId: integer('dst_msg_id'),
   filtered: boolean('filtered').notNull().default(false),
   filterReason: text('filter_reason'),
-  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(0),
 }, (t) => ({
   chatCreatedIdx: index('ix_chat_msgs_chat_created').on(t.chatId, t.createdAt),
   senderIdx: index('ix_chat_msgs_sender').on(t.senderId, t.createdAt),
