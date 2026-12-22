@@ -1,0 +1,48 @@
+name: Deploy to Telegram Serverless
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: tgcloud-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify TGCLOUD_TOKEN secret is set
+        run: |
+          if [ -z "$TGCLOUD_TOKEN" ]; then
+            echo "::error::TGCLOUD_TOKEN secret is not set. Run 'npx tgcloud login' locally and save the token from .tgcloud/credentials as the TGCLOUD_TOKEN repository secret."
+            exit 1
+          fi
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+
+      # Fresh CI runners don't have the local .tgcloud/ snapshot.
+      # --force treats main as the single source of truth for modules, schedules & webapp/.
+      - name: Deploy modules, schedules & Mini App
+        run: npx tgcloud push --force --no-pager
+
+      # Safe-only schema migrations (skips warning and manual changes).
+      # Apply warning/manual changes intentionally with `npx tgcloud migrate --dry-run` / `--yes`.
+      - name: Apply safe DB migrations
+        run: npx tgcloud migrate --safe --no-pager
+
+      - name: Verify webhook & schedules
+        run: |
+          npx tgcloud webhook --no-pager
+          npx tgcloud tasks --no-pager

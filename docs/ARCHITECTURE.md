@@ -37,9 +37,16 @@ Every endpoint validates `ctx.initData.user.id` via `requireEndpointAdmin(ctx, p
 
 ## 5. Deployment Checklist
 
+### Manual deploy
 1. Authenticate CLI: `npx tgcloud login`
 2. Verify diff: `npm run diff`
 3. Deploy code & static Mini App: `npm run deploy`
 4. Apply schema migrations: `npm run migrate:safe` (or `npx tgcloud migrate --yes` for intentional changes)
 5. Bootstrap `kv`: set `config:owner_ids` (and optionally `config:webapp_url`)
 6. Send `/start` and `/admin` from the owner Telegram account to confirm setup, commands, and Mini App button.
+
+### Automatic deploy (GitHub Actions)
+`.github/workflows/deploy.yml` runs on every push to `main` (and manual `workflow_dispatch`):
+1. Run `npx tgcloud login` locally once and copy the `app<id>:<secret>` token from `.tgcloud/credentials`.
+2. Save it as the repository secret **`TGCLOUD_TOKEN`** (**Settings → Secrets and variables → Actions**).
+3. On merge/push to `main`, CI runs `npm run check`, `npm test`, `npx tgcloud push --force --no-pager`, `npx tgcloud migrate --safe --no-pager`, and checks `webhook` / `tasks`.
