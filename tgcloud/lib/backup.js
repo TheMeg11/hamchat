@@ -81,7 +81,7 @@ export function getBackupTable(name) {
   return schema[name];
 }
 
-function bytesToBase64(bytes) {
+export function bytesToBase64(bytes) {
   let out = '';
   for (let i = 0; i < bytes.length; i += 3) {
     const a = bytes[i];
@@ -95,7 +95,7 @@ function bytesToBase64(bytes) {
   return out;
 }
 
-function base64ToBytes(value) {
+export function base64ToBytes(value) {
   const text = String(value ?? '');
   if (!text || text.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) throw new Error('INVALID_BASE64');
   const out = [];

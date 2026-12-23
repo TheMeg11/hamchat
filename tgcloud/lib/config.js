@@ -128,7 +128,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
   senior_admin: [
     'dashboard.view', 'users.view', 'users.edit', 'users.ban', 'users.coins',
     'chats.view_reported', 'reports.view', 'reports.resolve', 'moderation.manage',
-    'bans.manage', 'economy.view', 'store.manage', 'payments.view', 'payments.refund',
+    'bans.manage', 'economy.view', 'store.manage', 'payments.view',
     'referrals.view', 'withdrawals.manage', 'daily_rewards.manage', 'media.configure',
     'broadcast.send', 'support.view', 'support.reply', 'audit.view', 'backups.view',
     'backups.create', 'monitoring.view',
@@ -142,6 +142,37 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'dashboard.view', 'users.view', 'support.view', 'support.reply',
     'reports.view', 'payments.view',
   ],
+};
+
+// Never grantable to a limited role: Stars refunds, private conversations, and
+// admin management belong to the owner. getRolePermissions() strips these even
+// when an older role_permissions row still contains them.
+export const OWNER_ONLY_PERMISSIONS = ['payments.refund', 'chats.view_all', 'admins.manage'];
+
+// Permissions the owner can assign to a role from the Mini App.
+export const ASSIGNABLE_PERMISSIONS = [
+  'dashboard.view', 'economy.view', 'monitoring.view', 'audit.view',
+  'users.view', 'users.edit', 'users.ban', 'users.coins',
+  'reports.view', 'reports.resolve', 'chats.view_reported', 'moderation.manage',
+  'support.view', 'support.reply',
+  'broadcast.send',
+  'payments.view', 'withdrawals.manage', 'store.manage', 'economy.configure',
+  'matching.configure', 'media.configure', 'settings.manage',
+  'backups.view', 'backups.create', 'monitoring.manage',
+];
+
+export const ADMIN_ROLES = ['senior_admin', 'moderator', 'support'];
+
+export const SETTINGS_PERMISSIONS = {
+  economy: 'economy.configure',
+  growth: 'settings.manage',
+  matching: 'matching.configure',
+  moderation: 'moderation.manage',
+  app: 'settings.manage',
+  privacy: 'settings.manage',
+  backup: 'backups.create',
+  store: 'store.manage',
+  monetization: 'store.manage',
 };
 
 export const MEDIA_KEYS = [
@@ -212,6 +243,21 @@ export function validateSettingsSection(key, value) {
     assertNonNegativeInt(value.maxFriends, 'growth.maxFriends', { min: 1 });
   }
   if (key === 'backup') assertNonNegativeInt(value.retentionDays, 'backup.retentionDays', { min: 1 });
+  if (key === 'moderation') {
+    for (const field of ['autoBanWindowHours', 'autoBanDurationHours', 'reportDailyLimit', 'reportFalseLimit', 'reportSuspendDays']) {
+      assertNonNegativeInt(value[field], `moderation.${field}`, { min: 1 });
+    }
+    assertNonNegativeInt(value.autoBanReportThreshold, 'moderation.autoBanReportThreshold', { min: 2 });
+    for (const field of ['reportMinChatSeconds', 'reportMinPartnerMessages', 'autoBanMinReporterAgeHours', 'autoBanMinReporterChats']) {
+      assertNonNegativeInt(value[field], `moderation.${field}`);
+    }
+    if (!Array.isArray(value.profanityEscalationHours) || !value.profanityEscalationHours.length || value.profanityEscalationHours.length > 10) {
+      throw new Error('INVALID_CONFIG:moderation.profanityEscalationHours');
+    }
+    for (const hours of value.profanityEscalationHours) assertNonNegativeInt(hours, 'moderation.profanityEscalationHours');
+  }
+  if (key === 'privacy') assertNonNegativeInt(value.chatRetentionDays, 'privacy.chatRetentionDays', { min: 7, max: 3650 });
+  if (key === 'app') assertNonNegativeInt(value.maxMessageLength, 'app.maxMessageLength', { min: 100, max: 4096 });
   if (key === 'app' && value.defaultLanguage && !['fa', 'en', 'ru'].includes(value.defaultLanguage)) {
     throw new Error('INVALID_CONFIG:app.defaultLanguage');
   }

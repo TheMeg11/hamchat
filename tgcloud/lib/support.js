@@ -4,7 +4,7 @@ import { db } from 'sdk';
 import { eq, and, desc, asc } from 'sdk/db';
 import { botAdmins, supportMessages, supportTickets, users } from '../schema.js';
 import { getOwnerIds } from './config.js';
-import { hasPermission, logAudit } from './adminCore.js';
+import { getAdminRole, hasPermission, logAudit } from './adminCore.js';
 import { allowAction } from './rateGate.js';
 import { sendText } from './outbox.js';
 import { btn, inline } from './keyboards.js';
@@ -46,6 +46,7 @@ async function notifySupportAdmins(ticket) {
     .where(eq(botAdmins.active, true)).limit(10).all();
   const recipients = [...new Set([...owners, ...admins.map((a) => Number(a.tgId))].filter((id) => Number.isSafeInteger(id) && id > 0))].slice(0, 10);
   for (const tgId of recipients) {
+    if (!(await hasPermission(tgId, 'support.view'))) continue;
     await sendText(tgId, `🆘 Support ticket #${ticket.id} (${ticket.kind})\nUser internal ID: ${ticket.userId}\nStatus: ${ticket.status}`, {
       reply_markup: inline([[btn(`Open ticket #${ticket.id}`, `adm:ticket:${ticket.id}`)]]),
     }).catch(() => {});
@@ -143,7 +144,7 @@ export async function resolveSupportTicket(ticketId, adminTgId, resolution, next
   if (user && !user.botBlocked) {
     await sendText(user.tgId, tr(user.language, 'support_resolution_sent', { id: ticket.id, status: nextStatus, resolution: cleanResolution })).catch(() => {});
   }
-  await logAudit(adminTgId, 'support', 'support.resolved', 'support_ticket', String(ticket.id), { status: nextStatus });
+  await logAudit(adminTgId, await getAdminRole(adminTgId), 'support.resolved', 'support_ticket', String(ticket.id), { status: nextStatus });
   return { ok: true, ticket: updated };
 }
 

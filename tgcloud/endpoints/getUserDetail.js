@@ -1,44 +1,56 @@
-import { db, EndpointError } from 'sdk';
-import { eq, desc } from 'sdk/db';
+import { db } from 'sdk';
+import { eq, and, desc } from 'sdk/db';
 import {
-  users,
-  memberProfiles,
-  coinTransactions,
-  bans,
-  reports,
-  adminNotes,
-  adminTags,
-  payments,
+  memberProfiles, coinTransactions, bans, reports, adminNotes, adminTags,
+  payments, refWalletTxns, userPins, violationLogs, withdrawalRequests,
 } from '../schema.js';
-import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { requireEndpointAdmin, getAdminRole, can } from '../lib/adminCore.js';
+import { loadTarget, userBriefs } from '../lib/adminOps.js';
 
 export default async function (input, ctx) {
-  await requireEndpointAdmin(ctx, 'users.view');
-  const userId = Number(input?.userId);
-  if (!Number.isSafeInteger(userId) || userId <= 0) {
-    throw new EndpointError('Valid userId required', { code: 'INVALID_USER_ID' });
-  }
-  const user = await db.select().from(users).where(eq(users.id, userId)).get();
-  if (!user) throw new EndpointError('User not found', { code: 'NOT_FOUND' });
+  const admin = await requireEndpointAdmin(ctx, 'users.view');
+  const user = await loadTarget(input?.userId);
+  const userId = user.id;
+  const seesCoins = can(admin, 'economy.view') || can(admin, 'users.coins');
+  const seesPayments = can(admin, 'payments.view');
+  const seesReports = can(admin, 'reports.view');
+  const seesModeration = can(admin, 'moderation.manage');
+  const byUser = (table, limit) => db.select().from(table).where(eq(table.userId, userId)).orderBy(desc(table.createdAt)).limit(limit).all();
 
-  const [profile, txns, userBans, userReports, notes, tags, userPayments] = await Promise.all([
+  const [profile, txns, userBans, received, sent, notes, tags, userPayments, wallet, withdrawals, violations, pin, adminRole, activeChat] = await Promise.all([
     db.select().from(memberProfiles).where(eq(memberProfiles.userId, userId)).get(),
-    db.select().from(coinTransactions).where(eq(coinTransactions.userId, userId)).orderBy(desc(coinTransactions.createdAt)).limit(30).all(),
-    db.select().from(bans).where(eq(bans.userId, userId)).orderBy(desc(bans.createdAt)).limit(10).all(),
-    db.select().from(reports).where(eq(reports.reportedId, userId)).orderBy(desc(reports.createdAt)).limit(15).all(),
-    db.select().from(adminNotes).where(eq(adminNotes.userId, userId)).orderBy(desc(adminNotes.createdAt)).limit(20).all(),
+    seesCoins ? byUser(coinTransactions, 40) : [],
+    byUser(bans, 10),
+    seesReports ? db.select().from(reports).where(eq(reports.reportedId, userId)).orderBy(desc(reports.createdAt)).limit(15).all() : [],
+    seesReports ? db.select().from(reports).where(eq(reports.reporterId, userId)).orderBy(desc(reports.createdAt)).limit(15).all() : [],
+    byUser(adminNotes, 20),
     db.select().from(adminTags).where(eq(adminTags.userId, userId)).all(),
-    db.select().from(payments).where(eq(payments.userId, userId)).orderBy(desc(payments.createdAt)).limit(20).all(),
+    seesPayments ? byUser(payments, 20) : [],
+    seesCoins ? byUser(refWalletTxns, 20) : [],
+    can(admin, 'withdrawals.manage') ? byUser(withdrawalRequests, 10) : [],
+    seesModeration ? byUser(violationLogs, 15) : [],
+    db.select({ id: userPins.id }).from(userPins).where(and(eq(userPins.userId, userId), eq(userPins.adminTgId, admin.tgId))).get(),
+    getAdminRole(user.tgId),
+    db.get("SELECT id FROM chats WHERE status = 'active' AND (user_a_id = :uid OR user_b_id = :uid) LIMIT 1", { ':uid': userId }),
   ]);
+  const referrer = user.referredById ? (await userBriefs([user.referredById]))[user.referredById] ?? null : null;
 
   // Never expose internal state blobs unnecessarily
   const { state: _state, ...safeUser } = user;
   return {
     user: safeUser,
     profile: profile ?? null,
+    adminRole,
+    pinned: Boolean(pin),
+    referrer,
+    activeChatId: activeChat?.id ?? null,
     coinTransactions: txns,
+    walletTransactions: wallet,
     bans: userBans,
-    reportsReceived: userReports,
+    reportsReceived: received,
+    reportsSent: sent,
+    violations,
+    withdrawals: withdrawals.map(({ destFull: _hidden, ...w }) => w),
     notes,
     tags: tags.map((t) => t.tag),
     payments: userPayments,

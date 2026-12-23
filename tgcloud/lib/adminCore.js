@@ -16,7 +16,7 @@ import {
   broadcastCampaigns,
   withdrawalRequests,
 } from '../schema.js';
-import { ROLE_DEFAULT_PERMISSIONS, getOwnerIds } from './config.js';
+import { ROLE_DEFAULT_PERMISSIONS, OWNER_ONLY_PERMISSIONS, getOwnerIds } from './config.js';
 import { addSeconds, nowDate } from './text.js';
 
 export async function getAdminRole(tgId) {
@@ -33,8 +33,8 @@ export async function getRolePermissions(role) {
   if (!role) return [];
   if (role === 'owner') return ['*'];
   const row = await db.select().from(rolePermissions).where(eq(rolePermissions.role, role)).get();
-  if (Array.isArray(row?.permissions)) return row.permissions;
-  return ROLE_DEFAULT_PERMISSIONS[role] ?? [];
+  const permissions = Array.isArray(row?.permissions) ? row.permissions : (ROLE_DEFAULT_PERMISSIONS[role] ?? []);
+  return permissions.filter((p) => p !== '*' && !OWNER_ONLY_PERMISSIONS.includes(p));
 }
 
 export async function hasPermission(tgId, permission) {
@@ -59,6 +59,31 @@ export async function requireEndpointAdmin(ctx, permission = 'dashboard.view') {
     throw new EndpointError('Missing required permission', { code: 'FORBIDDEN', permission });
   }
   return { tgId: Number(tgUser.id), role, permissions: perms, user: tgUser };
+}
+
+// Owner-only operations: private conversations, Stars refunds, admin management.
+export async function requireOwner(ctx) {
+  const admin = await requireEndpointAdmin(ctx, 'dashboard.view');
+  if (admin.role !== 'owner') throw new EndpointError('Owner access required', { code: 'OWNER_ONLY' });
+  return admin;
+}
+
+export function can(admin, permission) {
+  return admin.permissions.includes('*') || admin.permissions.includes(permission);
+}
+
+// Fail-closed variant: throws when the record cannot be written, so nothing
+// that must be traceable (private chats) is ever disclosed without a trace.
+export async function logAuditStrict(actorTgId, actorRole, action, targetType = null, targetId = null, detail = null) {
+  await db.insert(auditLogs).values({
+    actorTgId: Number(actorTgId),
+    actorRole,
+    action,
+    targetType,
+    targetId: targetId != null ? String(targetId) : null,
+    detail,
+    createdAt: nowDate(),
+  }).run();
 }
 
 export async function logAudit(actorTgId, actorRole, action, targetType = null, targetId = null, detail = null) {
@@ -108,7 +133,7 @@ export async function getDashboardStats() {
   ] = await Promise.all([
     db.$count(users),
     db.$count(users, eq(users.status, 'banned')),
-    db.$count(queueEntries),
+    db.$count(queueEntries, sql`${queueEntries.status} IN ('waiting', 'matching')`),
     db.$count(chats, eq(chats.status, 'active')),
     db.$count(reports, eq(reports.status, 'pending')),
     db.$count(withdrawalRequests, eq(withdrawalRequests.status, 'pending')),
@@ -171,6 +196,27 @@ export async function getDashboardStats() {
     broadcasts: {
       running: activeBroadcasts,
     },
+  };
+}
+
+// Fourteen UTC days ending today, zero-filled for charting.
+export async function getDashboardTrends(days = 14) {
+  const today = Math.floor(Date.now() / 86400000);
+  const from = (today - days + 1) * 86400;
+  const [regs, starts, stars] = await Promise.all([
+    db.all(sql`SELECT CAST(registered_at / 86400 AS INTEGER) AS d, COUNT(*) AS v FROM users WHERE registered_at >= ${from} GROUP BY d`),
+    db.all(sql`SELECT CAST(started_at / 86400 AS INTEGER) AS d, COUNT(*) AS v FROM chats WHERE started_at >= ${from} GROUP BY d`),
+    db.all(sql`SELECT CAST(created_at / 86400 AS INTEGER) AS d, COALESCE(SUM(amount), 0) AS v FROM payments WHERE status = 'succeeded' AND created_at >= ${from} GROUP BY d`),
+  ]);
+  const series = (rows) => {
+    const map = new Map(rows.map((r) => [Number(r.d), Number(r.v ?? 0)]));
+    return Array.from({ length: days }, (_, i) => map.get(today - days + 1 + i) ?? 0);
+  };
+  return {
+    days: Array.from({ length: days }, (_, i) => (today - days + 1 + i) * 86400),
+    registrations: series(regs),
+    chats: series(starts),
+    stars: series(stars),
   };
 }
 

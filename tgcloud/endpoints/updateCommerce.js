@@ -3,16 +3,23 @@ import { eq } from 'sdk/db';
 import { storePackages, promoCodes } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
 import { normalizePromoCode, clampInt } from '../lib/validators.js';
+import { toDate } from '../lib/text.js';
+
+// Prices must be exact: reject out-of-range input instead of clamping it.
+function strictInt(value, min, max) {
+  const n = typeof value === 'string' && !value.trim() ? NaN : Number(value);
+  return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
+}
 
 export default async function (input, ctx) {
   const admin = await requireEndpointAdmin(ctx, 'store.manage');
   const action = String(input?.action ?? '');
 
   if (action === 'upsert_package') {
-    const id = String(input?.id ?? '').trim().slice(0, 32);
-    const coins = clampInt(input?.coins, 1, 100000, 0);
-    const starsPrice = clampInt(input?.starsPrice, 1, 100000, 0);
-    if (!id || !coins || !starsPrice) {
+    const id = String(input?.id ?? '').trim();
+    const coins = strictInt(input?.coins, 1, 100000);
+    const starsPrice = strictInt(input?.starsPrice, 1, 100000);
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(id) || !coins || !starsPrice) {
       throw new EndpointError('Valid id, coins and starsPrice required', { code: 'INVALID_PACKAGE' });
     }
     const row = {
@@ -33,18 +40,21 @@ export default async function (input, ctx) {
 
   if (action === 'create_promo') {
     const code = normalizePromoCode(input?.code ?? '');
-    const value = clampInt(input?.value, 1, 90, 10);
-    const maxUses = clampInt(input?.maxUses, 1, 100000, 100);
-    if (!code) throw new EndpointError('Valid promo code required', { code: 'INVALID_PROMO' });
+    const value = strictInt(input?.value, 1, 90);
+    const maxUses = strictInt(input?.maxUses ?? 100, 1, 100000);
+    const expiresAt = input?.expiresAt ? toDate(input.expiresAt) : null;
+    if (!code || !value || !maxUses || (input?.expiresAt && !(expiresAt?.getTime() > Date.now()))) throw new EndpointError('Valid promo code, percentage, usage limit and future expiry required', { code: 'INVALID_PROMO' });
     const row = {
       code,
       kind: 'discount_pct',
       value,
       maxUses,
       skuFilter: input?.skuFilter ? String(input.skuFilter).slice(0, 32) : null,
+      expiresAt,
       active: true,
     };
-    await db.insert(promoCodes).values(row).onConflictDoNothing({ target: promoCodes.code }).run();
+    const created = await db.insert(promoCodes).values(row).onConflictDoNothing({ target: promoCodes.code }).returning({ code: promoCodes.code });
+    if (!created.length) throw new EndpointError('Promo code already exists', { code: 'PROMO_EXISTS' });
     await logAudit(admin.tgId, admin.role, 'store.promo_created', 'promo', code, row);
     return { ok: true, promo: row };
   }
@@ -52,7 +62,8 @@ export default async function (input, ctx) {
   if (action === 'toggle_promo') {
     const code = normalizePromoCode(input?.code ?? '');
     const active = Boolean(input?.active);
-    await db.update(promoCodes).set({ active }).where(eq(promoCodes.code, code)).run();
+    const updated = await db.update(promoCodes).set({ active }).where(eq(promoCodes.code, code)).returning({ code: promoCodes.code });
+    if (!updated.length) throw new EndpointError('Promo code not found', { code: 'NOT_FOUND' });
     await logAudit(admin.tgId, admin.role, 'store.promo_toggled', 'promo', code, { active });
     return { ok: true, code, active };
   }

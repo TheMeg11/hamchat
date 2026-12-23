@@ -2,9 +2,10 @@
 // and promotion of queued/running broadcasts. No in-memory timers are used.
 import { db, tasks } from 'sdk';
 import { eq, and, sql } from 'sdk/db';
-import { bans, users, broadcastCampaigns, gameInvites, reconnectRequests } from '../schema.js';
+import { bans, broadcastCampaigns, gameInvites, reconnectRequests } from '../schema.js';
 import { runMatchCycle, enforceSearchTimeouts } from '../lib/matching.js';
 import { enforceIdleChats } from '../lib/chat.js';
+import { expireBan } from '../lib/users.js';
 import { nowDate } from '../lib/text.js';
 import { withTaskObservability, recoverStaleTaskRuns } from '../lib/taskObservability.js';
 
@@ -14,8 +15,7 @@ async function tick() {
     .where(and(eq(bans.active, true), sql`${bans.expiresAt} IS NOT NULL AND ${bans.expiresAt} <= ${nowSec}`))
     .limit(20).all();
   for (const ban of expiredBans) {
-    await db.update(bans).set({ active: false, revokedAt: nowDate() }).where(eq(bans.id, ban.id)).run();
-    await db.update(users).set({ status: 'active' }).where(eq(users.id, ban.userId)).run();
+    await expireBan(ban);
   }
   await db.update(gameInvites).set({ status: 'expired' })
     .where(and(eq(gameInvites.status, 'open'), sql`${gameInvites.expiresAt} <= ${nowSec}`)).run();

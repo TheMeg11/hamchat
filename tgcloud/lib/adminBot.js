@@ -3,13 +3,11 @@
 // - Armed `adm_*` input steps run FIRST (never swallowed by reply keyboard or chat relay).
 // - Any error in an admin step/button is caught, logged as AdminNotification, and answered cleanly.
 import { db, tasks } from 'sdk';
-import { eq, desc, sql } from 'sdk/db';
+import { eq, desc } from 'sdk/db';
 import {
-  users,
   reports,
   broadcastCampaigns,
   adminNotifications,
-  bans,
 } from '../schema.js';
 import { AUDIENCE_LABELS, getWebAppUrl } from './config.js';
 import {
@@ -19,7 +17,8 @@ import {
   countBroadcastAudience,
   logAudit,
 } from './adminCore.js';
-import { resolveUser, setState } from './users.js';
+import { resolveUser, getUserById, setState } from './users.js';
+import { banUser, unbanUser } from './adminOps.js';
 import { creditCoins, debitCoins } from './economy.js';
 import { decideReport, reasonLabel } from './reportFlow.js';
 import { extractMedia } from './chat.js';
@@ -28,7 +27,7 @@ import { runLogicalBackup } from './backup.js';
 import { sendText } from './outbox.js';
 import { handleSupportAdminText } from './support.js';
 import { inline, btn, webAppBtn } from './keyboards.js';
-import { escapeHtml, formatInt, parseIntStrict, nowDate } from './text.js';
+import { escapeHtml, formatInt, parseIntStrict } from './text.js';
 
 export async function showAdminHome(adminUser) {
   const role = await getAdminRole(adminUser.tgId);
@@ -85,6 +84,10 @@ export async function handleAdminCallback(adminUser, data) {
       return true;
     }
     if (data === 'adm:search') {
+      if (!(await hasPermission(adminUser.tgId, 'users.view'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی مشاهده کاربران ندارید.');
+        return true;
+      }
       await setState(adminUser.id, { step: 'adm_search_user' });
       await sendText(adminUser.tgId, '🔎 آیدی عددی، @username یا شناسه عمومی (مثلاً U1A2B3C4) کاربر را بفرستید (یا /cancel):');
       return true;
@@ -150,6 +153,10 @@ export async function handleAdminCallback(adminUser, data) {
       return true;
     }
     if (data.startsWith('adm:bc_aud:')) {
+      if (!(await hasPermission(adminUser.tgId, 'broadcast.send'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی پخش همگانی ندارید.');
+        return true;
+      }
       const audience = data.slice('adm:bc_aud:'.length);
       if (!(audience in AUDIENCE_LABELS)) {
         await sendText(adminUser.tgId, '⚠️ مخاطب نامعتبر است.');
@@ -166,6 +173,10 @@ export async function handleAdminCallback(adminUser, data) {
       return true;
     }
     if (data === 'adm:bc_confirm_copy' || data === 'adm:bc_confirm_fwd') {
+      if (!(await hasPermission(adminUser.tgId, 'broadcast.send'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی پخش همگانی ندارید.');
+        return true;
+      }
       const st = adminUser.state;
       if (st?.step !== 'adm_bc_confirm') {
         await sendText(adminUser.tgId, '⚠️ پیش‌نویس پخش منقضی شده است.');
@@ -216,30 +227,34 @@ export async function handleAdminCallback(adminUser, data) {
     }
     if (data.startsWith('adm:ban:')) {
       const uid = Number(data.slice('adm:ban:'.length));
-      await db.insert(bans).values({
-        userId: uid,
-        reason: `Banned by admin ${adminUser.tgId}`,
-        createdById: adminUser.tgId,
-        active: true,
-      }).run();
-      await db.update(users)
-        .set({ status: 'banned', banCount: sql`${users.banCount} + 1` })
-        .where(eq(users.id, uid))
-        .run();
-      await logAudit(adminUser.tgId, role, 'users.banned', 'user', String(uid));
-      await sendText(adminUser.tgId, `🚫 کاربر #${uid} مسدود شد.`);
+      if (!(await hasPermission(adminUser.tgId, 'users.ban'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی مسدودسازی کاربر ندارید.');
+        return true;
+      }
+      const target = await getUserById(uid);
+      const res = target
+        ? await banUser({ tgId: adminUser.tgId, role }, target, { hours: 0, reason: 'تصمیم مدیریت' })
+        : { ok: false, reason: 'NOT_FOUND' };
+      await sendText(adminUser.tgId, res.ok ? `🚫 کاربر #${uid} مسدود شد.` : `⚠️ خطا: ${res.reason}`);
       return true;
     }
     if (data.startsWith('adm:unban:')) {
       const uid = Number(data.slice('adm:unban:'.length));
-      await db.update(bans).set({ active: false, revokedAt: nowDate() }).where(eq(bans.userId, uid)).run();
-      await db.update(users).set({ status: 'active' }).where(eq(users.id, uid)).run();
-      await logAudit(adminUser.tgId, role, 'users.unbanned', 'user', String(uid));
-      await sendText(adminUser.tgId, `✅ کاربر #${uid} رفع مسدودیت شد.`);
+      if (!(await hasPermission(adminUser.tgId, 'users.ban'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی رفع مسدودیت ندارید.');
+        return true;
+      }
+      const target = await getUserById(uid);
+      const res = target ? await unbanUser({ tgId: adminUser.tgId, role }, target) : { ok: false, reason: 'NOT_FOUND' };
+      await sendText(adminUser.tgId, res.ok ? `✅ کاربر #${uid} رفع مسدودیت شد.` : `⚠️ خطا: ${res.reason}`);
       return true;
     }
     if (data.startsWith('adm:coins:')) {
       const uid = Number(data.slice('adm:coins:'.length));
+      if (!(await hasPermission(adminUser.tgId, 'users.coins'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی تغییر سکه ندارید.');
+        return true;
+      }
       await setState(adminUser.id, { step: 'adm_adjust_coins', targetUserId: uid });
       await sendText(adminUser.tgId, '🪙 مقدار تغییر سکه را بفرستید (مثلاً +50 یا -20):');
       return true;
@@ -279,6 +294,11 @@ export async function handleAdminTextStep(adminUser, msg) {
   try {
     if (st.step === 'adm_support_resolution') return await handleSupportAdminText(adminUser, msg);
 
+    if (st.step === 'adm_search_user' && !(await hasPermission(adminUser.tgId, 'users.view'))) {
+      await setState(adminUser.id, null);
+      await sendText(adminUser.tgId, '⛔ دسترسی مشاهده کاربران ندارید.');
+      return true;
+    }
     if (st.step === 'adm_search_user') {
       const target = await resolveUser(msg.text ?? '');
       await setState(adminUser.id, null);
@@ -291,24 +311,28 @@ export async function handleAdminTextStep(adminUser, msg) {
         `TG ID: <code>${target.tgId}</code> ${target.username ? '(@' + escapeHtml(target.username) + ')' : ''}\n` +
         `وضعیت: <b>${target.status}</b> | سن: ${target.age} | سکه: <b>${formatInt(target.coinBalance)}</b>\n` +
         `چت‌ها: ${target.totalChats} | پیام‌ها: ${target.totalMessages} | گزارش‌ها: ${target.reportsReceived}`;
-      const rows = [
-        [
-          target.status === 'banned'
-            ? btn('✅ رفع مسدودیت', `adm:unban:${target.id}`)
-            : btn('🚫 مسدودسازی', `adm:ban:${target.id}`),
-          btn('🪙 تغییر سکه', `adm:coins:${target.id}`),
-        ],
-      ];
+      const actions = [];
+      if (await hasPermission(adminUser.tgId, 'users.ban')) {
+        actions.push(target.status === 'banned'
+          ? btn('✅ رفع مسدودیت', `adm:unban:${target.id}`)
+          : btn('🚫 مسدودسازی', `adm:ban:${target.id}`));
+      }
+      if (await hasPermission(adminUser.tgId, 'users.coins')) actions.push(btn('🪙 تغییر سکه', `adm:coins:${target.id}`));
+      const rows = actions.length ? [actions] : [];
       if (role === 'owner') {
         rows.push([btn('📥 دریافت پیام‌ها', `adm:export:${target.id}`)]);
       }
-      await sendText(adminUser.tgId, text, { parse_mode: 'HTML', reply_markup: inline(rows) });
+      await sendText(adminUser.tgId, text, { parse_mode: 'HTML', ...(rows.length ? { reply_markup: inline(rows) } : {}) });
       return true;
     }
 
     if (st.step === 'adm_adjust_coins') {
       const delta = parseIntStrict(msg.text ?? '');
       await setState(adminUser.id, null);
+      if (!(await hasPermission(adminUser.tgId, 'users.coins'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی تغییر سکه ندارید.');
+        return true;
+      }
       if (delta === null || delta === 0 || Math.abs(delta) > 1000000) {
         await sendText(adminUser.tgId, '⚠️ عدد نامعتبر است. مثلاً +50 یا -20.');
         return true;

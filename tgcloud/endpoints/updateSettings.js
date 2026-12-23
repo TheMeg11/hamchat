@@ -2,46 +2,58 @@ import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { mediaTypes } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
-import { DEFAULT_SETTINGS, setSetting, invalidateMediaRules } from '../lib/config.js';
-import { validateGiftPrices } from '../lib/commerce.js';
+import { DEFAULT_SETTINGS, MEDIA_KEYS, SETTINGS_PERMISSIONS, getSetting, setSetting, invalidateMediaRules } from '../lib/config.js';
+import { SHOP_PRODUCTS, validateGiftPrices } from '../lib/commerce.js';
 
 export default async function (input, ctx) {
   if (input?.mediaType) {
     const admin = await requireEndpointAdmin(ctx, 'media.configure');
     const key = String(input.mediaType.key ?? '');
-    const enabled = Boolean(input.mediaType.enabled);
-    await db.update(mediaTypes).set({ enabled }).where(eq(mediaTypes.key, key)).run();
+    if (!MEDIA_KEYS.includes(key)) throw new EndpointError('Unknown media type', { code: 'INVALID_MEDIA_TYPE' });
+    const changes = {};
+    if (input.mediaType.enabled !== undefined) changes.enabled = Boolean(input.mediaType.enabled);
+    if (input.mediaType.maxBytes !== undefined) {
+      const maxBytes = Number(input.mediaType.maxBytes);
+      if (!Number.isSafeInteger(maxBytes) || maxBytes < 1024 || maxBytes > 50 * 1024 * 1024) {
+        throw new EndpointError('maxBytes must be between 1 KiB and 50 MiB', { code: 'INVALID_MAX_BYTES' });
+      }
+      changes.maxBytes = maxBytes;
+    }
+    if (!Object.keys(changes).length) throw new EndpointError('Nothing to update', { code: 'INVALID_SETTINGS' });
+    await db.update(mediaTypes).set(changes).where(eq(mediaTypes.key, key)).run();
     await invalidateMediaRules();
-    await logAudit(admin.tgId, admin.role, 'media.updated', 'media_type', key, { enabled });
-    return { ok: true, key, enabled };
+    await logAudit(admin.tgId, admin.role, 'media.updated', 'media_type', key, changes);
+    return { ok: true, key, ...changes };
   }
 
   const section = String(input?.section ?? '');
   const value = input?.value;
-  if (!(section in DEFAULT_SETTINGS) || !value || typeof value !== 'object') {
+  if (!Object.hasOwn(DEFAULT_SETTINGS, section) || !value || typeof value !== 'object' || Array.isArray(value)) {
+    await requireEndpointAdmin(ctx, 'dashboard.view');
     throw new EndpointError('Invalid settings section or value', { code: 'INVALID_SETTINGS' });
   }
 
-  const permMap = {
-    economy: 'economy.configure',
-    moderation: 'moderation.manage',
-    matching: 'matching.configure',
-    monetization: 'store.manage',
-    store: 'store.manage',
-    backup: 'backups.create',
-  };
-  const admin = await requireEndpointAdmin(ctx, permMap[section] ?? 'settings.manage');
+  const admin = await requireEndpointAdmin(ctx, SETTINGS_PERMISSIONS[section]);
 
-  if (section === 'monetization') {
-    try {
-      const merged = { ...DEFAULT_SETTINGS.monetization, ...value };
-      validateGiftPrices(merged);
-    } catch (e) {
-      throw new EndpointError(e.message, { code: e.message });
-    }
+  // Partial update: unsent fields keep their current value, unknown ones are dropped.
+  const current = await getSetting(section);
+  // Product prices such as vip30 have a built-in fallback and no stored default.
+  const known = (key) => Object.hasOwn(DEFAULT_SETTINGS[section], key) || (section === 'monetization' && Object.hasOwn(SHOP_PRODUCTS, key));
+  const changes = Object.fromEntries(Object.entries(value).filter(([key]) => known(key) && key !== 'updatedBy' && key !== 'updatedAt'));
+  if (!Object.keys(changes).length) throw new EndpointError('Nothing to update', { code: 'INVALID_SETTINGS' });
+  const merged = { ...current, ...changes };
+
+  let next;
+  try {
+    if (section === 'monetization') validateGiftPrices(merged);
+    next = await setSetting(section, { ...merged, updatedBy: String(admin.tgId) });
+  } catch (e) {
+    const code = String(e?.message ?? '');
+    if (!/^[A-Z_]+(:[A-Za-z_.]+)?$/.test(code)) throw e;
+    throw new EndpointError(code, { code });
   }
-
-  const next = await setSetting(section, { ...value, updatedBy: String(admin.tgId) });
-  await logAudit(admin.tgId, admin.role, `settings.${section}_updated`, 'settings', section, value);
+  await logAudit(admin.tgId, admin.role, `settings.${section}_updated`, 'settings', section, {
+    changes, previous: Object.fromEntries(Object.keys(changes).map((key) => [key, current?.[key] ?? null])),
+  });
   return { ok: true, section, value: next };
 }
