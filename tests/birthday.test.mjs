@@ -67,7 +67,7 @@ test('birthday picker persists a canonical date and rejects callback replay', as
   assert.equal(result.completed, true);
   assert.equal(result.birthday.birthCalendar, 'jalali');
   assert.match(result.birthday.birthDate, /^\d{4}-\d{2}-\d{2}$/);
-  assert.equal(result.birthday.age >= 13, true);
+  assert.equal(result.birthday.age >= 18, true);
   assert.equal(result.birthday.state.step, 'reg_gender');
 
   const replay = await applyBirthdayCallback(user, birthdayCallbackData(draft, 'ok'), now);

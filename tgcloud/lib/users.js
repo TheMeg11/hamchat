@@ -11,8 +11,8 @@ import {
 } from '../schema.js';
 import { getSetting } from './config.js';
 import { creditCoins } from './economy.js';
-import { newPublicId, newReferralCode, newToken, nowDate, nowUnixSec, toAsciiDigits } from './text.js';
-import { tehranDay, previousTehranDay, isBirthdayToday, parseCanonicalDate } from './dates.js';
+import { newPublicId, newToken, nowDate, nowUnixSec, toAsciiDigits } from './text.js';
+import { MIN_AGE, tehranDay, previousTehranDay, isBirthdayToday, parseCanonicalDate } from './dates.js';
 
 export async function getUserByTgId(tgId) {
   return await db.select().from(users).where(eq(users.tgId, Number(tgId))).get();
@@ -84,8 +84,6 @@ export async function ensureUser(tgFrom, { lang = 'fa' } = {}) {
     language: safeLang,
     registeredAt: now,
     lastSeenAt: now,
-    referralCode: newReferralCode(),
-    anonLinkCode: newToken(6),
     state: { step: 'lang', ts: nowUnixSec() },
   }).onConflictDoNothing({ target: users.tgId }).returning();
 
@@ -114,26 +112,22 @@ export function isRegistered(user) {
     && user.acceptedRulesAt
     && user.birthDate
     && parseCanonicalDate(user.birthDate)
-    && user.age >= 13
+    && user.age >= MIN_AGE
     && (user.gender === 'male' || user.gender === 'female')
+    && user.registrationCompletedAt
   );
 }
 
 export function nextRegistrationStep(user) {
   if (!user.acceptedRulesAt) return 'rules';
-  if (!user.displayName || user.state?.step === 'reg_name') return 'reg_name';
-  // Profile photos are deliberately not a registration requirement.
-  if (!user.birthDate || !parseCanonicalDate(user.birthDate) || !user.age || user.age < 13) return 'reg_birth';
-  if (user.gender !== 'male' && user.gender !== 'female') return 'reg_gender';
-  return null;
-}
-
-export async function ensureAnonLinkCode(user) {
-  if (user.anonLinkCode) return user.anonLinkCode;
-  const code = newToken(6);
-  await db.update(users).set({ anonLinkCode: code }).where(eq(users.id, user.id)).run();
-  user.anonLinkCode = code;
-  return code;
+  const step = user.state?.step;
+  // `review` marks a detour from the final preview to change one field.
+  const editing = Boolean(user.state?.review);
+  if (!user.displayName || step === 'reg_name') return 'reg_name';
+  if ((editing && step === 'reg_birth') || !parseCanonicalDate(user.birthDate) || !(user.age >= MIN_AGE)) return 'reg_birth';
+  if ((editing && step === 'reg_gender') || (user.gender !== 'male' && user.gender !== 'female')) return 'reg_gender';
+  if (user.registrationCompletedAt) return null;
+  return step === 'reg_review' ? 'reg_review' : 'reg_media';
 }
 
 export async function ensureFriendInviteCode(userId) {
@@ -149,11 +143,12 @@ export async function ensureFriendInviteCode(userId) {
   return again.code;
 }
 
-export async function bindReferrer(userId, referralCode, source = 'direct') {
+// Only people who are still registering can be referred; an established member
+// opening a friend's link does not turn into a paid referral.
+export async function bindReferrer(userId, referrerId, source = 'direct') {
   const user = await getUserById(userId);
-  if (!user || user.referredById) return false;
-  const referrer = await db.select({ id: users.id }).from(users)
-    .where(eq(users.referralCode, String(referralCode))).get();
+  if (!user || user.referredById || user.registrationCompletedAt) return false;
+  const referrer = referrerId ? await getUserById(referrerId) : null;
   if (!referrer || referrer.id === user.id) return false;
 
   const updated = await db.update(users)
@@ -214,6 +209,11 @@ export async function maybeAwardFirstChatReferral(userId) {
     await creditCoins(ref.referredId, coins, 'referral_reward', { reference: `ref:u:${ref.id}` });
   }
   return { referrerId: ref.referrerId, referredId: ref.referredId, coins };
+}
+
+export async function dailyBonusOpen(userId) {
+  if ((await getSetting('app'))?.enableDailyRewards === false) return false;
+  return !(await db.$count(dailyClaims, and(eq(dailyClaims.userId, Number(userId)), eq(dailyClaims.day, tehranDay()))));
 }
 
 export async function claimDailyBonus(userId) {

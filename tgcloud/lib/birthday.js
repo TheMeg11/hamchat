@@ -5,6 +5,8 @@ import { db } from 'sdk';
 import { eq } from 'sdk/db';
 import { users } from '../schema.js';
 import {
+  MAX_AGE,
+  MIN_AGE,
   canonicalGregorianDate,
   computeAge,
   currentTehranJalaliYear,
@@ -17,16 +19,16 @@ import {
   tehranDay,
   tehranMonthDay,
 } from './dates.js';
-import { newToken } from './text.js';
+import { digits, newToken } from './text.js';
 import { btn, inline } from './keyboards.js';
 import { monthName } from './i18n.js';
 import { tr } from './i18n.js';
-import { sendText } from './outbox.js';
+import { editText, sendText } from './outbox.js';
 
-export const BIRTHDAY_MIN_AGE = 13;
-export const BIRTHDAY_MAX_AGE = 90;
+export const BIRTHDAY_MIN_AGE = MIN_AGE;
+export const BIRTHDAY_MAX_AGE = MAX_AGE;
 export const BIRTHDAY_DRAFT_TTL_SEC = 15 * 60;
-export const BIRTHDAY_YEAR_PAGE_SIZE = 8;
+export const BIRTHDAY_YEAR_PAGE_SIZE = 20;
 
 const ACTIONS = new Set(['c', 'y', 'm', 'd', 'b', 'x', 'p', 'ok']);
 
@@ -91,7 +93,9 @@ export function birthdayYearOptions(calendar = 'jalali', now = new Date()) {
   const today = tehranMonthDay(now);
   const current = calendar === 'gregorian' ? today.year : currentTehranJalaliYear(now);
   const first = current - BIRTHDAY_MAX_AGE - 1;
-  const last = current - BIRTHDAY_MIN_AGE;
+  // Start at the newest year in which everybody is already an adult, whatever
+  // their month and day (2026 -> 2007, 1405 -> 1386).
+  const last = current - BIRTHDAY_MIN_AGE - 1;
   const result = [];
   for (let year = last; year >= first; year--) {
     // Keep years which contain at least one date in the existing age window.
@@ -175,26 +179,24 @@ export function validateBirthdaySelection(draft, now = new Date()) {
 export function birthdayKeyboard(draft, lang = 'fa', now = new Date()) {
   const data = (action, value = '') => birthdayCallbackData(draft, action, value);
   const backCancel = () => [
-    [btn(tr(lang, 'btn_back'), data('b'))],
-    [btn(tr(lang, 'btn_cancel'), data('x'))],
+    [btn(tr(lang, 'btn_step_back'), data('b'))],
   ];
   if (draft.stage === 'calendar') {
     return inline([
       [btn(tr(lang, 'birth_jalali'), data('c', 'j'))],
       [btn(tr(lang, 'birth_gregorian'), data('c', 'g'))],
-      [btn(tr(lang, 'btn_cancel'), data('x'))],
     ]);
   }
   if (draft.stage === 'year') {
     const { items, page, pages } = birthdayYearPage(draft, now);
     const rows = [];
-    for (let i = 0; i < items.length; i += 4) {
-      rows.push(items.slice(i, i + 4).map((year) => btn(String(year), data('y', year))));
+    for (let i = 0; i < items.length; i += 5) {
+      rows.push(items.slice(i, i + 5).map((year) => btn(digits(lang, year), data('y', year))));
     }
     const pagination = [];
-    if (page > 0) pagination.push(btn(tr(lang, 'birth_year_older'), data('p', page - 1)));
-    pagination.push(btn(`${page + 1}/${pages}`, data('p', page)));
-    if (page + 1 < pages) pagination.push(btn(tr(lang, 'birth_year_newer'), data('p', page + 1)));
+    if (page > 0) pagination.push(btn(tr(lang, 'birth_year_newer'), data('p', page - 1)));
+    pagination.push(btn(digits(lang, `${page + 1}/${pages}`), data('p', page)));
+    if (page + 1 < pages) pagination.push(btn(tr(lang, 'birth_year_older'), data('p', page + 1)));
     if (pagination.length) rows.push(pagination);
     rows.push(...backCancel());
     return inline(rows);
@@ -213,7 +215,7 @@ export function birthdayKeyboard(draft, lang = 'fa', now = new Date()) {
   if (draft.stage === 'day') {
     const days = birthdayDays(draft);
     const rows = [];
-    for (let i = 0; i < days.length; i += 7) rows.push(days.slice(i, i + 7).map((day) => btn(String(day), data('d', day))));
+    for (let i = 0; i < days.length; i += 7) rows.push(days.slice(i, i + 7).map((day) => btn(digits(lang, day), data('d', day))));
     rows.push(...backCancel());
     return inline(rows);
   }
@@ -236,18 +238,22 @@ export function birthdayPromptKey(stage) {
 export function birthdayDisplay(draft, lang = 'fa') {
   if (!draft || !Number.isInteger(draft.year) || !Number.isInteger(draft.month) || !Number.isInteger(draft.day)) return '';
   const month = monthName(draft.calendar, draft.month, lang);
-  return `${draft.year} ${month} ${draft.day}`;
+  return digits(lang, lang === 'fa' ? `${draft.day} ${month} ${draft.year}` : `${draft.year} ${month} ${draft.day}`);
 }
 
-export async function showBirthdayStep(user, draft) {
-  const text = tr(user.language, birthdayPromptKey(draft.stage), {
+// Edits the picker message in place when its id is known, so choosing a date
+// does not flood the chat.
+export async function showBirthdayStep(user, draft, { messageId = null, prefix = '' } = {}) {
+  const text = prefix + tr(user.language, birthdayPromptKey(draft.stage), {
     date: birthdayDisplay(draft, user.language),
     month: Number.isInteger(draft.month) ? monthName(draft.calendar, draft.month, user.language) : '',
     maxday: birthdayMonthLength(draft) || '',
-    minAge: BIRTHDAY_MIN_AGE,
-    maxAge: BIRTHDAY_MAX_AGE,
+    minAge: digits(user.language, BIRTHDAY_MIN_AGE),
+    maxAge: digits(user.language, BIRTHDAY_MAX_AGE),
   });
-  return await sendText(user.tgId, text, { reply_markup: birthdayKeyboard(draft, user.language) });
+  const reply_markup = birthdayKeyboard(draft, user.language);
+  if (messageId && await editText(user.tgId, messageId, text, { parse_mode: 'HTML', reply_markup })) return null;
+  return await sendText(user.tgId, text, { parse_mode: 'HTML', reply_markup });
 }
 
 export async function applyBirthdayCallback(user, rawData, now = new Date()) {

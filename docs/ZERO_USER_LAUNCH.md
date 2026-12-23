@@ -4,8 +4,8 @@ This branch implements and locally validates the improvement plan without creati
 
 ## What is ready for an operator review
 
-- Registration uses language/rules/name steps, an optional photo (profile photo remains a separate setting), a server-validated Jalali or Gregorian birthday picker, and gender selection. The picker stores a canonical Gregorian `birth_date` plus the original calendar representation.
-- Registration requires a valid canonical birth date and the existing age/gender rules. The existing minimum age 13 and maximum age 90 picker bounds are preserved. There is no automatic historical backfill: an existing row without a canonical birth date must complete registration again or be handled by a separately reviewed migration.
+- Registration uses language, rules, name, a server-validated Jalali or Gregorian birthday picker, gender, optional photos/videos/GIFs (up to five), and a final profile preview that must be confirmed. The picker stores a canonical Gregorian `birth_date` plus the original calendar representation.
+- Registration requires a valid canonical birth date and the existing age/gender rules. The minimum age is 18 (maximum 90) in both calendars. There is no automatic historical backfill: an existing row without a canonical birth date must complete registration again or be handled by a separately reviewed migration.
 - Search rows persist status, expiry, claim/search tokens, and chat association. Matching revalidates both users and claims, uses canonical participant ordering and a participation ledger, and handles cancellation/expiry without leaving a false active chat.
 - Support tickets are durable, duplicate-open-ticket guarded, localized for users, and admin RBAC protected. Support composition does not intentionally store private chat transcripts or banking details.
 - Analytics provides explicit empty values, exact median waiting time, eligible retention, and separate Stars/coin/Toman measures. It does not invent a zero-user growth story.

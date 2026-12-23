@@ -6,6 +6,9 @@ import { bans, broadcastCampaigns, gameInvites, reconnectRequests } from '../sch
 import { runMatchCycle, enforceSearchTimeouts } from '../lib/matching.js';
 import { enforceIdleChats } from '../lib/chat.js';
 import { expireBan } from '../lib/users.js';
+import { expireReconnect } from '../lib/reconnect.js';
+import { refreshAllSearchStatuses } from '../lib/randomChat.js';
+import { sendInactiveReminders } from '../lib/reminders.js';
 import { nowDate } from '../lib/text.js';
 import { withTaskObservability, recoverStaleTaskRuns } from '../lib/taskObservability.js';
 
@@ -19,11 +22,14 @@ async function tick() {
   }
   await db.update(gameInvites).set({ status: 'expired' })
     .where(and(eq(gameInvites.status, 'open'), sql`${gameInvites.expiresAt} <= ${nowSec}`)).run();
-  await db.update(reconnectRequests).set({ status: 'expired' })
-    .where(and(eq(reconnectRequests.status, 'pending'), sql`${reconnectRequests.expiresAt} <= ${nowSec}`)).run();
+  const expiredReconnects = await db.select().from(reconnectRequests)
+    .where(and(eq(reconnectRequests.status, 'pending'), sql`${reconnectRequests.expiresAt} <= ${nowSec}`)).limit(20).all();
+  for (const request of expiredReconnects) await expireReconnect(request);
 
   await enforceSearchTimeouts();
   await runMatchCycle({ maxPairs: 6 });
+  await refreshAllSearchStatuses();
+  await sendInactiveReminders();
   await enforceIdleChats();
   await recoverStaleTaskRuns();
 

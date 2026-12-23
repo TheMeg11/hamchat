@@ -44,7 +44,7 @@ test('registration requires canonical birth data and gender before matchmaking',
   assert.equal((await enqueueSearch(complete)).ok, true);
 });
 
-test('registration resume skips the obsolete mandatory photo step', async () => {
+test('an account stuck on the removed photo step resumes at the first missing answer', async () => {
   const { user } = await ensureUser({ id: 9702, first_name: 'Photo' });
   const resumed = await saveRegistration(user, {
     acceptedRulesAt: new Date(), displayName: 'Photo', age: 24,
@@ -75,7 +75,7 @@ test('stale registration callbacks cannot reopen or change a completed profile',
   assert.equal(saved.gender, 'male');
   assert.equal(saved.state, null);
 
-  const interrupted = await saveRegistration(complete, { gender: '', state: { step: 'reg_name' } });
+  const interrupted = await saveRegistration(complete, { gender: '', registrationCompletedAt: null, state: { step: 'reg_name' } });
   await routeCallback({ id: 'stale-gender', from, data: 'reg_gender:female' });
   saved = await db.select().from(users).where(eq(users.id, interrupted.id)).get();
   assert.equal(saved.gender, '');
@@ -85,6 +85,14 @@ test('stale registration callbacks cannot reopen or change a completed profile',
   await routeCallback({ id: 'valid-gender', from, data: 'reg_gender:female' });
   saved = await db.select().from(users).where(eq(users.id, interrupted.id)).get();
   assert.equal(saved.gender, 'female');
+  assert.equal(saved.state.step, 'reg_media');
+
+  // Media is optional; the preview then waits for an explicit confirmation.
+  await routeCallback({ id: 'skip-media', from, data: 'reg_media_done' });
+  saved = await db.select().from(users).where(eq(users.id, interrupted.id)).get();
+  assert.equal(saved.state.step, 'reg_review');
+  await routeCallback({ id: 'confirm', from, data: 'reg_confirm' });
+  saved = await db.select().from(users).where(eq(users.id, interrupted.id)).get();
   assert.equal(saved.state, null);
   assert.ok(saved.registrationCompletedAt instanceof Date);
 });

@@ -5,6 +5,7 @@ import {
 import {
   avatar, badge, cell, changed, confirmSheet, definePage, empty, formSheet, group, kv, listPage, menu, moneySheet, section, segmented, stat, toast,
 } from '../ui.js';
+import { mediaActions, mediaList } from '../media.js';
 
 const STATUS_OPTIONS = [
   ['all', 'همه'], ['online', 'آنلاین'], ['active24h', 'فعال امروز'], ['active7d', 'فعال هفته'], ['new24h', 'جدید امروز'], ['new7d', 'جدید هفته'], ['new30d', 'جدید ماه'],
@@ -107,7 +108,7 @@ function moreMenu(d) {
     { icon: d.pinned ? 'pinOff' : 'pin', tone: 'blue', label: d.pinned ? 'برداشتن سنجاق' : 'سنجاق کردن', sub: 'فقط در فهرست خودتان', run: async () => { await update(u.id, 'pin', { pinned: !d.pinned }); await changed(d.pinned ? 'سنجاق برداشته شد' : 'سنجاق شد'); } },
     can('users.edit') && reset('name', 'نام'),
     can('users.edit') && u.bio && reset('bio', 'بیو'),
-    can('users.edit') && u.photoFileId && reset('photo', 'عکس'),
+    can('users.edit') && d.media.length && reset('photo', 'عکس و ویدیو'),
     can('users.ban') && {
       icon: 'x', tone: 'red', label: 'پایان گفتگو و جستجو', run: () => confirmSheet({
         title: 'پایان گفتگو و جستجو', message: 'گفتگوی فعال کاربر بسته و از صف جستجو خارج می‌شود.', submit: 'پایان بده', danger: true,
@@ -147,6 +148,12 @@ function overview(d) {
       d.referrer && cell({ icon: 'gift', tone: 'green', title: d.referrer.displayName || d.referrer.publicId, sub: 'معرف این کاربر', act: 'open', data: { page: 'user', id: d.referrer.id } }),
     ])}
     ${u.bio ? section('بیو', html`<div class="cell prewrap">${u.bio}</div>`) : ''}
+    ${u.mediaHidden ? html`<div class="notice notice-warn">${icon('alert')}<span>عکس و ویدیوی این کاربر بعد از چند گزارش از دید بقیه پنهان شده است.</span></div>` : ''}
+    ${section('عکس و ویدیوی پروفایل', [
+      ...(can('chats.view_reported') ? mediaList(d.media) : d.media.length ? [kv('تعداد', num(d.media.length))] : []),
+      !d.media.length && html`<div class="cell">چیزی نگذاشته است</div>`,
+      u.mediaHidden && can('reports.resolve') && cell({ icon: 'check', tone: 'green', title: 'مشکلی ندارد، دوباره نمایش بده', act: 'restore-media', chevron: false }),
+    ])}
     ${isOwner() ? section('گفتگوها', [
       d.activeChatId && cell({ icon: 'messages', tone: 'green', title: 'گفتگوی فعال', sub: 'هم‌اکنون در حال گفتگو', act: 'open', data: { page: 'chat', id: d.activeChatId } }),
       cell({ icon: 'history', tone: 'blue', title: 'تاریخچه گفتگوها', act: 'open', data: { page: 'chats', user: u.id, name: u.displayName ?? '' } }),
@@ -198,8 +205,9 @@ definePage('user', {
       <div class="quick" style="grid-template-columns:repeat(${quick.length},1fr)">${quick.map(([act, ic, label, danger]) => html`<button data-act="${act}" class="${danger ? 'danger' : ''}">${icon(ic)}<span>${label}</span></button>`)}</div>
       ${segmented([['overview', 'نمای کلی'], ['finance', 'مالی'], ['conduct', 'سوابق']], view.tab)}
       ${view.tab === 'finance' ? finance(d) : view.tab === 'conduct' ? conduct(d) : overview(d)}`);
-    Object.assign(view.actions, {
+    Object.assign(view.actions, mediaActions, {
       segment: (x) => { view.tab = x.key; paint(); },
+      'restore-media': async () => { await update(u.id, 'restore_media'); await changed('عکس و ویدیوی کاربر دوباره نمایش داده می‌شود'); },
       message: () => messageSheet(u), coins: () => coinSheet(u), grant: () => grantSheet(u), ban: () => banSheet(u), unban: () => unbanSheet(u), more: () => moreMenu(d),
       tag: () => formSheet({ title: 'افزودن برچسب', fields: [{ name: 'tag', label: 'برچسب', required: true, max: 32, placeholder: 'مثلاً: مشتری وفادار' }], submit: 'افزودن', onSubmit: async (v) => { await update(u.id, 'add_tag', v); await changed('برچسب اضافه شد'); } }),
       untag: async (x) => { await update(u.id, 'remove_tag', { tag: x.tag }); await changed('برچسب حذف شد'); },

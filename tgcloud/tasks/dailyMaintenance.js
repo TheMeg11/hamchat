@@ -36,7 +36,7 @@ async function daily() {
   for (const user of bdayUsers) {
     const result = await maybeAwardBirthday(user);
     if (result && result.coins > 0) {
-      await sendText(user.tgId, tr(user.language, 'birthday_greet', { coins: result.coins }));
+      await sendText(user.tgId, tr(user.language, 'birthday_greet', { name: user.displayName, coins: result.coins }));
     }
   }
   return { ok: true };

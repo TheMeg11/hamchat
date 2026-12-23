@@ -6,6 +6,7 @@ import {
 } from '../schema.js';
 import { requireEndpointAdmin, getAdminRole, can } from '../lib/adminCore.js';
 import { loadTarget, userBriefs } from '../lib/adminOps.js';
+import { listProfileMedia } from '../lib/profile.js';
 
 export default async function (input, ctx) {
   const admin = await requireEndpointAdmin(ctx, 'users.view');
@@ -17,7 +18,7 @@ export default async function (input, ctx) {
   const seesModeration = can(admin, 'moderation.manage');
   const byUser = (table, limit) => db.select().from(table).where(eq(table.userId, userId)).orderBy(desc(table.createdAt)).limit(limit).all();
 
-  const [profile, txns, userBans, received, sent, notes, tags, userPayments, wallet, withdrawals, violations, pin, adminRole, activeChat] = await Promise.all([
+  const [profile, txns, userBans, received, sent, notes, tags, userPayments, wallet, withdrawals, violations, pin, adminRole, activeChat, media] = await Promise.all([
     db.select().from(memberProfiles).where(eq(memberProfiles.userId, userId)).get(),
     seesCoins ? byUser(coinTransactions, 40) : [],
     byUser(bans, 10),
@@ -32,6 +33,7 @@ export default async function (input, ctx) {
     db.select({ id: userPins.id }).from(userPins).where(and(eq(userPins.userId, userId), eq(userPins.adminTgId, admin.tgId))).get(),
     getAdminRole(user.tgId),
     db.get("SELECT id FROM chats WHERE status = 'active' AND (user_a_id = :uid OR user_b_id = :uid) LIMIT 1", { ':uid': userId }),
+    listProfileMedia(userId),
   ]);
   const referrer = user.referredById ? (await userBriefs([user.referredById]))[user.referredById] ?? null : null;
 
@@ -40,6 +42,7 @@ export default async function (input, ctx) {
   return {
     user: safeUser,
     profile: profile ?? null,
+    media: media.map(({ kind, fileId }) => ({ kind, fileId })),
     adminRole,
     pinned: Boolean(pin),
     referrer,

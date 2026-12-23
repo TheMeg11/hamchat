@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { resetDb, kv, db, apiCalls } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { auditLogs, bans, botAdmins, chatMessages, chats, payments, rolePermissions, users, withdrawalRequests } from '../tgcloud/schema.js';
+import { auditLogs, bans, botAdmins, chatMessages, chats, payments, profileMedia, reports, rolePermissions, users, withdrawalRequests } from '../tgcloud/schema.js';
 import { getSetting, seedDefaults, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
 import { ensureUser, getActiveBan } from '../tgcloud/lib/users.js';
 import { createStarOrder, settleStarPayment } from '../tgcloud/lib/economy.js';
@@ -141,4 +141,27 @@ test('settings are partial, validated, and accept prices without a stored defaul
   assert.equal(saved.teddy, 50);
   assert.equal('unknown' in saved, false);
   await assert.rejects(() => endpoints.updateSettings({ section: 'matching', value: { searchTimeoutSec: 5 } }, OWNER), code('INVALID_CONFIG:matching.searchTimeoutSec'));
+});
+
+test('reported profile media: visible to moderators, restored by dismissal, removed by an admin', async () => {
+  const [reporter, reported] = [await account(5001), await account(5002)];
+  await db.insert(profileMedia).values({ userId: reported.id, kind: 'photo', fileId: 'F1', fileUniqueId: 'U1' }).run();
+  await db.update(users).set({ mediaHidden: true, photoFileId: 'F1' }).where(eq(users.id, reported.id)).run();
+  const [report] = await db.insert(reports).values({ reporterId: reporter.id, reportedId: reported.id, reason: 'sexual' }).returning();
+
+  const opened = await endpoints.getReportConversation({ reportId: report.id }, OWNER);
+  assert.equal(opened.kind, 'profile');
+  assert.deepEqual(opened.profile.media, [{ kind: 'photo', fileId: 'F1' }]);
+  assert.equal(opened.profile.mediaHidden, true);
+  assert.equal((await endpoints.decideReport({ reportId: report.id, action: 'dismiss' }, OWNER)).ok, true);
+  assert.equal((await row(users, reported.id)).mediaHidden, false);
+
+  await db.update(users).set({ mediaHidden: true }).where(eq(users.id, reported.id)).run();
+  await endpoints.updateUser({ userId: reported.id, action: 'restore_media' }, OWNER);
+  assert.equal((await row(users, reported.id)).mediaHidden, false);
+
+  assert.equal((await endpoints.getUserDetail({ userId: reported.id }, OWNER)).media.length, 1);
+  await endpoints.updateUser({ userId: reported.id, action: 'reset_profile', field: 'photo' }, OWNER);
+  assert.equal((await endpoints.getUserDetail({ userId: reported.id }, OWNER)).media.length, 0);
+  assert.equal((await row(users, reported.id)).photoFileId, null);
 });

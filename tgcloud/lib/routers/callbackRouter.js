@@ -1,620 +1,494 @@
-// Callback query router — inline buttons for registration, matching, chat,
-// reports (3-step evidence flow), anon DMs, games, store, gifts, emoji sets & admin panel.
+// Inline button router. Each button is answered at once, then handled by the
+// entry matching its name (the part before the first colon).
 import { api, db } from 'sdk';
-import { eq, and } from 'sdk/db';
-import { users, chats, blocks, anonMessages, storePackages, memberProfiles } from '../../schema.js';
-import { ensureUser, setState, awardRegistrationBonus, claimDailyBonus, getActiveBan, nextRegistrationStep, isRegistered } from '../users.js';
-import { enqueueSearch, dequeueSearch, getActiveChat, partnerIdOf, runMatchCycle } from '../matching.js';
-import { endChat } from '../chat.js';
-import { toggleProfileLike, addMutualFriend, removeMutualFriend } from '../friends.js';
-import { requestReconnect, respondReconnect } from '../reconnect.js';
-import { getPartnerEvidenceMessages, checkReporterGates, submitChatReport, submitAnonReport, REPORT_REASONS, reasonLabel } from '../reportFlow.js';
-import { startTttGame, playTttMove, startCompatGame, answerCompatQuestion, sendPromptGame } from '../socialGames.js';
-import { createGameInvite } from '../gameHub.js';
-import { createStarOrder, grantFreeCoins } from '../economy.js';
-import { VISUAL_GIFTS, GIFT_ORDER, EMOJI_SETS, SHOP_PRODUCTS, createQuote, confirmQuote, getOwnedEmojiSets, createEmojiSetOrder, getGiftSummary } from '../commerce.js';
+import { eq } from 'sdk/db';
+import { memberProfiles, storePackages, users } from '../../schema.js';
 import { handleAdminCallback } from '../adminBot.js';
-import { getBotUsername, getSetting } from '../config.js';
-import { showHomeMenu, promptRegistrationStep, showAnonReceiveLinks, showWalletAndStore, showSearchStatus } from './messageRouter.js';
-import { beginSupportTicket, listSupportTickets, showSupportMenu } from '../support.js';
-import { ackCallback, sendText, editText } from '../outbox.js';
-import { inline, btn, copyBtn, languageKeyboard } from '../keyboards.js';
-import { tr } from '../i18n.js';
-import { escapeHtml, formatInt, nowDate } from '../text.js';
+import { getReceivedMessage } from '../anonDm.js';
+import { BIRTHDAY_MAX_AGE, BIRTHDAY_MIN_AGE, applyBirthdayCallback, restartBirthday, showBirthdayStep } from '../birthday.js';
+import { endChat } from '../chat.js';
+import { goToNext, handleChatAction, ownChat } from '../chatScreens.js';
 import {
-  applyBirthdayCallback,
-  showBirthdayStep,
-  restartBirthday,
-  birthdayCallbackData,
-} from '../birthday.js';
+  EMOJI_SETS, GIFT_ORDER, SHOP_PRODUCTS, VISUAL_GIFTS, confirmQuote, createEmojiSetOrder, createQuote, getOwnedEmojiSets, getProductPrice,
+} from '../commerce.js';
+import { getSetting } from '../config.js';
+import { reportAnswer } from '../dailyQuestion.js';
+import { blockMember, getVisibleProfile, reportProfile, requestOnlineAlert, restartDeck } from '../discover.js';
+import { areFriends, befriend, removeMutualFriend, toggleProfileLike } from '../friends.js';
+import { reasonMessage, tr } from '../i18n.js';
+import { btn, inline, languageKeyboard } from '../keyboards.js';
+import { partnerIdOf } from '../matching.js';
+import { ackCallback, editText, sendText } from '../outbox.js';
+import { clearProfileMedia } from '../profile.js';
+import {
+  acceptLiveChat, askProfileMessage, askProfileReport, cycleBrowseFilter, inviteLiveChat, likeFromCard, showNextProfile,
+  showProfileOf, skipFromCard, startBrowsing, startRandomChat, stopRandomChat,
+} from '../randomChat.js';
+import { requestReconnect, respondReconnect } from '../reconnect.js';
+import {
+  completeRegistration, continueRegistration, promptRegistrationStep, registrationClosed, saveGender, saveRegistrationName,
+  showReview, showReviewEdit, toggleReviewVisibility, useTelegramPhoto,
+} from '../registration.js';
+import { REPORT_REASONS, checkReporterGates, getPartnerEvidenceMessages, reasonLabel, submitAnonReport, submitChatReport } from '../reportFlow.js';
+import {
+  askAnonMessage, askCustomCoins, askDailyAnswer, askFor, createGameLink, giveDailyBonus, openDeepLink, saveLinkChoice, sellCoins,
+  showAnonHub, showAnswers, showBuyCoins, showCoins, showDailyQuestion, showFriends, showGamesHub, showHelp, showHomeMenu, showInvite,
+  showMediaManager, showProfile, showSettings, toggleSetting,
+} from '../screens.js';
+import { answerCompatQuestion, playTttMove, sendPromptGame, startCompatGame, startTttGame } from '../socialGames.js';
+import { beginSupportTicket, listSupportTickets, showSupportMenu } from '../support.js';
+import { escapeHtml, nowDate, truncate } from '../text.js';
+import { ensureUser, getActiveBan, isRegistered, nextRegistrationStep, setState } from '../users.js';
 
-async function sendBirthdayError(user, reason) {
-  const key = reason === 'FUTURE_DATE' ? 'birthday_future'
-    : reason === 'AGE_TOO_YOUNG' ? 'birthday_age_too_young'
-      : reason === 'AGE_TOO_OLD' ? 'birthday_age_too_old'
-        : reason === 'EXPIRED_CALLBACK' ? 'birthday_expired' : 'birthday_invalid';
-  const vars = reason === 'AGE_TOO_YOUNG' ? { minAge: 13 } : reason === 'AGE_TOO_OLD' ? { maxAge: 90 } : {};
-  await sendText(user.tgId, tr(user.language, key, vars));
+const say = (user, key, vars, extra) => sendText(user.tgId, tr(user.language, key, vars), { parse_mode: 'HTML', ...extra });
+const buttons = (rows) => ({ reply_markup: inline(rows) });
+const sayReason = (user, reason) => sendText(user.tgId, reasonMessage(user.language, reason),
+  reason === 'INSUFFICIENT_COINS' ? buttons([[btn(tr(user.language, 'btn_get_coins'), 'wallet')]]) : {});
+const mode = (value) => (value === 'l' || value === 'v' ? value : 'b');
+const lookup = async (id) => await db.select().from(users).where(eq(users.id, Number(id))).get();
+
+// ---- sign-up ----
+const registration = {
+  async bd(user, parts, data, messageId) {
+    const result = await applyBirthdayCallback(user, data);
+    if (!result.ok) {
+      const key = {
+        FUTURE_DATE: 'birthday_future', AGE_TOO_YOUNG: 'birthday_age_too_young', AGE_TOO_OLD: 'birthday_age_too_old', EXPIRED_CALLBACK: 'birthday_expired',
+      }[result.reason] ?? 'birthday_invalid';
+      await say(user, key, { minAge: BIRTHDAY_MIN_AGE, maxAge: BIRTHDAY_MAX_AGE }, buttons([[btn(tr(user.language, 'birthday_restart'), 'reg_birth_start')]]));
+    } else if (result.cancelled) await promptRegistrationStep(user, 'reg_birth', { messageId });
+    else if (result.completed) {
+      Object.assign(user, result.birthday, { state: user.state });
+      await continueRegistration(user, 'reg_birth', { messageId });
+    } else await showBirthdayStep(user, result.draft, { messageId });
+  },
+  reg_birth_start: async (user) => await showBirthdayStep(user, await restartBirthday(user)),
+  async reg_accept(user, parts, data, messageId) {
+    if (user.acceptedRulesAt) return await promptRegistrationStep(user, nextRegistrationStep(user) ?? 'reg_review', { messageId });
+    user.acceptedRulesAt = nowDate();
+    await db.update(users).set({ acceptedRulesAt: user.acceptedRulesAt }).where(eq(users.id, user.id)).run();
+    await continueRegistration(user, 'rules', { messageId });
+  },
+  async reg_name_ok(user, parts, data, messageId) {
+    if (user.state?.step === 'reg_name') await saveRegistrationName(user, user.displayName, { messageId });
+    else await resume(user);
+  },
+  async reg_gender(user, [gender], data, messageId) {
+    // A button from an older message must not answer a different question.
+    if (user.state?.step !== 'reg_gender' || !['male', 'female'].includes(gender) || !user.birthDate) await resume(user);
+    else await saveGender(user, gender, { messageId });
+  },
+  async reg_tg_photo(user) {
+    if (user.state?.step !== 'reg_media') await resume(user);
+    else if (await useTelegramPhoto(user)) await continueRegistration(user, 'reg_media');
+  },
+  async reg_media_done(user) {
+    if (user.state?.step === 'reg_media') await continueRegistration(user, 'reg_media');
+    else await resume(user);
+  },
+  async reg_media_clear(user, parts, data, messageId) {
+    if (user.state?.step !== 'reg_media') return await resume(user);
+    await clearProfileMedia(user.id);
+    await promptRegistrationStep(user, 'reg_media', { messageId });
+  },
+  reg_review: async (user) => (nextRegistrationStep(user) === 'reg_review' ? showReview(user) : resume(user)),
+  async reg_edit(user, [field]) {
+    if (user.state?.step !== 'reg_review') return await resume(user);
+    if (!['reg_name', 'reg_birth', 'reg_gender', 'reg_media'].includes(field)) return await showReviewEdit(user);
+    user.state = { step: field, review: true };
+    await promptRegistrationStep(user, field);
+  },
+  async reg_visible(user) {
+    if (user.state?.step !== 'reg_review') return await resume(user);
+    await toggleReviewVisibility(user);
+    await showReview(user);
+  },
+  async reg_confirm(user) {
+    if (user.state?.step !== 'reg_review') return await resume(user);
+    const welcome = await completeRegistration(user);
+    if (!welcome) return;
+    const link = user.pendingFriendInvite;
+    if (link) await db.update(users).set({ pendingFriendInvite: null }).where(eq(users.id, user.id)).run();
+    await showHomeMenu(user, welcome);
+    // The link that brought them here finally opens.
+    if (link) await openDeepLink(user, link, true);
+  },
+};
+
+async function resume(user) {
+  await promptRegistrationStep(user, user.state?.step === 'lang' ? 'lang' : nextRegistrationStep(user) ?? 'reg_review');
 }
+
+async function chooseLanguage(user, [lang], data, messageId) {
+  if (!['fa', 'en', 'ru'].includes(lang)) return;
+  await db.update(users).set({ language: lang }).where(eq(users.id, user.id)).run();
+  user.language = lang;
+  if (isRegistered(user)) return await showHomeMenu(user, tr(lang, 'language_saved'));
+  if (!(await registrationClosed(user))) await promptRegistrationStep(user, nextRegistrationStep({ ...user, state: null }) ?? 'reg_review', { messageId });
+}
+
+// ---- available to everybody, also before sign-up and while banned ----
+const support = async (user, [action, id]) => {
+  const lang = user.language;
+  if (action === 'create') {
+    const result = await beginSupportTicket(user, id === 'payment' ? 'payment' : 'general');
+    if (!result.ok) await sayReason(user, 'RATE');
+    else if (result.duplicate) await say(user, 'support_ticket_exists', { id: String(result.ticket?.id ?? '—') });
+  } else if (action === 'status') {
+    const ticket = (await listSupportTickets({ userId: user.id, limit: 100 })).find((item) => item.id === Number(id));
+    if (!ticket) return await showSupportMenu(user);
+    const status = tr(lang, `st_${ticket.status}`);
+    const reply = ticket.resolution ? `\n\n${tr(lang, 'support_resolution_sent', { id: String(ticket.id), resolution: escapeHtml(ticket.resolution) })}` : '';
+    await sendText(user.tgId, tr(lang, 'support_status_line', { id: String(ticket.id), status }) + reply, { parse_mode: 'HTML' });
+  } else await showSupportMenu(user, id === 'payment' ? 'payment' : 'general');
+};
+
+// ---- chat reports: reason -> the message in question -> confirmation ----
+async function chatReport(user, [action, chatId, reason, messageId]) {
+  const lang = user.language;
+  if (action === 'cancel') return await say(user, 'cancelled');
+  const chat = await ownChat(user, chatId);
+  if (!chat || !REPORT_REASONS.some((r) => r.key === reason)) return;
+  if (action === 'r' && reason !== 'bad_name') {
+    const gate = await checkReporterGates(user.id, chat);
+    if (!gate.ok && gate.reason !== 'NO_PARTNER_MESSAGES') return await sayReason(user, gate.reason);
+    const messages = await getPartnerEvidenceMessages(chat.id, partnerIdOf(chat, user.id), 6);
+    if (!messages.length) return await say(user, 'report_no_message', {}, buttons([[btn(tr(lang, 'btn_block'), `chat_block:${chat.id}`)]]));
+    const rows = messages.map((m) => [btn(`💬 ${truncate(m.textContent || `[${m.msgType}]`, 36)}`, `rp:e:${chat.id}:${reason}:${m.id}`)]);
+    return await say(user, 'report_pick_message', {}, buttons([...rows, [btn(tr(lang, 'btn_cancel_plain'), 'rp:cancel')]]));
+  }
+  if (action === 'r' || action === 'e') {
+    return await say(user, 'report_confirm', { reason: reasonLabel(reason, lang) }, buttons([[
+      btn(tr(lang, 'btn_report'), `rp:c:${chat.id}:${reason}:${Number(messageId) || 0}`, { style: 'danger' }), btn(tr(lang, 'btn_cancel_plain'), 'rp:cancel'),
+    ]]));
+  }
+  if (action !== 'c') return;
+  const result = await submitChatReport(user, chat.id, reason, Number(messageId) > 0 ? [Number(messageId)] : []);
+  if (!result.ok) return await sayReason(user, result.reason);
+  await say(user, 'report_saved', {}, buttons([[btn(tr(lang, 'btn_block'), `chat_block:${chat.id}`)]]));
+}
+
+// ---- store ----
+async function sendQuote(user, sku, name, options, cancel) {
+  const result = await createQuote(user.id, sku, options);
+  if (!result.ok) return await sayReason(user, result.reason);
+  await say(user, 'buy_confirm', { name, price: result.quote.finalPrice }, buttons([[
+    btn(tr(user.language, 'btn_buy'), `shop:confirm:${result.quote.id}`), btn(tr(user.language, 'btn_cancel_plain'), cancel),
+  ]]));
+}
+
+async function shop(user, [action, id]) {
+  const lang = user.language;
+  if (action === 'quote') {
+    if (Object.hasOwn(SHOP_PRODUCTS, id)) await sendQuote(user, id, SHOP_PRODUCTS[id][lang], {}, 'shop:menu');
+  } else if (action === 'confirm') {
+    const result = await confirmQuote(user, id);
+    if (result.ok) await say(user, 'buy_done', { coins: Number(result.balance) });
+    else await sayReason(user, result.reason);
+  } else {
+    const rows = [];
+    for (const [sku, product] of Object.entries(SHOP_PRODUCTS)) {
+      rows.push([btn(tr(lang, 'item_price', { name: product[lang], price: await getProductPrice(sku) }), `shop:quote:${sku}`)]);
+    }
+    await say(user, 'shop_title', {}, buttons([...rows, [btn(tr(lang, 'btn_name_emoji'), 'emoji:menu')]]));
+  }
+}
+
+async function gift(user, [action, chatId, sku]) {
+  const lang = user.language;
+  const chat = await ownChat(user, chatId);
+  if (!chat || chat.status !== 'active') return await say(user, 'gift_only_chat');
+  if (action === 'send') {
+    if (!Object.hasOwn(VISUAL_GIFTS, sku ?? '')) return;
+    const item = VISUAL_GIFTS[sku];
+    return await sendQuote(user, sku, `${item.emoji} ${item[lang]}`, { recipientId: partnerIdOf(chat, user.id), chatId: chat.id }, 'cancel');
+  }
+  const cells = [];
+  for (const key of GIFT_ORDER) {
+    const item = VISUAL_GIFTS[key];
+    cells.push(btn(tr(lang, 'item_price', { name: `${item.emoji} ${item[lang]}`, price: await getProductPrice(key) }), `gift:send:${chat.id}:${key}`));
+  }
+  const rows = [];
+  for (let i = 0; i < cells.length; i += 2) rows.push(cells.slice(i, i + 2));
+  await say(user, 'gift_title', {}, buttons(rows));
+}
+
+async function nameEmoji(user, [action, key = '']) {
+  const lang = user.language;
+  if (action === 'buy') {
+    if (!Object.hasOwn(EMOJI_SETS, key)) return;
+    const result = await createEmojiSetOrder(user, key);
+    if (!result.ok) return await sayReason(user, result.reason);
+    const title = `${EMOJI_SETS[key].emoji} ${EMOJI_SETS[key][lang]}`;
+    return await api.sendInvoice({
+      chat_id: user.tgId, title, description: `${tr(lang, 'btn_name_emoji')}: ${title}`, payload: result.order.payload, currency: 'XTR',
+      prices: [{ label: title, amount: result.order.amount }],
+    });
+  }
+  const owned = await getOwnedEmojiSets(user.id);
+  if (action === 'set') {
+    if (key && !owned.has(key)) return;
+    await db.insert(memberProfiles).values({ userId: user.id, nameEmoji: key })
+      .onConflictDoUpdate({ target: memberProfiles.userId, set: { nameEmoji: key, updatedAt: nowDate() } }).run();
+    return await say(user, 'saved');
+  }
+  const rows = Object.entries(EMOJI_SETS).map(([id, set]) => [
+    btn(`${set.emoji} ${set[lang]} ${owned.has(id) ? '✅' : '⭐'}`, `emoji:${owned.has(id) ? 'set' : 'buy'}:${id}`),
+  ]);
+  await say(user, 'emoji_title', {}, buttons([...rows, [btn(tr(lang, 'btn_emoji_off'), 'emoji:set:')]]));
+}
+
+async function referralWallet(user, [action]) {
+  if (action === 'convert' || action === 'withdraw') return await askFor(user, { step: `rw_${action}` }, tr(user.language, `ask_rw_${action}`));
+  const min = Number((await getSetting('economy'))?.referralMinWithdrawToman ?? 100000);
+  await say(user, 'rw_body', { balance: Number(user.refBalance ?? 0), total: Number(user.refEarnedTotal ?? 0), min }, buttons([
+    [btn(tr(user.language, 'btn_rw_convert'), 'rw:convert'), btn(tr(user.language, 'btn_rw_withdraw'), 'rw:withdraw')],
+  ]));
+}
+
+// ---- browsing ----
+const browse = {
+  start: startBrowsing,
+  again: async (user) => { await restartDeck(user.id); await showNextProfile(user); },
+  filter: cycleBrowseFilter,
+  async view(user, [id]) {
+    const target = await getVisibleProfile(user, id);
+    if (target) await showProfileOf(user, target);
+    else await say(user, 'profile_gone');
+  },
+  msg: (user, [id]) => askProfileMessage(user, id),
+  like: (user, [id, m]) => likeFromCard(user, id, mode(m)),
+  next: (user, [id, m]) => skipFromCard(user, id, mode(m)),
+  rep: (user, [id, m]) => askProfileReport(user, id, mode(m)),
+  async block(user, [id, m]) {
+    if (!(await getVisibleProfile(user, id))) return await say(user, 'profile_gone');
+    await blockMember(user.id, id);
+    await say(user, 'blocked_done');
+    if (m !== 'v') await showNextProfile(user, mode(m));
+  },
+  async r(user, [id, reason, m]) {
+    const target = await getVisibleProfile(user, id);
+    if (!target) return await say(user, 'profile_gone');
+    if (!REPORT_REASONS.some((r) => r.key === reason)) return;
+    const result = await reportProfile(user, target, reason);
+    if (!result.ok) return await sayReason(user, result.reason);
+    await say(user, 'report_done');
+    if (m !== 'v') await showNextProfile(user, mode(m));
+  },
+};
+
+const question = {
+  show: (user) => showDailyQuestion(user),
+  answer: askDailyAnswer,
+  list: (user, [offset]) => showAnswers(user, Math.max(0, Number(offset) || 0)),
+  report: async (user, [id]) => { await reportAnswer(user, id); await say(user, 'report_saved'); },
+};
+
+const profile = {
+  media: showMediaManager,
+  name: (user) => askFor(user, { step: 'prof_name' }, tr(user.language, 'ask_new_name')),
+  bio: (user) => askFor(user, { step: 'prof_bio' }, tr(user.language, 'ask_bio')),
+  lang: (user) => say(user, 'choose_language', {}, { reply_markup: languageKeyboard() }),
+  async tgphoto(user) { if (await useTelegramPhoto(user)) await showMediaManager(user); },
+  async clear(user) { await clearProfileMedia(user.id); await say(user, 'media_cleared'); await showMediaManager(user); },
+  async show(user) { await setState(user.id, null); user.state = null; await showProfile(user); },
+};
+profile.photo = profile.media; // buttons sent by earlier versions
+
+// Anonymous, profile and friend messages share these buttons.
+async function withMessage(user, id, handler) {
+  const message = await getReceivedMessage(user, id);
+  if (!message) return await say(user, 'profile_gone');
+  return await handler(message);
+}
+
+async function inGame(user, [kind, chatId]) {
+  const chat = await ownChat(user, chatId);
+  if (!chat || chat.status !== 'active') return;
+  if (kind === 'ttt') await startTttGame(chat, user.id, partnerIdOf(chat, user.id));
+  else if (kind === 'compat') await startCompatGame(chat, user.id, partnerIdOf(chat, user.id));
+  else await sendPromptGame(chat, kind);
+}
+
+const members = {
+  // random chat and the running chat
+  search: (user) => startRandomChat(user),
+  search_f: (user, [filter]) => startRandomChat(user, { filter, browse: false }),
+  async stop_search(user) {
+    const stopped = await stopRandomChat(user);
+    await showHomeMenu(user, stopped ? tr(user.language, 'search_cancelled') : null);
+  },
+  chat_next: goToNext,
+  chat_end: (user) => handleChatAction(user, 'chat_end'),
+  chat_report_menu: (user) => handleChatAction(user, 'chat_report_menu'),
+  async chat_block(user, [id]) {
+    const chat = await ownChat(user, id);
+    if (!chat) return;
+    await blockMember(user.id, partnerIdOf(chat, user.id));
+    if (chat.status === 'active') await endChat(chat.id, user.id, 'blocked');
+    await say(user, 'blocked_done');
+  },
+  async chat_addfriend(user, [id]) {
+    const chat = await ownChat(user, id);
+    if (!chat) return;
+    const result = await befriend(user, partnerIdOf(chat, user.id), chat.id);
+    if (result.ok) await say(user, 'friend_added');
+    else await sayReason(user, result.reason);
+  },
+  async like(user, [id]) {
+    const chat = await ownChat(user, id);
+    if (chat) await say(user, (await toggleProfileLike(user.id, partnerIdOf(chat, user.id), chat.id)).liked ? 'like_on' : 'like_off');
+  },
+  rp: chatReport,
+  async m(user, [action, chatId]) {
+    if (action !== 'recon') return await showCoins(user);
+    const result = await requestReconnect(user, chatId);
+    if (result.ok) await say(user, 'reconnect_sent');
+    else await sayReason(user, result.reason);
+  },
+  async recon(user, [answer, id]) {
+    const result = await respondReconnect(user, Number(id), answer === 'accept');
+    if (!result.ok) await sayReason(user, result.reason);
+  },
+  cgame: inGame,
+  async ttt(user, [game, version, cell]) {
+    const result = await playTttMove(user, Number(game), Number(version), Number(cell));
+    if (!result.ok) await say(user, { NOT_YOUR_TURN: 'not_your_turn', GAME_OVER: 'game_over' }[result.reason] ?? 'bad_move');
+  },
+  async cmp(user, [game, index, option], data, messageId) {
+    const result = await answerCompatQuestion(user, Number(game), Number(index), Number(option));
+    if (result.next) {
+      const extra = { parse_mode: 'HTML', reply_markup: result.next.reply_markup };
+      if (!messageId || !(await editText(user.tgId, messageId, result.next.text, extra))) await sendText(user.tgId, result.next.text, extra);
+    } else if (result.waiting) await say(user, 'answers_saved');
+    else if (!result.ok) await say(user, 'game_over');
+  },
+
+  // profiles
+  br: (user, [action, ...rest]) => browse[action]?.(user, rest),
+  likes: (user) => showNextProfile(user, 'l'),
+  alert: async (user) => { await requestOnlineAlert(user.id); await say(user, 'notify_set'); },
+  live: (user, [id]) => inviteLiveChat(user, id),
+  live_ok: (user, [id]) => acceptLiveChat(user, id),
+
+  // anonymous messages and links
+  async anon_hub(user, [action]) {
+    if (action === 'send') await askFor(user, { step: 'anon_lookup' }, tr(user.language, 'ask_anon_target'));
+    else await showAnonHub(user);
+  },
+  async anon_send(user, [id]) {
+    const target = await lookup(id);
+    if (target?.status === 'active' && target.id !== user.id) await askAnonMessage(user, target);
+    else await say(user, 'link_invalid');
+  },
+  anon_reply: (user, [id]) => withMessage(user, id, ({ id: messageId, threadId, kind, senderId }) => askFor(
+    user, { step: 'anon_reply', targetUserId: senderId, replyTo: { id: messageId, threadId, kind } }, tr(user.language, 'ask_reply'),
+  )),
+  anon_report: (user, [id]) => withMessage(user, id, (message) => say(user, 'report_why', {}, buttons([
+    ...REPORT_REASONS.filter((r) => r.key !== 'bad_name').map((r) => [btn(r[user.language] ?? r.fa, `anon_rep_ok:${message.id}:${r.key}`)]),
+    [btn(tr(user.language, 'btn_cancel_plain'), 'rp:cancel')],
+  ]))),
+  async anon_rep_ok(user, [id, reason = 'harassment']) {
+    if (!REPORT_REASONS.some((r) => r.key === reason)) return;
+    const result = await submitAnonReport(user, Number(id), reason);
+    if (result.ok) await say(user, 'report_saved', {}, buttons([[btn(tr(user.language, 'btn_block'), `anon_block:${Number(id)}`)]]));
+    else await sayReason(user, result.reason);
+  },
+  anon_block: (user, [id]) => withMessage(user, id, async (message) => {
+    await blockMember(user.id, message.senderId);
+    await say(user, 'blocked_done');
+  }),
+  link: (user, [linkMode, next]) => (['username', 'code'].includes(linkMode) ? saveLinkChoice(user, linkMode, next) : null),
+  invite: showInvite,
+
+  // friends and games
+  async frdm(user, [id]) {
+    const friend = await areFriends(user.id, id) ? await lookup(id) : null;
+    if (!friend) return await sayReason(user, 'RECIPIENT_UNAVAILABLE');
+    await askFor(user, { step: 'friend_dm', targetUserId: friend.id }, tr(user.language, 'ask_friend_message', { name: escapeHtml(friend.displayName) }));
+  },
+  async frdel(user, [id]) {
+    const friend = await areFriends(user.id, id) ? await lookup(id) : null;
+    if (!friend) return await showFriends(user);
+    await say(user, 'friend_remove_ask', { name: escapeHtml(friend.displayName) }, buttons([[
+      btn(tr(user.language, 'btn_remove'), `frdel_ok:${friend.id}`), btn(tr(user.language, 'btn_cancel_plain'), 'cancel'),
+    ]]));
+  },
+  frdel_ok: async (user, [id]) => { await removeMutualFriend(user.id, id); await say(user, 'friend_removed'); },
+  gh: (user, [action, kind]) => (action === 'pick' ? createGameLink(user, kind) : showGamesHub(user)),
+  dq: (user, [action, ...rest]) => question[action]?.(user, rest),
+
+  // coins and store
+  wallet: showCoins,
+  store: showCoins,
+  bonus: giveDailyBonus,
+  buy_menu: showBuyCoins,
+  buy_custom: askCustomCoins,
+  async buy_pkg(user, parts, data) {
+    const pkg = await db.select().from(storePackages).where(eq(storePackages.id, data.slice('buy_pkg:'.length))).get();
+    if (pkg?.active) await sellCoins(user, pkg.coins, pkg.starsPrice, pkg.id);
+  },
+  shop,
+  gift,
+  emoji: nameEmoji,
+  rw: referralWallet,
+
+  // profile and settings
+  prof: (user, [action]) => profile[action]?.(user),
+  settings: (user) => showSettings(user),
+  set: (user, [name], data, messageId) => toggleSetting(user, name, messageId),
+  async remind(user) {
+    await db.update(users).set({ remindersOff: true }).where(eq(users.id, user.id)).run();
+    await say(user, 'reminders_off_done');
+  },
+  home: (user) => showHomeMenu(user),
+};
+
+const open = {
+  lang: chooseLanguage,
+  support,
+  help_show: showHelp,
+  rules_show: (user) => say(user, 'rules_full'),
+  async cancel(user) {
+    if (user.state?.step && isRegistered(user)) await setState(user.id, null);
+    if (isRegistered(user)) await say(user, 'cancelled');
+    else if (user.state?.step === 'support_compose') { await setState(user.id, null); user.state = null; await say(user, 'cancelled'); }
+    else await resume(user);
+  },
+};
+open.reg_cancel = open.cancel; // buttons sent by earlier versions
+
+const own = (table, name) => (Object.hasOwn(table, name) ? table[name] : null);
 
 export async function routeCallback(cq) {
   if (!cq?.from || cq.from.is_bot) return;
   const data = String(cq.data ?? '');
   const { user } = await ensureUser(cq.from);
-  if (!user) {
-    await ackCallback(cq.id);
-    return;
-  }
+  if (!user) return await ackCallback(cq.id);
 
-  const ban = await getActiveBan(user.id);
-  if (ban) {
-    await ackCallback(cq.id, 'حساب شما مسدود است.', true);
-    return;
+  const [name, ...parts] = data.split(':');
+  // Banned members can still write to support.
+  if (await getActiveBan(user.id) && name !== 'support' && data !== 'cancel') {
+    return await ackCallback(cq.id, tr(user.language, 'banned_short'), true);
   }
-
-  // Always answer callback promptly so buttons stop spinning
   await ackCallback(cq.id);
+  if (name === 'adm') return await handleAdminCallback(user, data);
 
-  // Admin callbacks
-  if (data.startsWith('adm:')) {
-    await handleAdminCallback(user, data);
-    return;
-  }
+  const messageId = cq.message?.message_id ?? null;
+  const registered = isRegistered(user);
+  const handler = own(open, name);
+  if (handler) return await handler(user, parts, data, messageId);
 
-  // Inline birthday picker. Every callback is checked against the server-side
-  // draft nonce and stage; old/repeated callbacks cannot persist a date twice.
-  if (data.startsWith('bd:')) {
-    const result = await applyBirthdayCallback(user, data);
-    if (!result.ok) {
-      await sendBirthdayError(user, result.reason);
-      return;
-    }
-    if (result.cancelled) {
-      await sendText(user.tgId, tr(user.language, 'birthday_cancelled'), {
-        reply_markup: inline([[btn(tr(user.language, 'birthday_restart'), 'reg_birth_start')]]),
-      });
-      return;
-    }
-    if (result.completed) {
-      await promptRegistrationStep(user, 'reg_gender');
-      return;
-    }
-    await showBirthdayStep(user, result.draft);
-    return;
+  const signup = own(registration, name);
+  if (signup || name.startsWith('reg_')) {
+    if (registered) return await showHomeMenu(user);
+    if (await registrationClosed(user)) return;
+    return signup ? await signup(user, parts, data, messageId) : await resume(user);
   }
-  if (data === 'reg_birth_start') {
-    const draft = await restartBirthday(user);
-    await showBirthdayStep(user, draft);
-    return;
+  if (!registered) {
+    if (await registrationClosed(user)) return;
+    await say(user, 'need_registration');
+    return await resume(user);
   }
-  if (data === 'reg_cancel') {
-    await setState(user.id, null);
-    await sendText(user.tgId, tr(user.language, 'reg_cancelled'));
-    return;
-  }
-
-  // Language selection
-  if (data.startsWith('lang:')) {
-    const lang = data.slice(5);
-    if (['fa', 'en', 'ru'].includes(lang)) {
-      await db.update(users).set({ language: lang }).where(eq(users.id, user.id)).run();
-      user.language = lang;
-      if (!user.acceptedRulesAt) {
-        await promptRegistrationStep(user, 'rules');
-      } else {
-        await showHomeMenu(user, '✅ زبان ذخیره شد!');
-      }
-    }
-    return;
-  }
-
-  // Registration steps
-  if (data === 'reg_accept') {
-    if (isRegistered(user) && !user.state?.step) {
-      await showHomeMenu(user, tr(user.language, 'registration_complete'));
-      return;
-    }
-    if (!user.acceptedRulesAt) {
-      await db.update(users).set({ acceptedRulesAt: nowDate(), state: { step: 'reg_name' } }).where(eq(users.id, user.id)).run();
-      user.acceptedRulesAt = nowDate();
-      user.state = { step: 'reg_name' };
-      await promptRegistrationStep(user, 'reg_name');
-      return;
-    }
-    await promptRegistrationStep(user, nextRegistrationStep(user) ?? 'reg_name');
-    return;
-  }
-  // Obsolete photo callback is harmless and never makes a photo mandatory.
-  if (data === 'reg_skip_photo') {
-    if (isRegistered(user) && !user.state?.step) {
-      await showHomeMenu(user, tr(user.language, 'registration_complete'));
-    } else {
-      await promptRegistrationStep(user, nextRegistrationStep(user) ?? 'reg_birth');
-    }
-    return;
-  }
-  if (data.startsWith('reg_gender:')) {
-    const gender = data.slice('reg_gender:'.length);
-    if (gender !== 'male' && gender !== 'female') return;
-    if (user.state?.step !== 'reg_gender') {
-      if (isRegistered(user) && !user.state?.step) await showHomeMenu(user, tr(user.language, 'registration_complete'));
-      else await promptRegistrationStep(user, nextRegistrationStep(user) ?? 'reg_name');
-      return;
-    }
-    if (!user.birthDate || !user.acceptedRulesAt || user.age < 13) {
-      await sendText(user.tgId, tr(user.language, 'birthday_expired'));
-      return;
-    }
-    const completedAt = user.registrationCompletedAt ?? nowDate();
-    await db.update(users).set({ gender, state: null, registrationCompletedAt: completedAt }).where(eq(users.id, user.id)).run();
-    user.gender = gender;
-    user.state = null;
-    user.registrationCompletedAt = completedAt;
-    const bonus = await awardRegistrationBonus(user.id);
-    if (user.pendingFriendInvite) {
-      const { getFriendInviteOwner } = await import('../friends.js');
-      const invOwner = await getFriendInviteOwner(user.pendingFriendInvite);
-      if (invOwner && invOwner.id !== user.id) await addMutualFriend(user.id, invOwner.id);
-      await db.update(users).set({ pendingFriendInvite: null }).where(eq(users.id, user.id)).run();
-    }
-    await showHomeMenu(user, tr(user.language, 'registration_complete') + (bonus.awarded && bonus.coins > 0 ? `\n${tr(user.language, 'pay_stars', { stars: bonus.coins, coins: bonus.coins })}` : ''));
-    return;
-  }
-
-  // Search & matching
-  if (data === 'search' || data === 'search_any' || data.startsWith('search_f:')) {
-    const filter = data.startsWith('search_f:') ? data.slice('search_f:'.length) : 'everyone';
-    const res = await enqueueSearch(user, filter);
-    if (!res.ok) {
-      await sendText(user.tgId, tr(user.language, 'search_unavailable', { reason: res.reason }));
-      return;
-    }
-    await showSearchStatus(user);
-    // Attempt an immediate match pass without waiting for the 1-min cron.
-    await runMatchCycle({ maxPairs: 2 }).catch(() => {});
-    return;
-  }
-  if (data === 'stop_search') {
-    await dequeueSearch(user.id);
-    await showHomeMenu(user, tr(user.language, 'search_cancelled'));
-    return;
-  }
-  if (data === 'search_status') {
-    await showSearchStatus(user);
-    return;
-  }
-
-  // Chat controls
-  if (data === 'chat_next') {
-    const chat = await getActiveChat(user.id);
-    if (chat) await endChat(chat.id, user.id, 'next');
-    await enqueueSearch(user, 'everyone');
-    await showHomeMenu(user, tr(user.language, 'searching'));
-    await runMatchCycle({ maxPairs: 2 }).catch(() => {});
-    return;
-  }
-  if (data === 'chat_end') {
-    const chat = await getActiveChat(user.id);
-    if (chat) await endChat(chat.id, user.id, 'user_ended');
-    return;
-  }
-  if (data === 'chat_report_menu') {
-    const chat = await getActiveChat(user.id);
-    if (!chat) return;
-    const rows = REPORT_REASONS.map((r) => [btn(`🚩 ${r[user.language] ?? r.fa}`, `rp:r:${chat.id}:${r.key}`)]);
-    rows.push([btn('🚫 بلاک فوری همچت', `chat_block:${chat.id}`)]);
-    await sendText(user.tgId, '🚩 دلیل گزارش را انتخاب کن:', { reply_markup: inline(rows) });
-    return;
-  }
-  if (data.startsWith('chat_block:')) {
-    const chatId = Number(data.slice('chat_block:'.length));
-    const chat = await db.select().from(chats).where(eq(chats.id, chatId)).get();
-    if (!chat || (chat.userAId !== user.id && chat.userBId !== user.id)) return;
-    const otherId = partnerIdOf(chat, user.id);
-    await db.insert(blocks).values({ blockerId: user.id, blockedId: otherId }).onConflictDoNothing().run();
-    if (chat.status === 'active') await endChat(chat.id, user.id, 'blocked');
-    await sendText(user.tgId, '🚫 همچت بلاک شد و دیگر با او وصل نمی‌شوی.');
-    return;
-  }
-  if (data.startsWith('chat_addfriend:')) {
-    const chatId = Number(data.slice('chat_addfriend:'.length));
-    const chat = await db.select().from(chats).where(eq(chats.id, chatId)).get();
-    if (!chat || (chat.userAId !== user.id && chat.userBId !== user.id)) return;
-    const otherId = partnerIdOf(chat, user.id);
-    const res = await addMutualFriend(user.id, otherId, chat.id);
-    await sendText(user.tgId, res.ok ? '✅ به لیست دوستانت اضافه شد!' : `⚠️ ${res.reason}`);
-    return;
-  }
-  if (data.startsWith('like:')) {
-    const chatId = Number(data.slice('like:'.length));
-    const chat = await db.select().from(chats).where(eq(chats.id, chatId)).get();
-    if (!chat || (chat.userAId !== user.id && chat.userBId !== user.id)) return;
-    const otherId = partnerIdOf(chat, user.id);
-    const res = await toggleProfileLike(user.id, otherId, chat.id);
-    await sendText(user.tgId, res.liked ? '❤️ لایک ثبت شد (ناشناس).' : '🤍 لایک برداشته شد.');
-    return;
-  }
-
-  // Reconnect
-  if (data.startsWith('m:recon:')) {
-    const chatId = Number(data.slice('m:recon:'.length));
-    const res = await requestReconnect(user, chatId);
-    await sendText(user.tgId, res.ok
-      ? '✅ درخواست اتصال مجدد ارسال شد!'
-      : `⚠️ ارسال نشد (${res.reason}).`);
-    return;
-  }
-  if (data.startsWith('recon:accept:') || data.startsWith('recon:decline:')) {
-    const accept = data.startsWith('recon:accept:');
-    const reqId = Number(data.split(':')[2]);
-    const res = await respondReconnect(user, reqId, accept);
-    if (!res.ok) await sendText(user.tgId, `⚠️ ${res.reason}`);
-    return;
-  }
-
-  // Evidence-backed report flow (rp:r:<chatId>:<reason> -> rp:e:<chatId>:<reason>:<msgId> -> rp:c:<chatId>:<reason>:<msgId>)
-  if (data.startsWith('rp:r:')) {
-    const [, , chatIdStr, reason] = data.split(':');
-    const chatId = Number(chatIdStr);
-    const chat = await db.select().from(chats).where(eq(chats.id, chatId)).get();
-    if (!chat || (chat.userAId !== user.id && chat.userBId !== user.id)) return;
-    const gate = await checkReporterGates(user.id, reason === 'bad_name' ? null : chat);
-    if (!gate.ok) {
-      await sendText(user.tgId, `⚠️ الان نمی‌توانی گزارش ثبت کنی (${gate.reason}). مسدودسازی همچنان فعال است.`);
-      return;
-    }
-    if (reason === 'bad_name') {
-      await sendText(user.tgId, '🚩 گزارش نام نامناسب ثبت شود؟ (گزارش فیک باعث محدودیت می‌شود)', {
-        reply_markup: inline([
-          [btn('✅ تأیید گزارش', `rp:c:${chatId}:bad_name:0`)],
-          [btn('❌ لغو', 'rp:cancel')],
-        ]),
-      });
-      return;
-    }
-    const partnerId = partnerIdOf(chat, user.id);
-    const msgs = await getPartnerEvidenceMessages(chatId, partnerId, 6);
-    if (!msgs.length) {
-      await sendText(user.tgId, '⚠️ پیامی از همچت برای ارائه به عنوان شاهد یافت نشد.');
-      return;
-    }
-    const rows = msgs.map((m) => [
-      btn(`💬 ${(m.textContent || '[' + m.msgType + ']').slice(0, 36)}`, `rp:e:${chatId}:${reason}:${m.id}`),
-    ]);
-    rows.push([btn('❌ لغو', 'rp:cancel')]);
-    await sendText(user.tgId, '🔍 پیام شاهد همچت را انتخاب کن:', { reply_markup: inline(rows) });
-    return;
-  }
-  if (data.startsWith('rp:e:')) {
-    const [, , chatIdStr, reason, msgIdStr] = data.split(':');
-    await sendText(
-      user.tgId,
-      `⚠️ تأیید گزارش با دلیل «${reasonLabel(reason, user.language)}»\nتوجه: ثبت گزارش فیک باعث محدودیت گزارش‌دهی می‌شود.`,
-      {
-        reply_markup: inline([
-          [btn('✅ تأیید و ارسال گزارش', `rp:c:${chatIdStr}:${reason}:${msgIdStr}`)],
-          [btn('❌ لغو', 'rp:cancel')],
-        ]),
-      },
-    );
-    return;
-  }
-  if (data.startsWith('rp:c:')) {
-    const [, , chatIdStr, reason, msgIdStr] = data.split(':');
-    const msgId = Number(msgIdStr);
-    const res = await submitChatReport(user, Number(chatIdStr), reason, msgId > 0 ? [msgId] : []);
-    await sendText(user.tgId, res.ok
-      ? `✅ گزارش #${res.report.id} ثبت شد و توسط ناظرین بررسی می‌شود.`
-      : `⚠️ گزارش ثبت نشد (${res.reason}).`);
-    return;
-  }
-  if (data === 'rp:cancel') {
-    await sendText(user.tgId, '✅ گزارش لغو شد.');
-    return;
-  }
-
-  // Anonymous DM hub & actions
-  if (data === 'anon_hub:send') {
-    await setState(user.id, { step: 'anon_lookup' });
-    await sendText(user.tgId, '🔎 آیدی عددی یا @username گیرنده را بفرست (یا /cancel):');
-    return;
-  }
-  if (data === 'anon_hub:recv') {
-    await showAnonReceiveLinks(user);
-    return;
-  }
-  if (data.startsWith('anon_send:')) {
-    const targetId = Number(data.slice('anon_send:'.length));
-    await setState(user.id, { step: 'anon_send', targetUserId: targetId });
-    await sendText(user.tgId, '💌 پیامت رو بنویس (یا /cancel):');
-    return;
-  }
-  if (data.startsWith('anon_reply:')) {
-    const amId = Number(data.slice('anon_reply:'.length));
-    const am = await db.select().from(anonMessages).where(eq(anonMessages.id, amId)).get();
-    if (!am || am.ownerId !== user.id) return;
-    await setState(user.id, { step: 'anon_reply', targetUserId: am.senderId, threadId: am.threadId });
-    await sendText(user.tgId, '↩️ پاسخت رو بنویس (یا /cancel):');
-    return;
-  }
-  if (data.startsWith('anon_report:')) {
-    const amId = Number(data.slice('anon_report:'.length));
-    await sendText(user.tgId, '🚩 گزارش پیام ناشناس؟', {
-      reply_markup: inline([
-        [btn('✅ تأیید گزارش', `anon_rep_ok:${amId}`), btn('❌ لغو', 'rp:cancel')],
-      ]),
-    });
-    return;
-  }
-  if (data.startsWith('anon_rep_ok:')) {
-    const amId = Number(data.slice('anon_rep_ok:'.length));
-    const res = await submitAnonReport(user, amId, 'harassment');
-    await sendText(user.tgId, res.ok ? '✅ گزارش ثبت شد.' : `⚠️ ${res.reason}`);
-    return;
-  }
-  if (data.startsWith('anon_block:')) {
-    const amId = Number(data.slice('anon_block:'.length));
-    const am = await db.select().from(anonMessages).where(eq(anonMessages.id, amId)).get();
-    if (!am || am.ownerId !== user.id) return;
-    await db.insert(blocks).values({ blockerId: user.id, blockedId: am.senderId }).onConflictDoNothing().run();
-    await sendText(user.tgId, '🚫 فرستنده این پیام بلاک شد.');
-    return;
-  }
-
-  // Friends actions
-  if (data.startsWith('frdm:')) {
-    const fid = Number(data.slice('frdm:'.length));
-    await setState(user.id, { step: 'friend_dm', targetUserId: fid });
-    await sendText(user.tgId, '💬 پیام رایگان به دوستت رو بنویس (یا /cancel):');
-    return;
-  }
-  if (data.startsWith('frdel:')) {
-    const fid = Number(data.slice('frdel:'.length));
-    await removeMutualFriend(user.id, fid);
-    await sendText(user.tgId, '✅ از لیست دوستان حذف شد.');
-    return;
-  }
-
-  // Games hub & in-chat games
-  if (data.startsWith('gh:pick:')) {
-    const kind = data.slice('gh:pick:'.length);
-    const inv = await createGameInvite(user.id, kind);
-    const botUsername = await getBotUsername();
-    const link = botUsername ? `https://t.me/${botUsername}?start=${inv.token}` : inv.token;
-    await sendText(
-      user.tgId,
-      `🎮 لینک دعوت یک‌بارمصرف بازی ساخته شد (معتبر تا ۲۴ ساعت):\n\n${link}`,
-      { reply_markup: inline([[copyBtn('📋 کپی لینک بازی', link)]]) },
-    );
-    return;
-  }
-  if (data.startsWith('cgame:')) {
-    const [, kind, chatIdStr] = data.split(':');
-    const chat = await db.select().from(chats).where(eq(chats.id, Number(chatIdStr))).get();
-    if (!chat || chat.status !== 'active' || (chat.userAId !== user.id && chat.userBId !== user.id)) return;
-    const otherId = partnerIdOf(chat, user.id);
-    if (kind === 'ttt') await startTttGame(chat, user.id, otherId);
-    else if (kind === 'compat') await startCompatGame(chat, user.id, otherId);
-    else await sendPromptGame(chat, kind, user.language);
-    return;
-  }
-  if (data.startsWith('ttt:')) {
-    const [, gid, ver, cell] = data.split(':');
-    const res = await playTttMove(user, Number(gid), Number(ver), Number(cell));
-    if (!res.ok) await sendText(user.tgId, `⚠️ ${res.reason === 'NOT_YOUR_TURN' ? 'الان نوبت تو نیست!' : 'حرکت معتبر نیست.'}`);
-    return;
-  }
-  if (data.startsWith('cmp:')) {
-    const [, gid, qIdx, optIdx] = data.split(':');
-    const res = await answerCompatQuestion(user, Number(gid), Number(qIdx), Number(optIdx));
-    if (res.next && cq.message?.message_id) {
-      await editText(user.tgId, cq.message.message_id, res.next.text, {
-        parse_mode: 'HTML',
-        reply_markup: res.next.reply_markup,
-      });
-    } else if (res.waiting) {
-      await sendText(user.tgId, '⏳ پاسخ‌هات ثبت شد! منتظر جواب همچتت هستیم...');
-    }
-    return;
-  }
-
-  // Wallet, Stars packages & shop
-  if (data === 'wallet' || data === 'store' || data === 'm:coins') {
-    await showWalletAndStore(user);
-    return;
-  }
-  if (data === 'bonus') {
-    const res = await claimDailyBonus(user.id);
-    await sendText(user.tgId, res.ok
-      ? `🎁 پاداش روزانه: +${res.reward} سکه (استریک: ${res.streak})`
-      : '⏳ امروز قبلاً پاداش گرفتی!');
-    return;
-  }
-  if (data === 'buy_custom') {
-    await setState(user.id, { step: 'custom_coins' });
-    await sendText(user.tgId, '✏️ تعداد سکه دلخواه را وارد کن (یا /cancel):');
-    return;
-  }
-  if (data.startsWith('buy_pkg:')) {
-    const pkgId = data.slice('buy_pkg:'.length);
-    const pkg = await db.select().from(storePackages).where(eq(storePackages.id, pkgId)).get();
-    if (!pkg || !pkg.active) return;
-
-    // v2.22: Superadmin free coin grant BEFORE any invoice exists
-    const free = await grantFreeCoins(user.id, pkg.coins, { reason: `pkg:${pkg.id}` });
-    if (free) {
-      await sendText(user.tgId, `✅ (سوپرادمین) ${formatInt(pkg.coins)} سکه رایگان اضافه شد! موجودی: ${formatInt(free.balance)}`);
-      return;
-    }
-
-    const appCfg = await getSetting('app');
-    if (appCfg?.paymentsTelegramEnabled === false) {
-      await sendText(user.tgId, tr(user.language, 'pay_unavailable'));
-      return;
-    }
-    const order = await createStarOrder(user.id, pkg.coins, pkg.starsPrice, { packageId: pkg.id });
-    await api.sendInvoice({
-      chat_id: user.tgId,
-      title: pkg.labelFa,
-      description: `خرید ${pkg.coins} سکه هم‌چت`,
-      payload: order.payload,
-      currency: 'XTR',
-      prices: [{ label: `${pkg.coins} Coins`, amount: pkg.starsPrice }],
-    });
-    return;
-  }
-
-  // Digital store & gifts
-  if (data === 'shop:menu') {
-    const mono = await getSetting('monetization');
-    const rows = Object.entries(SHOP_PRODUCTS).map(([sku, meta]) => (
-      [btn(`${meta[user.language] ?? meta.fa} — ${mono?.[sku] ?? meta.defaultPrice} سکه`, `shop:quote:${sku}`)]
-    ));
-    rows.push([btn('🎨 تزئین نام (Stars)', 'emoji:menu')]);
-    await sendText(user.tgId, '💎 <b>فروشگاه محصولات هم‌چت</b>', { parse_mode: 'HTML', reply_markup: inline(rows) });
-    return;
-  }
-  if (data.startsWith('shop:quote:')) {
-    const sku = data.slice('shop:quote:'.length);
-    const q = await createQuote(user.id, sku);
-    if (!q.ok) { await sendText(user.tgId, `⚠️ ${q.reason}`); return; }
-    await sendText(user.tgId, `آیا خرید این محصول به قیمت <b>${q.quote.finalPrice}</b> سکه تأیید شود؟`, {
-      parse_mode: 'HTML',
-      reply_markup: inline([
-        [btn('✅ تأیید خرید', `shop:confirm:${q.quote.id}`), btn('❌ لغو', 'shop:menu')],
-      ]),
-    });
-    return;
-  }
-  if (data.startsWith('shop:confirm:')) {
-    const qid = data.slice('shop:confirm:'.length);
-    const res = await confirmQuote(user, qid);
-    await sendText(user.tgId, res.ok
-      ? `✅ خرید انجام شد! موجودی جدید: ${formatInt(res.balance)} سکه`
-      : `⚠️ خرید ناموفق (${res.reason}).`);
-    return;
-  }
-  if (data.startsWith('gift:menu:')) {
-    const chatId = Number(data.slice('gift:menu:'.length));
-    const mono = await getSetting('monetization');
-    const rows = GIFT_ORDER.map((sku) => {
-      const g = VISUAL_GIFTS[sku];
-      return [btn(`${g.emoji} ${g[user.language] ?? g.fa} — ${mono?.[sku] ?? 5} سکه`, `gift:send:${chatId}:${sku}`)];
-    });
-    const summary = await getGiftSummary(user.id);
-    await sendText(
-      user.tgId,
-      `🎁 <b>ارسال هدیه به همچت</b>\nهدیه‌های دریافتی تو: ${summary.totalVisual}`,
-      { parse_mode: 'HTML', reply_markup: inline(rows) },
-    );
-    return;
-  }
-  if (data.startsWith('gift:send:')) {
-    const [, , chatIdStr, sku] = data.split(':');
-    const chat = await db.select().from(chats).where(eq(chats.id, Number(chatIdStr))).get();
-    if (!chat || (chat.userAId !== user.id && chat.userBId !== user.id)) return;
-    const recipientId = partnerIdOf(chat, user.id);
-    const q = await createQuote(user.id, sku, { recipientId, chatId: chat.id });
-    if (!q.ok) { await sendText(user.tgId, `⚠️ ${q.reason}`); return; }
-    await sendText(user.tgId, `ارسال ${VISUAL_GIFTS[sku]?.emoji ?? '🎁'} به قیمت <b>${q.quote.finalPrice}</b> سکه؟`, {
-      parse_mode: 'HTML',
-      reply_markup: inline([[btn('✅ تأیید و ارسال', `shop:confirm:${q.quote.id}`), btn('❌ لغو', 'rp:cancel')]]),
-    });
-    return;
-  }
-
-  // Name-emoji sets (Stars)
-  if (data === 'emoji:menu') {
-    const owned = await getOwnedEmojiSets(user.id);
-    const rows = Object.entries(EMOJI_SETS).map(([key, meta]) => [
-      btn(
-        `${meta.emoji} ${meta[user.language] ?? meta.fa} ${owned.has(key) ? '✅' : '(⭐ Stars)'}`,
-        owned.has(key) ? `emoji:set:${key}` : `emoji:buy:${key}`,
-      ),
-    ]);
-    rows.push([btn('✖️ حذف تزئین نام', 'emoji:set:')]);
-    await sendText(user.tgId, '🎨 <b>تزئین ایموجی نام</b>', { parse_mode: 'HTML', reply_markup: inline(rows) });
-    return;
-  }
-  if (data.startsWith('emoji:set:')) {
-    const key = data.slice('emoji:set:'.length);
-    if (key && !(await getOwnedEmojiSets(user.id)).has(key)) return;
-    await db.update(memberProfiles).set({ nameEmoji: key, updatedAt: nowDate() }).where(eq(memberProfiles.userId, user.id)).run();
-    await sendText(user.tgId, key ? `✅ تزئین «${EMOJI_SETS[key].emoji}» فعال شد!` : '✅ تزئین نام حذف شد.');
-    return;
-  }
-  if (data.startsWith('emoji:buy:')) {
-    const key = data.slice('emoji:buy:'.length);
-    const res = await createEmojiSetOrder(user, key);
-    if (!res.ok) { await sendText(user.tgId, `⚠️ ${res.reason}`); return; }
-    await api.sendInvoice({
-      chat_id: user.tgId,
-      title: `🎨 تزئین نام: ${EMOJI_SETS[key].fa}`,
-      description: 'مالکیت دائمی تزئین ایموجی نام',
-      payload: res.order.payload,
-      currency: 'XTR',
-      prices: [{ label: key, amount: res.order.amount }],
-    });
-    return;
-  }
-
-  // Referral wallet
-  if (data === 'rw:home') {
-    const econ = await getSetting('economy');
-    const minW = Number(econ?.referralMinWithdrawToman ?? 100000);
-    await sendText(
-      user.tgId,
-      `💵 <b>کیف پول درآمد دعوت</b>\n\n` +
-      `موجودی قابل برداشت: <b>${formatInt(user.refBalance)}</b> تومان\n` +
-      `کل درآمد: <b>${formatInt(user.refEarnedTotal)}</b> تومان\n` +
-      `حداقل برداشت: ${formatInt(minW)} تومان`,
-      {
-        parse_mode: 'HTML',
-        reply_markup: inline([
-          [btn('🪙 تبدیل به سکه', 'rw:convert'), btn('🏦 درخواست برداشت', 'rw:withdraw')],
-        ]),
-      },
-    );
-    return;
-  }
-  if (data === 'rw:convert') {
-    await setState(user.id, { step: 'rw_convert' });
-    await sendText(user.tgId, '🪙 مبلغ (تومان) برای تبدیل به سکه را بفرست:');
-    return;
-  }
-  if (data === 'rw:withdraw') {
-    await setState(user.id, { step: 'rw_withdraw' });
-    await sendText(user.tgId, '🏦 شماره کارت ۱۶ رقمی یا شبا (IR...) را بفرست:');
-    return;
-  }
-
-  // Profile edits
-  if (data === 'prof:name') { await setState(user.id, { step: 'prof_name' }); await sendText(user.tgId, '✏️ نام نمایشی جدید:'); return; }
-  if (data === 'prof:bio') { await setState(user.id, { step: 'prof_bio' }); await sendText(user.tgId, '📝 بیوگرافی جدید (حداکثر ۱۲۰ حرف):'); return; }
-  if (data === 'prof:photo') { await setState(user.id, { step: 'prof_photo' }); await sendText(user.tgId, '📷 عکس پروفایل جدید را بفرست:'); return; }
-  if (data === 'prof:lang') { await sendText(user.tgId, '🌐 زبان را انتخاب کن:', { reply_markup: languageKeyboard() }); return; }
-  if (data === 'help_show') { await sendText(user.tgId, tr(user.language, 'help_body')); return; }
-  if (data === 'support:new' || data === 'support:menu:general' || data === 'support:menu:payment') {
-    await showSupportMenu(user, data.endsWith('payment') ? 'payment' : 'general');
-    return;
-  }
-  if (data === 'support:create' || data === 'support:create:payment') {
-    const kind = data.endsWith('payment') ? 'payment' : 'general';
-    const result = await beginSupportTicket(user, kind);
-    if (!result.ok) {
-      await sendText(user.tgId, tr(user.language, 'support_ticket_rate'));
-      return;
-    }
-    if (result.duplicate) await sendText(user.tgId, tr(user.language, 'support_ticket_exists', { id: result.ticket?.id ?? '—' }));
-    return;
-  }
-  if (data.startsWith('support:status:')) {
-    const ticketId = Number(data.slice('support:status:'.length));
-    const tickets = await listSupportTickets({ userId: user.id, limit: 100 });
-    const ticket = tickets.find((item) => item.id === ticketId);
-    if (!ticket) { await sendText(user.tgId, tr(user.language, 'payment_invalid')); return; }
-    const messages = ticket.resolution ? `\n${tr(user.language, 'support_resolution_sent', { id: ticket.id, status: ticket.status, resolution: ticket.resolution })}` : '';
-    await sendText(user.tgId, `${tr(user.language, 'support_status_line', { id: ticket.id, kind: ticket.kind, status: ticket.status })}${messages}`);
-    return;
-  }
+  await own(members, name)?.(user, parts, data, messageId);
 }

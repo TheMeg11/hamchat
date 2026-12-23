@@ -6,6 +6,7 @@ import { getSetting } from './config.js';
 import { debitCoins, creditCoins } from './economy.js';
 import { isBlockedPair, formatPartnerCard, getActiveChat, createChatAtomic } from './matching.js';
 import { sendText } from './outbox.js';
+import { tr } from './i18n.js';
 import { inline, btn, chatReplyKeyboard, matchCardKeyboard } from './keyboards.js';
 import { addSeconds, nowDate } from './text.js';
 
@@ -62,21 +63,29 @@ export async function requestReconnect(requester, chatId) {
     return { ok: false, reason: 'ALREADY_REQUESTED' };
   }
 
-  await sendText(
-    target.tgId,
-    target.language === 'en'
-      ? `🔄 Your previous chat partner wants to reconnect! Accept?`
-      : `🔄 همچت قبلیت درخواست اتصال مجدد داده! می‌خوای دوباره چت کنین؟`,
-    {
-      reply_markup: inline([
-        [
-          btn(target.language === 'en' ? '✅ Accept' : '✅ قبول', `recon:accept:${req.id}`),
-          btn(target.language === 'en' ? '❌ Decline' : '❌ رد', `recon:decline:${req.id}`),
-        ],
-      ]),
-    },
-  );
+  await sendText(target.tgId, tr(target.language, 'reconnect_ask'), {
+    reply_markup: inline([[
+      btn(tr(target.language, 'btn_accept'), `recon:accept:${req.id}`),
+      btn(tr(target.language, 'btn_decline'), `recon:decline:${req.id}`),
+    ]]),
+  });
   return { ok: true, request: req, charged: debit.charged };
+}
+
+// Closes an unanswered request and gives the coins back. The reference makes the
+// refund idempotent, whoever notices the expiry first.
+export async function expireReconnect(req) {
+  const [claimed] = await db.update(reconnectRequests).set({ status: 'expired' })
+    .where(and(eq(reconnectRequests.id, req.id), eq(reconnectRequests.status, 'pending'))).returning();
+  if (!claimed) return false;
+  if (req.costCoins > 0) {
+    await creditCoins(req.requesterId, req.costCoins, 'reconnect_refund', { reference: `reconexp:${req.id}` });
+    const requester = await db.select().from(users).where(eq(users.id, req.requesterId)).get();
+    if (requester && !requester.botBlocked) {
+      await sendText(requester.tgId, tr(requester.language, 'reconnect_expired', { coins: req.costCoins })).catch(() => {});
+    }
+  }
+  return true;
 }
 
 export async function respondReconnect(targetUser, reqId, accept) {
@@ -85,10 +94,7 @@ export async function respondReconnect(targetUser, reqId, accept) {
     return { ok: false, reason: 'NOT_PENDING' };
   }
   if (req.expiresAt && req.expiresAt.getTime() < Date.now()) {
-    await db.update(reconnectRequests).set({ status: 'expired' }).where(eq(reconnectRequests.id, req.id)).run();
-    if (req.costCoins > 0) {
-      await creditCoins(req.requesterId, req.costCoins, 'reconnect_refund', { reference: `reconexp:${req.id}` });
-    }
+    await expireReconnect(req);
     return { ok: false, reason: 'EXPIRED' };
   }
 
@@ -113,16 +119,15 @@ export async function respondReconnect(targetUser, reqId, accept) {
       await creditCoins(req.requesterId, req.costCoins, 'reconnect_refund', { reference: `recondec:${req.id}` });
     }
     if (requester && !requester.botBlocked) {
-      await sendText(requester.tgId, requester.language === 'en'
-        ? '❌ Your reconnect request was declined. Any coins were refunded.'
-        : '❌ درخواست اتصال مجدد رد شد. سکه‌ها برگشت داده شد.');
+      await sendText(requester.tgId, tr(requester.language, 'reconnect_declined'));
     }
     return { ok: true, accepted: false };
   }
 
   const created = await createChatAtomic(req.requesterId, req.targetId, { kind: 'anon' });
   if (!created.ok) {
-    await db.update(reconnectRequests).set({ status: 'pending' }).where(eq(reconnectRequests.id, req.id)).run();
+    // The coins go back below, so the request must not stay open for free.
+    await db.update(reconnectRequests).set({ status: 'expired' }).where(eq(reconnectRequests.id, req.id)).run();
     if (req.costCoins > 0) {
       await creditCoins(req.requesterId, req.costCoins, 'reconnect_refund', { reference: `reconfail:${req.id}` });
     }
@@ -135,7 +140,7 @@ export async function respondReconnect(targetUser, reqId, accept) {
       parse_mode: 'HTML',
       reply_markup: matchCardKeyboard(requester.language, newChat.id),
     });
-    await sendText(requester.tgId, '💬 گفت‌وگوی دوباره شروع شد!', {
+    await sendText(requester.tgId, tr(requester.language, 'chat_instructions'), {
       reply_markup: chatReplyKeyboard(requester.language),
     });
   }
@@ -143,7 +148,7 @@ export async function respondReconnect(targetUser, reqId, accept) {
     parse_mode: 'HTML',
     reply_markup: matchCardKeyboard(targetUser.language, newChat.id),
   });
-  await sendText(targetUser.tgId, '💬 گفت‌وگوی دوباره شروع شد!', {
+  await sendText(targetUser.tgId, tr(targetUser.language, 'chat_instructions'), {
     reply_markup: chatReplyKeyboard(targetUser.language),
   });
   return { ok: true, accepted: true, chat: newChat };

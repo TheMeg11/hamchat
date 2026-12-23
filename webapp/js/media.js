@@ -20,6 +20,14 @@ export function bubbles(messages, participants, rightId) {
   })}</div>`;
 }
 
+// Photos and videos of a profile, opened one by one like message media.
+export function mediaList(items) {
+  return items.map(({ kind, fileId }) => {
+    const [label, ic] = MEDIA[kind] ?? [kind, 'file'];
+    return html`<div class="cell"><div class="msg-media" data-file="${fileId}" data-kind="${kind}"><span>${icon(ic)} ${label}</span><div><button class="btn btn-soft" data-act="media-show">نمایش</button><button class="btn btn-soft" data-act="media-send">ارسال به چت من</button></div></div></div>`;
+  });
+}
+
 export const mediaActions = {
   'media-show': (_d, button) => run(button, async () => {
     const box = button.closest('.msg-media');

@@ -7,6 +7,7 @@ import {
   operationKey, requireReason, sanctionBlock, unbanUser,
 } from '../lib/adminOps.js';
 import { creditCoins, debitCoins } from '../lib/economy.js';
+import { clearProfileMedia } from '../lib/profile.js';
 import { allowAction } from '../lib/rateGate.js';
 
 function unwrap(res) {
@@ -124,13 +125,23 @@ const ACTIONS = {
     const target = await loadTarget(input.userId);
     const blocked = await sanctionBlock(target, admin.role);
     if (blocked) throw new EndpointError(blocked, { code: blocked });
-    const fields = { name: { displayName: `کاربر ${target.publicId ?? target.id}` }, bio: { bio: null }, photo: { photoFileId: null } };
+    const fields = { name: { displayName: `کاربر ${target.publicId ?? target.id}` }, bio: { bio: null }, photo: {} };
     const field = String(input.field ?? '');
     if (!Object.hasOwn(fields, field)) throw new EndpointError('Unknown profile field', { code: 'INVALID_FIELD' });
-    await db.update(users).set(fields[field]).where(eq(users.id, target.id)).run();
+    if (field === 'photo') await clearProfileMedia(target.id);
+    else await db.update(users).set(fields[field]).where(eq(users.id, target.id)).run();
     await logAudit(admin.tgId, admin.role, 'users.profile_reset', 'user', String(target.id), {
       field, previous: field === 'name' ? target.displayName : field === 'bio' ? target.bio : null,
     });
+    return { ok: true };
+  },
+
+  // Media is hidden after several reports; this shows it to members again.
+  async restore_media(input, ctx) {
+    const admin = await requireEndpointAdmin(ctx, 'reports.resolve');
+    const target = await loadTarget(input.userId);
+    await db.update(users).set({ mediaHidden: false }).where(eq(users.id, target.id)).run();
+    await logAudit(admin.tgId, admin.role, 'users.media_restored', 'user', String(target.id));
     return { ok: true };
   },
 

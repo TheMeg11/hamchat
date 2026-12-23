@@ -13,12 +13,12 @@ const PAGES = {
     ['محدودیت‌ها', [n('app', 'maxMessageLength', 'حداکثر طول پیام', 100, 4096), n('growth', 'maxFriends', 'حداکثر تعداد دوست', 1), n('privacy', 'chatRetentionDays', 'نگهداری پیام‌ها (روز)', 7, 3650, 'پیام‌های قدیمی‌تر در نگهداری روزانه حذف می‌شوند.')]],
   ] },
   economy: { title: 'سکه و پاداش', groups: [
-    ['هزینه‌ها (سکه)', [n('economy', 'messageCost', 'هر پیام'), n('economy', 'genderFilterMatchCost', 'جستجو با فیلتر جنسیت')]],
-    ['پاداش‌ها (سکه)', [n('economy', 'initialReward', 'هدیه ثبت‌نام'), n('economy', 'dailyBonus', 'پاداش روزانه'), n('economy', 'birthdayReward', 'هدیه تولد'), n('economy', 'referralRewardPerParty', 'دعوت، برای هر طرف')]],
+    ['هزینه‌ها (سکه)', [n('economy', 'messageCost', 'هر پیام'), n('economy', 'genderFilterMatchCost', 'جستجو با فیلتر جنسیت'), n('economy', 'freeProfileMessages', 'پیام رایگان به پروفایل‌ها (در روز)')]],
+    ['پاداش‌ها (سکه)', [n('economy', 'initialReward', 'هدیه ثبت‌نام'), n('economy', 'dailyBonus', 'پاداش روزانه'), n('economy', 'dailyQuestionReward', 'جواب سؤال روز'), n('economy', 'birthdayReward', 'هدیه تولد'), n('economy', 'referralRewardPerParty', 'دعوت، برای هر طرف')]],
     ['پورسانت دعوت', [n('economy', 'referralCommissionPercent', 'درصد از خرید', 0, 100), n('economy', 'referralMinWithdrawToman', 'حداقل برداشت (تومان)')]],
   ] },
   matching: { title: 'جفت‌یابی', groups: [
-    ['', [t('matching', 'enabled', 'جستجوی هم‌صحبت'), t('matching', 'ageGroupSeparation', 'جدا کردن گروه‌های سنی')]],
+    ['', [t('matching', 'enabled', 'چت رندوم')]],
     ['زمان و ظرفیت', [n('matching', 'maxQueueSize', 'ظرفیت صف', 1), n('matching', 'searchTimeoutSec', 'مهلت جستجو (ثانیه)', 60), n('matching', 'idleTimeoutSec', 'پایان گفتگوی بی‌فعالیت (ثانیه)', 120), n('matching', 'repeatMatchCooldownMin', 'فاصله جفت تکراری (دقیقه)')]],
   ] },
   moderation: { title: 'نظارت خودکار', groups: [

@@ -13,12 +13,13 @@ npm run check
 
 `npm run check` performs syntax, import, module-size, platform-rule, schedule, endpoint, and localization checks without deploying anything.
 
-Latest local result for this implementation: **60 tests passed, 0 failed**. The static check passed for **97 tgcloud modules** and **16 webapp files**. These are local isolated results, not a deployed or production smoke test.
+Latest local result for this implementation: **78 tests passed, 0 failed**. The static check passed for **111 tgcloud modules** and **16 webapp files**. These are local isolated results, not a deployed or production smoke test.
 
 ## Coverage map
 
 - `tests/birthday.test.mjs`: Jalali/Gregorian round trips, leap-day/month boundaries, picker persistence, navigation/replay, expiry, impossible/future dates, and age validation.
-- `tests/registration.test.mjs`: canonical registration requirements, optional-photo resume, incomplete matchmaking rejection, and stale callback protection.
+- `tests/flows.test.mjs`: every member flow as a user sees it, plus a crawler that presses every reachable button in Persian, English, and Russian.
+- `tests/registration.test.mjs`: canonical registration requirements, resuming, optional media, final confirmation, incomplete matchmaking rejection, and stale callback protection.
 - `tests/recovery.test.mjs`: concurrent chat claims, cancellation during a queue claim, orphaned participant cleanup/repair for later chats, outbox ambiguity/throttling, broadcast resume/cancellation, and task lease recovery.
 - `tests/economy.test.mjs`: guarded wallet operations, fee policy, Stars validation/idempotency, interrupted order/fulfillment recovery, gift invariants, and existing automatic-refund behavior.
 - `tests/refunds.test.mjs`: refund dry-run/RBAC, replay, definitive versus ambiguous Telegram failures, stale attempts, and legacy payment review.

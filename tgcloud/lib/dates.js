@@ -190,8 +190,19 @@ export function computeAge(birthYear, birthMonth, birthDay, now = new Date()) {
   return age;
 }
 
-export function ageGroupFor(age) {
-  return age < 18 ? '13-17' : '18-60';
+// The bot is for adults only. Every age gate reads these two constants.
+export const MIN_AGE = 18;
+export const MAX_AGE = 90;
+
+export function ageFromBirthDate(value, now = new Date()) {
+  const date = parseCanonicalDate(value);
+  return date ? computeAge(date.gy, date.gm, date.gd, now) : 0;
+}
+
+// Unix seconds of the last midnight in Tehran (UTC+03:30, no DST since 2022).
+export function tehranDayStart(now = new Date()) {
+  const sec = Math.floor(now.getTime() / 1000);
+  return Math.floor((sec + 12600) / 86400) * 86400 - 12600;
 }
 
 export function isBirthdayToday(birthMonth, birthDay, now = new Date()) {
