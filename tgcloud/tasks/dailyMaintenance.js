@@ -1,8 +1,10 @@
 // Daily bounded retention and operational cleanup.
 import { db } from 'sdk';
 import { and, sql } from 'sdk/db';
-import { chatMessages, outboundMessages, invoiceOrders, shopQuotes, recentPairs } from '../schema.js';
+import { outboundMessages, invoiceOrders, shopQuotes, recentPairs } from '../schema.js';
+import { destroyExpiredBackups } from '../lib/backup.js';
 import { getSetting } from '../lib/config.js';
+import { pruneProfileViews } from '../lib/discover.js';
 import { withTaskObservability } from '../lib/taskObservability.js';
 
 async function daily() {
@@ -24,7 +26,16 @@ async function daily() {
   const cutoffSec = nowSec - retentionDays * 86400;
   await db.run(sql`DELETE FROM chat_messages WHERE id IN (SELECT id FROM chat_messages WHERE created_at < ${cutoffSec} LIMIT 5000)`);
 
-  return { ok: true };
+  await pruneProfileViews();
+  const backupsExpired = await destroyExpiredBackups();
+  // Nothing reads these any more; they would only grow.
+  await db.run(sql`DELETE FROM task_runs WHERE id IN (SELECT id FROM task_runs WHERE started_at < ${nowSec - 30 * 86400} AND id NOT IN (SELECT MAX(id) FROM task_runs GROUP BY task_name) LIMIT 5000)`);
+  await db.run(sql`DELETE FROM queue_entries WHERE status NOT IN ('waiting', 'matching') AND updated_at < ${nowSec - 7 * 86400}`);
+  await db.run(sql`DELETE FROM admin_notifications WHERE created_at < ${nowSec - 90 * 86400}`);
+  await db.run(sql`DELETE FROM security_events WHERE kind = 'runtime_error' AND created_at < ${nowSec - 30 * 86400}`);
+  await db.run(sql`DELETE FROM member_notices WHERE created_at < ${nowSec - 90 * 86400}`);
+
+  return { ok: true, backupsExpired };
 }
 
 export default async function (_input, _ctx) {

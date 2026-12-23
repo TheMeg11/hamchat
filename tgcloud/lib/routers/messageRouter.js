@@ -220,7 +220,8 @@ export async function routeMessage(msg) {
   }
 
   const { user } = await ensureUser(msg.from);
-  if (!user) return;
+  // Being removed right now; the account is gone within a moment.
+  if (!user || user.status === 'deleted') return;
   const lang = user.language;
   const text = typeof msg.text === 'string' ? msg.text.trim() : '';
   const [first] = text.split(/\s+/);

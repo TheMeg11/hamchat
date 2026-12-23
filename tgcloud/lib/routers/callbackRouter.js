@@ -437,7 +437,7 @@ export async function routeCallback(cq) {
   if (!cq?.from || cq.from.is_bot) return;
   const data = String(cq.data ?? '');
   const { user } = await ensureUser(cq.from);
-  if (!user) return await ackCallback(cq.id);
+  if (!user || user.status === 'deleted') return await ackCallback(cq.id);
 
   const [name, ...parts] = data.split(':');
   // Banned members can still write to support.

@@ -7,6 +7,7 @@ import { enforceSearchTimeouts, recoverMatching, runMatchCycle } from '../lib/ma
 import { enforceIdleChats } from '../lib/chat.js';
 import { expireBan } from '../lib/users.js';
 import { finishQuotes } from '../lib/commerce.js';
+import { resumeDeletions } from '../lib/deletion.js';
 import { finishPayments } from '../lib/economy.js';
 import { finishGrants } from '../lib/entitlements.js';
 import { expireReconnect } from '../lib/reconnect.js';
@@ -36,6 +37,7 @@ async function tick() {
   await finishPayments();
   await finishQuotes();
   await finishGrants();
+  await resumeDeletions();
   await greetBirthdays();
   await sendInactiveReminders();
   await enforceIdleChats();
