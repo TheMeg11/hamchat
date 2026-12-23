@@ -539,6 +539,7 @@ export async function runLogicalBackup({ targetTgId = null, triggeredBy = 'sched
 
 export async function listRecentBackups(limit = 20) {
   const rows = await db.select().from(schema.backupRecords).orderBy(desc(schema.backupRecords.createdAt)).limit(Math.max(1, Math.min(100, Number(limit) || 20))).all();
-  // Even a wrapped key has no business in the panel.
-  return rows.map(({ wrappedKey, ...row }) => ({ ...row, readable: Boolean(wrappedKey) }));
+  // Even a wrapped key has no business in the panel. Backups from before the
+  // separate keys, and forwarded ones, have none here and can be read all the same.
+  return rows.map(({ wrappedKey: _wrappedKey, ...row }) => ({ ...row, readable: Boolean(row.keyReference && !row.keyDestroyedAt) }));
 }

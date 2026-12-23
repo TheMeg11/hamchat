@@ -445,8 +445,7 @@ async function makePair(a, b, now) {
     return null;
   }
   // A half-written step must not swallow the first chat message.
-  await db.run(sql`UPDATE users SET total_chats = total_chats + 1,
-    state = CASE WHEN state LIKE '%"step":"adm_%' THEN state ELSE NULL END WHERE id IN (${a.userId}, ${b.userId})`);
+  await db.run(sql`UPDATE users SET state = NULL WHERE id IN (${a.userId}, ${b.userId}) AND state NOT LIKE '%"step":"adm_%'`);
   await recordAnalyticsEvent('match_found', {
     at: nowDate(), value: Math.round(Math.max(0, 2 * now - a.createdSec - b.createdSec) / 2), dedupeKey: `match:${chat.id}`,
   });
@@ -455,7 +454,11 @@ async function makePair(a, b, now) {
 
 async function deliverPair(pair, onRequeue) {
   const result = await deliverMatch(pair);
-  if (result.ok) return true;
+  if (result.ok) {
+    // Only a chat both were told about counts; report trust depends on this number.
+    await db.run(sql`UPDATE users SET total_chats = total_chats + 1 WHERE id IN (${pair.aId}, ${pair.bId})`);
+    return true;
+  }
   await undoMatch(pair.chat.id, result.reason ?? 'delivery_failed');
   await recordAnalyticsEvent('match_rejected', { at: nowDate(), dedupeKey: `matchfailed:${pair.chat.id}` });
   const back = await db.select({ userId: queueEntries.userId }).from(queueEntries)

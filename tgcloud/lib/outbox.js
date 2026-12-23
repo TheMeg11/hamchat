@@ -36,7 +36,7 @@ export async function enqueueOutbound(chatId, method, params, { priority = 5, de
 
 // A member is waiting for this message, so do not leave it to the next cron
 // minute. One wake-up per second is enough for everything queued meanwhile.
-async function drainSoon(delay) {
+export async function drainSoon(delay) {
   try {
     if (await allowAction('drain', 'outbox', 1, 1)) await tasks.enqueue('drainOutbox', {}, { delay: Math.min(60, delay + 1) });
   } catch (error) {

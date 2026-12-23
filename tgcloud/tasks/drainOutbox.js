@@ -4,7 +4,7 @@
 import { api, db, BotApiError } from 'sdk';
 import { eq, and, or, asc, sql } from 'sdk/db';
 import { outboundMessages } from '../schema.js';
-import { markUserBlocked } from '../lib/outbox.js';
+import { drainSoon, markUserBlocked } from '../lib/outbox.js';
 import { setChatCooldown, isChatCoolingDown } from '../lib/rateGate.js';
 import { addSeconds, nowDate } from '../lib/text.js';
 import { withTaskObservability } from '../lib/taskObservability.js';
@@ -94,7 +94,16 @@ async function drain() {
   let failed = 0;
 
   for (const candidate of candidates) {
-    if (!canClaim(candidate, nowSec) || await isChatCoolingDown(candidate.chatId)) continue;
+    if (!canClaim(candidate, nowSec)) continue;
+    if (await isChatCoolingDown(candidate.chatId)) {
+      // Out of the way for a moment. Left in front, a few busy chats would fill
+      // every batch and nobody else's messages would ever be sent.
+      await db.update(outboundMessages).set({ nextAttemptAt: addSeconds(now, 5) }).where(and(
+        eq(outboundMessages.chatId, candidate.chatId), sql`${outboundMessages.status} IN ('pending', 'retryable')`,
+        sql`${outboundMessages.nextAttemptAt} <= ${nowSec}`,
+      )).run();
+      continue;
+    }
     const leaseUntil = addSeconds(now, LEASE_SEC);
     const [row] = await db.update(outboundMessages).set({
       status: 'processing', leaseUntil,
@@ -167,12 +176,9 @@ async function drain() {
       }
     }
   }
+  // A full batch means there is more; do not leave it to the next minute.
+  if (candidates.length === BATCH_SIZE * 2) await drainSoon(1);
   return { ok: true, delivered, retried, failed, ambiguousRecovered };
-}
-
-export async function listAmbiguousOutbox(limit = 50) {
-  return await db.select().from(outboundMessages).where(eq(outboundMessages.status, 'ambiguous'))
-    .orderBy(asc(outboundMessages.id)).limit(Math.max(1, Math.min(100, Number(limit) || 50))).all();
 }
 
 export default async function (_input, _ctx) {

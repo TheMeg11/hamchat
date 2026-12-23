@@ -11,6 +11,7 @@ import {
 import { OWNER_IDS_KV_KEY, seedDefaults } from '../tgcloud/lib/config.js';
 import { adjustCoins, applyGrant } from '../tgcloud/lib/adminOps.js';
 import { confirmQuote, createQuote, finishQuotes } from '../tgcloud/lib/commerce.js';
+import { createChatAtomic } from '../tgcloud/lib/matching.js';
 import { createStarOrder, finishPayments, settleStarPayment } from '../tgcloud/lib/economy.js';
 import { finishGrants, grantPeriod } from '../tgcloud/lib/entitlements.js';
 import { classifyError, recordError } from '../tgcloud/lib/health.js';
@@ -148,6 +149,30 @@ test('VIP for a friend: paid once, given once, both sides are told', async () =>
   near((await profileOf(mina.id)).vipUntil, now() + 30 * DAY);
   assert.equal((await db.select().from(giftEvents).all()).length, 1);
   assert.equal(sentTo(mina).filter((text) => /Sara برات هدیه فرستاد/.test(text)).length, 1);
+});
+
+test('a gift that did not arrive is paid back once', async () => {
+  const [sara, mina] = [await plain(617, 'Sara'), await plain(618, 'Mina')];
+  await setCoins(sara.id, 500);
+  const { chat } = await createChatAtomic(sara.id, mina.id);
+  const { quote } = await createQuote(sara.id, 'rose', { recipientId: mina.id, chatId: chat.id });
+  setApiHandler((method, params) => { if (Number(params?.chat_id) === mina.tgId) throw new BotApiError(403, 'blocked'); });
+  assert.equal((await confirmQuote(sara, quote.id)).refunded, true);
+  await confirmQuote(sara, quote.id);
+  await finishQuotes();
+  assert.equal((await userOf(sara.id)).coinBalance, 500);
+  assert.equal((await db.select().from(giftEvents).get()).status, 'refunded');
+});
+
+test('VIP for the partner of a running chat: given, and the giver stays anonymous', async () => {
+  const [sara, mina] = [await plain(619, 'Sara'), await plain(620, 'Mina')];
+  await setCoins(sara.id, 500);
+  const { chat } = await createChatAtomic(sara.id, mina.id);
+  const { quote } = await createQuote(sara.id, 'vip30', { recipientId: mina.id, chatId: chat.id });
+  assert.equal((await confirmQuote(sara, quote.id)).ok, true);
+  near((await profileOf(mina.id)).vipUntil, now() + 30 * DAY);
+  assert.equal(sentTo(mina).length, 1);
+  assert.doesNotMatch(sentTo(mina)[0], /Sara/);
 });
 
 test('no VIP gift for strangers, blocked or banned members; nothing is charged', async () => {

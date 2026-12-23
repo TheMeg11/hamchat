@@ -8,7 +8,7 @@ import {
 } from '../tgcloud/schema.js';
 import { seedDefaults, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
 import { ensureUser } from '../tgcloud/lib/users.js';
-import { createChatAtomic, enqueueSearch, runMatchCycle, dequeueSearch } from '../tgcloud/lib/matching.js';
+import { createChatAtomic, enqueueSearch, recoverMatching, runMatchCycle, dequeueSearch } from '../tgcloud/lib/matching.js';
 import drainOutbox from '../tgcloud/tasks/drainOutbox.js';
 import runBroadcast, { cancelBroadcast } from '../tgcloud/tasks/runBroadcast.js';
 import { finishTask, recoverStaleTaskRuns } from '../tgcloud/lib/taskObservability.js';
@@ -128,6 +128,72 @@ test('stale attempted outbox sends become ambiguous without a second Telegram ca
   assert.equal(apiCalls.length, 0);
   await drainOutbox({}, {});
   assert.equal(apiCalls.length, 0);
+});
+
+test('a chat Telegram slowed down does not hold up the messages of others', async () => {
+  const due = new Date(Date.now() - 1000);
+  await db.insert(outboundMessages).values(Array.from({ length: 40 }, (_, i) => ({ chatId: 9103, params: { chat_id: 9103, text: `${i}` }, nextAttemptAt: due }))).run();
+  await db.insert(outboundMessages).values({ chatId: 9104, params: { chat_id: 9104, text: 'other' }, nextAttemptAt: due }).run();
+  await cache.set('rl:chatcd:9103', true, { ttl: 3600 });
+  await cache.delete('rl:act:drain');
+  await drainOutbox({}, {});
+  await drainOutbox({}, {});
+  assert.deepEqual(apiCalls.filter((c) => c.method === 'sendMessage').map((c) => c.params.text), ['other']);
+  assert.equal(await db.$count(outboundMessages, eq(outboundMessages.status, 'pending')), 40);
+});
+
+test('people who cannot be matched with each other do not block those behind them', async () => {
+  for (let i = 0; i < 90; i++) {
+    const back = i >= 88;
+    const { user } = await ensureUser({ id: 7000 + i, first_name: `U${i}` });
+    await db.update(users).set({ status: 'active', gender: 'male', age: 25, displayName: `U${i}`, birthDate: '2000-05-05', acceptedRulesAt: new Date(), registrationCompletedAt: new Date(),
+      filterChosen: true, browseFilter: back ? 'male' : 'female' }).where(eq(users.id, user.id)).run();
+    assert.equal((await enqueueSearch(user)).ok, true);
+  }
+  assert.equal((await runMatchCycle()).matched, 1);
+  const matched = await db.select().from(queueEntries).where(eq(queueEntries.status, 'matched')).all();
+  assert.equal(matched.length, 2);
+  assert.ok(matched.every((row) => row.genderFilter === 'male'));
+});
+
+test('a claim whose worker died is released, and a match nobody was told about is announced', async () => {
+  const people = [];
+  for (const id of [7201, 7202, 7203, 7204]) {
+    const { user } = await ensureUser({ id, first_name: `U${id}` });
+    await db.update(users).set({ status: 'active', gender: id % 2 ? 'male' : 'female', age: 25, displayName: `U${id}`, birthDate: '2000-05-05', acceptedRulesAt: new Date(), registrationCompletedAt: new Date() }).where(eq(users.id, user.id)).run();
+    await enqueueSearch(user);
+    people.push(user.id);
+  }
+  const old = new Date(Date.now() - 200_000);
+  const set = (id, values) => db.update(queueEntries).set({ updatedAt: old, ...values }).where(eq(queueEntries.userId, id)).run();
+  const { chat } = await createChatAtomic(people[2], people[3]);
+  await set(people[0], { status: 'matching', claimToken: 'dead' });
+  await set(people[2], { status: 'matched', chatId: chat.id });
+  await set(people[3], { status: 'matched', chatId: chat.id });
+  apiCalls.length = 0;
+  await recoverMatching();
+  const states = await db.select().from(queueEntries).orderBy(asc(queueEntries.userId)).all();
+  assert.deepEqual(states.map((row) => row.status), ['waiting', 'waiting', 'matched', 'matched']);
+  assert.ok(states[2].notifiedAt && states[3].notifiedAt);
+  const told = apiCalls.filter((c) => /^send/.test(c.method)).map((c) => Number(c.params.chat_id));
+  assert.ok(told.includes(7203) && told.includes(7204) && !told.includes(7201));
+  apiCalls.length = 0;
+  await recoverMatching();
+  assert.equal(apiCalls.length, 0);
+});
+
+test('a match that reaches only one of the two is undone and counts for nobody', async () => {
+  for (const id of [7301, 7302]) {
+    const { user } = await ensureUser({ id, first_name: `U${id}` });
+    await db.update(users).set({ status: 'active', gender: id % 2 ? 'male' : 'female', age: 25, displayName: `U${id}`, birthDate: '2000-05-05', acceptedRulesAt: new Date(), registrationCompletedAt: new Date() }).where(eq(users.id, user.id)).run();
+    await enqueueSearch(user);
+  }
+  setApiHandler((method, params) => { if (Number(params?.chat_id) === 7302) throw new BotApiError(403, 'blocked'); });
+  assert.equal((await runMatchCycle({ maxPairs: 1 })).matched, 0);
+  const rows = await db.select().from(users).orderBy(asc(users.id)).all();
+  assert.deepEqual(rows.map((row) => row.totalChats), [0, 0]);
+  assert.equal(await db.$count(chats, eq(chats.status, 'active')), 0);
+  assert.equal((await db.select().from(queueEntries).where(eq(queueEntries.userId, rows[0].id)).get()).status, 'waiting');
 });
 
 test('outbox throttle retries are bounded by maxAttempts', async () => {

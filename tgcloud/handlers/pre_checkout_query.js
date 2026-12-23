@@ -2,11 +2,16 @@
 // Strict 10-second deadline — bypasses outbox & rate gate completely.
 import { validateStarOrder } from '../lib/economy.js';
 import { ackPreCheckout } from '../lib/outbox.js';
+import { watched } from '../lib/health.js';
 import { recordPaymentIssue } from '../lib/paymentIssues.js';
 import { tr } from '../lib/i18n.js';
 import { getUserByTgId } from '../lib/users.js';
 
 export default async function (query) {
+  await watched('pre_checkout_query', () => answer(query));
+}
+
+async function answer(query) {
   const fromId = query?.from?.id;
   const check = await validateStarOrder(
     query?.invoice_payload,
