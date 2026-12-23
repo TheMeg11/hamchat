@@ -2,7 +2,7 @@
 
 ## What this is
 
-`tgcloud/lib/backup.js` exports the current SQLite schema as a versioned logical JSON snapshot. The current inventory contains **55 table definitions**, including users, matching/chat state, financial ledgers, support tickets, analytics, task/outbox state, refunds, and broadcast recipient progress. The inventory is shared with clean-install verification; it is not a fixed 14-table subset.
+`tgcloud/lib/backup.js` exports the current SQLite schema as a versioned logical JSON snapshot. The current inventory contains **61 table definitions**, including users, matching/chat state, financial ledgers, support tickets, analytics, task/outbox state, refunds, and broadcast recipient progress. The inventory is shared with clean-install verification; it is not a fixed 14-table subset.
 
 This is **not** a physical SQLite file, a transactionally consistent cross-table snapshot, or a production restore endpoint. Tables are read in bounded 500-row keyset pages. A write concurrent with the export can make the logical view inconsistent across tables. Use a provider-level snapshot or a controlled maintenance window when that consistency is required.
 

@@ -10,6 +10,7 @@ import {
   promoCodes,
   promoUses,
   giftEvents,
+  referrals,
 } from '../schema.js';
 import { getSetting } from './config.js';
 import { debitCoins, creditCoins, createStarOrder } from './economy.js';
@@ -17,6 +18,7 @@ import { isSuperadminUser } from './feePolicy.js';
 import { addSeconds, newToken, nowDate } from './text.js';
 import { sendText } from './outbox.js';
 import { tr } from './i18n.js';
+import { btn, inline } from './keyboards.js';
 import { THEMES } from './themes.js';
 import { normalizePromoCode } from './validators.js';
 
@@ -266,6 +268,43 @@ export async function createEmojiSetOrder(payerUser, key) {
   const stars = Math.max(1, Number(mono?.emojiStars ?? 1));
   const order = await createStarOrder(payerUser.id, 1, stars, { packageId: `emoji:${key}` });
   return { ok: true, order };
+}
+
+// VIP that is given, not bought. `purchaseId` makes it happen once.
+export async function giveVip(userId, days, purchaseId) {
+  if (days <= 0) return null;
+  const { vipUntil } = await getMemberPerks(userId);
+  const until = addSeconds(vipUntil ?? nowDate(), days * 86400);
+  const [given] = await db.insert(memberGrants).values({ userId: Number(userId), sku: 'vip30', purchaseId, expiresAt: until })
+    .onConflictDoNothing({ target: memberGrants.purchaseId }).returning({ id: memberGrants.id });
+  if (!given) return null;
+  await db.insert(memberProfiles).values({ userId: Number(userId), vipUntil: until })
+    .onConflictDoUpdate({ target: memberProfiles.userId, set: { vipUntil: until, updatedAt: nowDate() } }).run();
+  return until;
+}
+
+const inviteVipId = (userId) => `invitevip:${userId}`;
+
+// Progress towards the VIP gift for inviting; null when it is off or already given.
+export async function inviteVipProgress(userId) {
+  const [app, econ] = await Promise.all([getSetting('app'), getSetting('economy')]);
+  const goal = Number(econ?.inviteVipCount ?? 0);
+  if (goal <= 0 || app?.enableReferralSystem === false) return null;
+  if (await db.select({ id: memberGrants.id }).from(memberGrants).where(eq(memberGrants.purchaseId, inviteVipId(userId))).get()) return null;
+  const done = await db.$count(referrals, and(eq(referrals.referrerId, Number(userId)), eq(referrals.rewarded, true)));
+  return { goal, done, days: Number(econ?.inviteVipDays ?? 7) };
+}
+
+export async function giveInviteVip(userId) {
+  const progress = await inviteVipProgress(userId);
+  if (!progress || progress.done < progress.goal) return;
+  const until = await giveVip(userId, progress.days, inviteVipId(userId));
+  if (!until) return;
+  const user = await db.select().from(users).where(eq(users.id, Number(userId))).get();
+  if (!user || user.botBlocked || user.status !== 'active') return;
+  await sendText(user.tgId, tr(user.language, 'invite_vip_won', { goal: progress.goal, days: progress.days }), {
+    parse_mode: 'HTML', effect: 'party', reply_markup: inline([[btn(tr(user.language, 'btn_themes'), 'theme:menu')]]),
+  }).catch(() => {});
 }
 
 // ---- how a member looks to others: VIP star, name emoji, theme ----

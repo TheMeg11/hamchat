@@ -12,7 +12,7 @@ import { handleChatAction } from '../chatScreens.js';
 import { EMOJI_SETS } from '../commerce.js';
 import { getSetting, getModerationDictionary } from '../config.js';
 import { ANSWER_MAX, saveAnswer } from '../dailyQuestion.js';
-import { markViewed } from '../discover.js';
+import { markViewed, nextProfile } from '../discover.js';
 import { settleStarPayment } from '../economy.js';
 import { isSuperadminByTgId } from '../feePolicy.js';
 import { reasonMessage, tr } from '../i18n.js';
@@ -179,7 +179,8 @@ async function deliver(user, msg, options) {
   }
   if (result.kind === 'profile') {
     await markViewed(user.id, target.id, 'message');
-    return await sendText(user.tgId, tr(lang, 'message_sent'), { reply_markup: inline([[btn(tr(lang, 'btn_keep_browsing'), 'br:start')]]) });
+    return await sendText(user.tgId, tr(lang, 'message_sent'), await nextProfile(user)
+      ? { reply_markup: inline([[btn(tr(lang, 'btn_keep_browsing'), 'br:start')]]) } : {});
   }
   if (options.replyTo) return await sendText(user.tgId, tr(lang, result.kind === 'anon' ? 'anon_reply_sent' : 'reply_sent'));
   if (result.kind === 'friend') return await sendText(user.tgId, tr(lang, 'friend_sent'));

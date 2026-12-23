@@ -489,10 +489,13 @@ export async function enforceSearchTimeouts() {
     if (user && !user.botBlocked) {
       const abandoned = user.lastSeenAt && unix(user.lastSeenAt) < nowSec - maxSec;
       if (abandoned) await recordAnalyticsEvent('search_abandoned', { userId: user.id, at: now, value: waitingSeconds });
-      await deleteMsgSafe(user.tgId, row.statusMsgId);
-      await sendText(user.tgId, tr(user.language, 'search_timeout'), { reply_markup: inline([
+      // Nobody came: the search message turns into this, no new one is sent.
+      if (!row.statusMsgId) continue;
+      // Profiles are mentioned only when there is one to show.
+      const browse = Boolean(await (await import('./discover.js')).nextProfile(user));
+      await editText(user.tgId, row.statusMsgId, tr(user.language, 'search_timeout') + (browse ? `\n\n${tr(user.language, 'search_timeout_browse')}` : ''), { reply_markup: inline([
         [btn(tr(user.language, 'btn_notify_me'), 'alert:on')],
-        [btn(tr(user.language, 'btn_browse'), 'br:start'), btn(tr(user.language, 'btn_search_again'), row.genderFilter === 'everyone' ? 'search' : `search_f:${row.genderFilter}`)],
+        [...(browse ? [btn(tr(user.language, 'btn_browse'), 'br:start')] : []), btn(tr(user.language, 'btn_search_again'), 'search')],
       ]) }).catch(() => {});
     }
   }

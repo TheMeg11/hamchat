@@ -4,8 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resetDb, cache, kv, db, apiCalls, setApiHandler } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { adCampaigns, anonMessages, bans, chats, coinTransactions, friends, memberProfiles, profileLikes, promoCodes, promoUses, profileMedia, queueEntries, socialGames, supportTickets, users } from '../tgcloud/schema.js';
-import { seedDefaults, setSetting, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
+import { adCampaigns, anonMessages, bans, chats, coinTransactions, friends, memberGrants, memberProfiles, profileLikes, promoCodes, promoUses, profileMedia, queueEntries, referrals, socialGames, supportTickets, users } from '../tgcloud/schema.js';
+import { getSetting, seedDefaults, setSetting, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
 import { DAILY_QUESTIONS } from '../tgcloud/lib/banks/dailyQuestions.js';
 import { questionForDay } from '../tgcloud/lib/dailyQuestion.js';
 import { birthdayYearOptions } from '../tgcloud/lib/birthday.js';
@@ -18,7 +18,7 @@ import { routeCallback } from '../tgcloud/lib/routers/callbackRouter.js';
 import { routeMessage } from '../tgcloud/lib/routers/messageRouter.js';
 import { sendInactiveReminders } from '../tgcloud/lib/reminders.js';
 import { greetBirthdays } from '../tgcloud/lib/birthdayGifts.js';
-import { claimDailyBonus } from '../tgcloud/lib/users.js';
+import { claimDailyBonus, maybeAwardFirstChatReferral } from '../tgcloud/lib/users.js';
 import { nextProfile } from '../tgcloud/lib/discover.js';
 import { banUser } from '../tgcloud/lib/adminOps.js';
 import maintenanceTick from '../tgcloud/tasks/maintenanceTick.js';
@@ -156,7 +156,9 @@ test('public commands: seven, without /admin; every one of them answers', async 
   const old = ['support', 'paysupport', 'rules', 'terms', 'cancel', 'friends', 'games', 'invite', 'settings', 'bonus', 'question'];
   for (const command of [...MENU_COMMANDS.fa.map((c) => c.command), ...old]) {
     await m.say(`/${command}`);
-    assert.ok(m.log.length, `/${command} did not answer`);
+    // Without anybody to show, browsing stays silent.
+    if (command === 'browse') assert.equal(m.log.length, 0);
+    else assert.ok(m.log.length, `/${command} did not answer`);
   }
 });
 
@@ -295,11 +297,11 @@ test('advertising links: people, sign-ups and gift counted once, members kept ap
   assert.equal((await campaignStats(ad.id))(ad.id).opens, 3, 'a paused link is not counted');
 });
 
-test('random chat with nobody online: status with a time, then profiles, then a way out', async () => {
+test('random chat with nobody around: one status message, which later says that nobody came', async () => {
   const a = await newMember(510, 'Ann');
   await a.say('🎲 چت رندوم');
   assert.match(a.text(), /<tg-time unix="\d+" format="r">/);
-  assert.ok(a.buttons().some((b) => b.callback_data === 'alert:on'), a.text());
+  assert.equal(a.log.filter((c) => c.method.startsWith('send')).length, 1, 'nothing about missing profiles');
   const entry = await db.select().from(queueEntries).get();
   assert.equal(entry.status, 'waiting');
 
@@ -310,6 +312,8 @@ test('random chat with nobody online: status with a time, then profiles, then a 
 
   await db.update(queueEntries).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(queueEntries.id, entry.id)).run();
   await a.act(() => maintenanceTick());
+  assert.deepEqual(a.log.map((c) => c.method), ['editMessageText'], 'the open message changes, no new one arrives');
+  assert.ok(!a.buttons().some((b) => b.callback_data === 'br:start'), 'no profiles are promised');
   await a.tap(/^alert:on/);
   const b = await newMember(511, 'Ben');
   const start = apiCalls.length;
@@ -358,6 +362,131 @@ test('browsing works offline: like, message with a like back, mutual like, live 
   await girl.tap(/^live_ok:/);
   const chat = await getActiveChat((await boy.row()).id);
   assert.equal(chat.kind, 'friend');
+});
+
+// What another member received while `action` ran.
+const watch = async (m, action) => {
+  const start = apiCalls.length;
+  await action();
+  m.log = apiCalls.slice(start).filter((c) => Number(c.params.chat_id) === m.tgId);
+};
+const inChat = async (a, b) => {
+  await b.say('/chat');
+  await a.say('/chat');
+  return await getActiveChat((await a.row()).id);
+};
+
+test('adding a friend needs both sides: ask, accept, and no second request', async () => {
+  const a = await newMember(520, 'Sara');
+  const b = await newMember(521, 'Reza');
+  const chat = await inChat(a, b);
+  await watch(b, () => a.tapData(`chat_addfriend:${chat.id}`));
+  assert.equal(await db.$count(friends), 0, 'asking alone makes no friends');
+  assert.match(b.text(), /Sara/);
+  const accept = b.buttons().find((x) => /^fr:ok:/.test(x.callback_data)).callback_data;
+  assert.ok(b.buttons().some((x) => /^fr:no:/.test(x.callback_data)));
+  await watch(b, () => a.tapData(`chat_addfriend:${chat.id}`));
+  assert.equal(b.log.length, 0, 'a second tap does not disturb them again');
+  // Nobody can answer a request that was not sent to them.
+  await a.tapData(`fr:ok:${(await b.row()).id}`);
+  assert.equal(await db.$count(friends), 0);
+
+  await watch(a, () => b.tapData(accept));
+  assert.equal(await db.$count(friends), 2);
+  assert.match(a.text(), /Reza/, 'the asking side hears about it');
+  await b.tapData(accept);
+  assert.equal(await db.$count(friends), 2);
+  await a.tapData(`chat_addfriend:${chat.id}`);
+  assert.match(a.text(), /دوستید/);
+});
+
+test('adding a friend: a refusal stays private, and asking each other is an agreement', async () => {
+  const a = await newMember(522, 'Sara');
+  const b = await newMember(523, 'Reza');
+  const chat = await inChat(a, b);
+  await a.tapData(`chat_addfriend:${chat.id}`);
+  await watch(a, () => b.tapData(`fr:no:1`));
+  assert.equal(a.log.length, 0);
+  await watch(b, () => a.tapData(`chat_addfriend:${chat.id}`));
+  assert.equal(b.log.length, 0, 'a refused request is not repeated');
+  assert.equal(await db.$count(friends), 0);
+  await b.tapData(`chat_addfriend:${chat.id}`);
+  await a.tapData(`chat_addfriend:${chat.id}`);
+  assert.equal(await db.$count(friends), 2, 'both asked');
+});
+
+test('the last profile: a like or a skip sends nothing more, and one filter serves search and profiles', async () => {
+  const a = await newMember(524, 'Sara');
+  await newMember(525, 'Reza');
+  await a.say('/browse');
+  const next = a.buttons().find((x) => /^br:next:/.test(x.callback_data)).callback_data;
+  const filter = a.buttons().find((x) => /^br:filter/.test(x.callback_data)).callback_data;
+  await a.tapData(filter);
+  assert.equal((await a.row()).browseFilter, 'female');
+  assert.deepEqual(a.log.map((c) => c.method), ['editMessageReplyMarkup'], 'only the button changes');
+  assert.ok(a.buttons().some((x) => /دختر/.test(x.text)));
+
+  await a.say('/chat');
+  assert.equal((await db.select().from(queueEntries).get()).genderFilter, 'female');
+  await a.tapData('search_f:male');
+  assert.equal((await a.row()).browseFilter, 'male');
+  assert.match(a.text(), /Reza/, 'the profiles follow the search');
+  await a.tapData(next);
+  assert.equal(a.log.length, 0);
+  await a.say('/browse');
+  assert.equal(a.log.length, 0);
+});
+
+test('a new member gets one trial day of VIP; the owner can switch it off', async () => {
+  const m = await newMember(526, 'Sara');
+  assert.match(m.text(), /روز VIP/);
+  const until = (await db.select().from(memberProfiles).get()).vipUntil.getTime() - Date.now();
+  assert.ok(until > 86_000_000 && until <= 86_400_000, String(until));
+  await setSetting('economy', { ...await getSetting('economy'), trialVipDays: 0 });
+  const other = await newMember(527, 'Reza');
+  assert.doesNotMatch(other.text(), /VIP/);
+  assert.equal(await db.$count(memberGrants), 1);
+});
+
+test('inviting friends: VIP once, after enough of them had a first chat', async () => {
+  await setSetting('economy', { ...await getSetting('economy'), inviteVipCount: 2, trialVipDays: 0 });
+  const host = await newMember(530, 'Host');
+  await host.tapData('invite');
+  if (host.buttons().some((b) => b.callback_data === 'link:code:invite')) await host.tap(/^link:code/);
+  assert.match(host.text(), /VIP/);
+  assert.doesNotMatch(host.text(), /۰ نفر|<b>۰<|>0</, 'zeros are not shown');
+  const id = (await host.row()).id;
+  const guests = [];
+  for (let i = 0; i < 3; i++) {
+    const guest = await newMember(531 + i, 'Guest');
+    guests.push((await guest.row()).id);
+    await db.insert(referrals).values({ referrerId: id, referredId: guests[i] }).run();
+  }
+  const vip = async () => (await db.select().from(memberProfiles).where(eq(memberProfiles.userId, id)).get())?.vipUntil?.getTime() ?? 0;
+  await maybeAwardFirstChatReferral(guests[0]);
+  assert.equal(await vip(), 0);
+  await watch(host, () => maybeAwardFirstChatReferral(guests[1]));
+  const until = await vip();
+  assert.ok(Math.abs(until - Date.now() - 7 * 86400_000) < 5000);
+  assert.match(host.text(), /VIP/);
+  await maybeAwardFirstChatReferral(guests[2]);
+  assert.equal(await vip(), until, 'only once');
+  await host.tapData('invite');
+  assert.doesNotMatch(host.text(), /VIP/);
+});
+
+test('daily question: no zero count, and the answers of others open with a tap', async () => {
+  const a = await newMember(540, 'Sara');
+  await a.tapData('dq:show');
+  assert.doesNotMatch(a.text(), /نفر جواب/);
+  await a.tap(/^dq:answer/);
+  await a.say('جواب من به این سؤال');
+  const b = await newMember(541, 'Reza');
+  await b.tapData('dq:show');
+  assert.match(b.text(), /۱ نفر جواب|1 نفر جواب/);
+  await b.tap(/^dq:answer/);
+  await b.say('یک جواب دیگه');
+  assert.match(b.text(), /<tg-spoiler>جواب من به این سؤال<\/tg-spoiler>/);
 });
 
 const setCoins = (m, coins) => db.update(users).set({ coinBalance: coins }).where(eq(users.tgId, m.tgId)).run();
@@ -414,6 +543,7 @@ test('a promo code for one product leaves the others at full price; expired and 
 
 test('themes: bought once and kept, royal only with VIP, all of them open during VIP', async () => {
   const m = await newMember(703, 'Theo');
+  await setVip(m, -1);
   await setCoins(m, 100);
   await m.tapData('theme:menu');
   assert.ok(m.buttons().some((b) => /سلطنتی/.test(b.text) && b.callback_data === 'shop:quote:vip30'));
@@ -440,7 +570,8 @@ test('themes: bought once and kept, royal only with VIP, all of them open during
 test('VIP: shown earlier to others and a double daily bonus', async () => {
   const viewer = await newMember(704, 'Viewer');
   const vip = await newMember(705, 'Vip');
-  await newMember(706, 'Later');
+  const later = await newMember(706, 'Later');
+  for (const m of [viewer, later]) await setVip(m, -1);
   await setVip(vip);
   assert.equal((await nextProfile(await viewer.row())).tgId, 705);
   assert.equal((await claimDailyBonus((await vip.row()).id)).reward, 2 * (await claimDailyBonus((await viewer.row()).id)).reward);
@@ -624,7 +755,8 @@ for (const lang of ['fa', 'en', 'ru']) {
     const run = async (origin, action) => {
       try {
         await action();
-        if (!m.log.length) errors.push(`${origin}: no answer`);
+        // Browsing is silent when no other profile is left.
+        if (!m.log.length && !/^br:(next|like|start|filter)/.test(origin)) errors.push(`${origin}: no answer`);
         collect(origin);
       } catch (error) {
         errors.push(`${origin}: threw ${error.stack?.split('\n').slice(0, 3).join(' ')}`);

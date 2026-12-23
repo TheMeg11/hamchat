@@ -5,10 +5,10 @@ import { tr, LANG_NAMES } from './i18n.js';
 // Only confirmations, purchases and destructive actions are coloured by default,
 // so the coloured buttons in the menus keep standing out.
 const DANGER_EXACT = new Set(['chat_end', 'stop_search']);
-const DANGER_PARTS = ['reject', 'block', '_ban', 'frdel_ok:'];
+const DANGER_PARTS = ['reject', 'block', 'adm:ban:', 'frdel_ok:'];
 const SUCCESS_EXACT = new Set(['bonus', 'reg_accept']);
-const SUCCESS_PARTS = ['confirm', 'accept', 'approve', 'live_ok:', 'adm_bcf_fwd'];
-const PRIMARY_EXACT = new Set(['chat_next', 'adm_bcf_copy']);
+const SUCCESS_PARTS = ['confirm', 'accept', 'approve', 'live_ok:', 'fr:ok:'];
+const PRIMARY_EXACT = new Set(['chat_next']);
 const PRIMARY_PARTS = ['m:recon', 'anon_reply:', 'anon_open:'];
 
 export function buttonStyle(callbackData = '') {

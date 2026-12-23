@@ -14,6 +14,7 @@ const PAGES = {
   ] },
   economy: { title: 'پاداش و پورسانت', groups: [
     ['پاداش‌ها (سکه)', [n('economy', 'initialReward', 'هدیه ثبت‌نام'), n('economy', 'dailyBonus', 'پاداش روزانه', 1), n('economy', 'dailyStreakMax', 'سقف پاداش اضافه روزهای پیاپی', 0, 9, 'هر ۳ روز پیاپی یک سکه بیشتر'), n('economy', 'dailyQuestionReward', 'جواب سؤال روز'), n('economy', 'birthdayReward', 'هدیه تولد'), n('economy', 'referralRewardPerParty', 'دعوت، برای هر طرف')]],
+    ['VIP هدیه', [n('economy', 'trialVipDays', 'VIP آزمایشی کاربر تازه (روز)', 0, 365, 'عدد ۰ یعنی خاموش.'), n('economy', 'inviteVipCount', 'چند دعوت برای VIP هدیه', 0, 1000, 'دعوت‌شده باید اولین چتش را انجام داده باشد. هر نفر یک بار؛ عدد ۰ یعنی خاموش.'), n('economy', 'inviteVipDays', 'مدت VIP هدیه دعوت (روز)', 1, 365)]],
     ['پورسانت دعوت', [n('economy', 'referralCommissionPercent', 'درصد از خرید', 0, 100), n('economy', 'referralMinWithdrawToman', 'حداقل برداشت (تومان)')]],
   ] },
   matching: { title: 'جفت‌یابی', groups: [

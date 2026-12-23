@@ -22,7 +22,7 @@ const TABLE_DEFINITIONS = [
   ['chats', 'id', true, false], ['chatParticipants', 'id', true, true],
   ['chatMessages', 'id', true, false], ['blocks', 'id', true, false],
   ['recentPairs', 'id', true, false], ['friends', 'id', true, false],
-  ['friendshipInvites', 'id', true, false], ['profileLikes', 'id', true, false],
+  ['friendRequests', 'id', true, false], ['friendshipInvites', 'id', true, false], ['profileLikes', 'id', true, false],
   ['profileMedia', 'id', true, false], ['profileViews', 'id', true, true],
   ['dailyAnswers', 'id', true, false],
   ['reports', 'id', true, false], ['bans', 'id', true, false], ['appeals', 'id', true, false],
@@ -55,7 +55,7 @@ const TABLE_DEFINITIONS = [
 const TABLE_NAMES = {
   users: 'users', queueEntries: 'queue_entries', chats: 'chats',
   chatParticipants: 'chat_participants', chatMessages: 'chat_messages', blocks: 'blocks',
-  recentPairs: 'recent_pairs', friends: 'friends', friendshipInvites: 'friendship_invites',
+  recentPairs: 'recent_pairs', friends: 'friends', friendRequests: 'friend_requests', friendshipInvites: 'friendship_invites',
   profileLikes: 'profile_likes', profileMedia: 'profile_media', profileViews: 'profile_views',
   dailyAnswers: 'daily_answers', reports: 'reports', bans: 'bans', appeals: 'appeals',
   violationLogs: 'violation_logs', dictionaryWords: 'dictionary_words',

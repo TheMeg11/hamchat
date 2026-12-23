@@ -5,7 +5,7 @@ import { chats, users } from '../schema.js';
 import { endChat } from './chat.js';
 import { tr } from './i18n.js';
 import { btn, inline } from './keyboards.js';
-import { formatPartnerCard, getActiveChat, getQueueEntry, partnerIdOf } from './matching.js';
+import { formatPartnerCard, getActiveChat, partnerIdOf } from './matching.js';
 import { sendText } from './outbox.js';
 import { startRandomChat } from './randomChat.js';
 import { REPORT_REASONS } from './reportFlow.js';
@@ -18,10 +18,9 @@ export async function ownChat(user, chatId) {
 }
 
 export async function goToNext(user) {
-  const [chat, search] = await Promise.all([getActiveChat(user.id), getQueueEntry(user.id)]);
+  const chat = await getActiveChat(user.id);
   if (chat) await endChat(chat.id, user.id, 'next');
-  // "Next" keeps looking for whoever the last search was about.
-  await startRandomChat(user, { filter: search?.genderFilter, browse: false });
+  await startRandomChat(user, { browse: false });
 }
 
 export async function handleChatAction(user, action) {

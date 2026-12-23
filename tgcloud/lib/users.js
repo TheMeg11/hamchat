@@ -210,6 +210,7 @@ export async function maybeAwardFirstChatReferral(userId) {
     await creditCoins(ref.referrerId, coins, 'referral_reward', { reference: `ref:r:${ref.id}` });
     await creditCoins(ref.referredId, coins, 'referral_reward', { reference: `ref:u:${ref.id}` });
   }
+  await (await import('./commerce.js')).giveInviteVip(ref.referrerId);
   return { referrerId: ref.referrerId, referredId: ref.referredId, coins };
 }
 

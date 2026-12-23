@@ -1,9 +1,10 @@
 // Friends list, friendship invites, free friend DMs, and anonymous profile likes.
 import { db } from 'sdk';
 import { eq, and, desc } from 'sdk/db';
-import { friends, friendshipInvites, profileLikes, users } from '../schema.js';
+import { friendRequests, friends, friendshipInvites, profileLikes, users } from '../schema.js';
 import { getSetting } from './config.js';
 import { tr } from './i18n.js';
+import { btn, inline } from './keyboards.js';
 import { sendText } from './outbox.js';
 import { nowDate } from './text.js';
 
@@ -24,7 +25,7 @@ export async function addMutualFriend(userAId, userBId, sourceChatId = null) {
   return { ok: true, created: true };
 }
 
-// For friendships made by one side (chat menu, friend link): the other member is told.
+// Opening a friend link: its owner sent it, so both sides agree. The owner is told.
 export async function befriend(user, otherId, sourceChatId = null) {
   if (await (await import('./matching.js')).isBlockedPair(user.id, Number(otherId))) return { ok: false, reason: 'BLOCKED' };
   const result = await addMutualFriend(user.id, otherId, sourceChatId);
@@ -35,6 +36,69 @@ export async function befriend(user, otherId, sourceChatId = null) {
     }
   }
   return result;
+}
+
+// ---- «افزودن دوست» in a chat: both sides have to agree ----
+const ASK_AGAIN_AFTER = 7 * 86400_000;
+
+const findRequest = async (requesterId, targetId) => await db.select().from(friendRequests)
+  .where(and(eq(friendRequests.requesterId, Number(requesterId)), eq(friendRequests.targetId, Number(targetId)))).get();
+
+// status: friends (already, or both have now asked), sent, or waiting (asked before).
+export async function requestFriend(user, otherId, chatId = null) {
+  if (await (await import('./matching.js')).isBlockedPair(user.id, Number(otherId))) return { ok: false, reason: 'BLOCKED' };
+  if (await areFriends(user.id, otherId)) return { ok: true, status: 'friends' };
+  const other = await db.select().from(users).where(eq(users.id, Number(otherId))).get();
+  if (!other || other.status !== 'active' || other.botBlocked) return { ok: false, reason: 'RECIPIENT_UNAVAILABLE' };
+  // The other side asked first: this tap is the answer.
+  if ((await findRequest(other.id, user.id))?.status === 'pending') {
+    const answer = await answerFriendRequest(user, other.id, true);
+    return answer.ok ? { ok: true, status: 'friends', told: true } : answer;
+  }
+  const maxFriends = Math.max(5, Number((await getSetting('growth'))?.maxFriends ?? 50));
+  if (await db.$count(friends, eq(friends.userId, user.id)) >= maxFriends) return { ok: false, reason: 'LIMIT_REACHED' };
+
+  const now = nowDate();
+  const previous = await findRequest(user.id, other.id);
+  // An open or declined request is not repeated for a week, so nobody is pestered.
+  if (previous && previous.status !== 'accepted' && now.getTime() - previous.requestedAt.getTime() < ASK_AGAIN_AFTER) return { ok: true, status: 'waiting' };
+  const values = { chatId: chatId ? Number(chatId) : null, status: 'pending', requestedAt: now };
+  const [saved] = previous
+    ? await db.update(friendRequests).set(values)
+      .where(and(eq(friendRequests.id, previous.id), eq(friendRequests.requestedAt, previous.requestedAt), eq(friendRequests.status, previous.status))).returning()
+    : await db.insert(friendRequests).values({ requesterId: user.id, targetId: other.id, ...values }).onConflictDoNothing().returning();
+  if (!saved) return { ok: true, status: 'waiting' };
+  await sendText(other.tgId, tr(other.language, 'friend_ask', { name: user.displayName }), { reply_markup: inline([[
+    btn(tr(other.language, 'btn_accept'), `fr:ok:${user.id}`), btn(tr(other.language, 'btn_decline'), `fr:no:${user.id}`),
+  ]]) });
+  return { ok: true, status: 'sent' };
+}
+
+// The asking side hears only good news; a refusal stays private.
+export async function answerFriendRequest(user, requesterId, accept) {
+  const request = await findRequest(requesterId, user.id);
+  if (request?.status !== 'pending') return { ok: false, reason: 'NOT_PENDING' };
+  const setStatus = async (from, to) => (await db.update(friendRequests).set({ status: to })
+    .where(and(eq(friendRequests.id, request.id), eq(friendRequests.status, from))).returning()).length > 0;
+  if (!accept) return await setStatus('pending', 'declined') ? { ok: true, accepted: false } : { ok: false, reason: 'NOT_PENDING' };
+
+  const requester = await db.select().from(users).where(eq(users.id, Number(requesterId))).get();
+  if (!requester || requester.status !== 'active') return { ok: false, reason: 'RECIPIENT_UNAVAILABLE' };
+  if (await (await import('./matching.js')).isBlockedPair(user.id, requester.id)) return { ok: false, reason: 'BLOCKED' };
+  if (!await setStatus('pending', 'accepted')) return { ok: false, reason: 'NOT_PENDING' };
+  const result = await addMutualFriend(user.id, requester.id, request.chatId);
+  if (!result.ok) {
+    // A full list can be tidied up, so the request stays open.
+    await setStatus('accepted', 'pending');
+    return result;
+  }
+  for (const [me, friend] of [[user, requester], [requester, user]]) {
+    if (me.botBlocked) continue;
+    await sendText(me.tgId, tr(me.language, 'friend_now', { name: friend.displayName }), {
+      reply_markup: inline([[btn(tr(me.language, 'btn_message'), `frdm:${friend.id}`)]]), effect: 'heart',
+    }).catch(() => {});
+  }
+  return { ok: true, accepted: true };
 }
 
 export async function removeMutualFriend(userAId, userBId) {

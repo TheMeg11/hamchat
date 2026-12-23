@@ -36,7 +36,7 @@ export async function getVisibleProfile(viewer, targetId) {
 // People who already like the viewer first, then VIP, then profiles with media, then the
 // most recently online.
 export async function nextProfile(user) {
-  const gender = user.browseFilter === 'male' || user.browseFilter === 'female' ? user.browseFilter : null;
+  const gender = ['male', 'female'].includes(user.browseFilter) && (await getSetting('app'))?.enableGenderFilter !== false ? user.browseFilter : null;
   return await load(await db.get(
     `SELECT u.id FROM users u WHERE u.id != :me AND ${LISTED} AND ${NOT_ANSWERED} ${gender ? 'AND u.gender = :gender' : ''}
      ORDER BY ${LIKED_ME} DESC,
@@ -60,10 +60,6 @@ export async function markViewed(viewerId, targetId, action) {
   const values = { action, hiddenUntil: addSeconds(nowDate(), HIDE_SECONDS[action]) };
   await db.insert(profileViews).values({ viewerId: Number(viewerId), targetId: Number(targetId), ...values })
     .onConflictDoUpdate({ target: [profileViews.viewerId, profileViews.targetId], set: values }).run();
-}
-
-export async function restartDeck(userId) {
-  await db.delete(profileViews).where(and(eq(profileViews.viewerId, Number(userId)), sql`${profileViews.action} != 'report'`)).run();
 }
 
 // Unlike the toggle inside chats, tapping ❤️ twice here never removes the like.

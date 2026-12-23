@@ -144,6 +144,11 @@ export async function editText(chatId, messageId, text, extra = {}) {
   }
 }
 
+// Best effort: an old or deleted message is not worth an error.
+export async function editKeyboard(chatId, messageId, replyMarkup) {
+  await api.editMessageReplyMarkup({ chat_id: Number(chatId), message_id: Number(messageId), reply_markup: replyMarkup }).catch(() => {});
+}
+
 export async function ackCallback(callbackQueryId, text = '', showAlert = false) {
   try {
     await api.answerCallbackQuery({
