@@ -1,0 +1,144 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { resetDb, kv, db, apiCalls } from './mocks/sdk.js';
+import { eq } from 'sdk/db';
+import { auditLogs, bans, botAdmins, chatMessages, chats, payments, rolePermissions, users, withdrawalRequests } from '../tgcloud/schema.js';
+import { getSetting, seedDefaults, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
+import { ensureUser, getActiveBan } from '../tgcloud/lib/users.js';
+import { createStarOrder, settleStarPayment } from '../tgcloud/lib/economy.js';
+
+const endpoints = {};
+for (const file of fs.readdirSync(new URL('../tgcloud/endpoints/', import.meta.url))) {
+  endpoints[file.slice(0, -3)] = (await import(`../tgcloud/endpoints/${file}`)).default;
+}
+const as = (id) => ({ initData: { user: { id } } });
+const OWNER = as(100001);
+const code = (expected) => (error) => { assert.equal(error.code, expected, error.stack); return true; };
+const account = async (id, name = 'کاربر') => (await ensureUser({ id, first_name: name })).user;
+const row = (table, id) => db.select().from(table).where(eq(table.id, id)).get();
+const audited = (action) => db.$count(auditLogs, eq(auditLogs.action, action));
+
+test.beforeEach(async () => {
+  resetDb();
+  await kv.set(OWNER_IDS_KV_KEY, [100001]);
+  await seedDefaults();
+});
+
+test('every panel endpoint rejects anonymous callers and non-admins before doing anything', async () => {
+  await account(5001);
+  for (const [name, endpoint] of Object.entries(endpoints)) {
+    await assert.rejects(() => endpoint({}, {}), undefined, `${name} accepted an anonymous call`);
+    await assert.rejects(() => endpoint({}, as(5001)), (e) => /FORBIDDEN|OWNER_ONLY/.test(e.code), `${name} accepted a non-admin`);
+  }
+});
+
+test('owner-only operations stay closed to every role, even with a stale permission row', async () => {
+  await db.insert(botAdmins).values({ tgId: 6001, role: 'senior_admin', active: true, addedById: 100001 }).run();
+  await db.insert(rolePermissions).values({ role: 'senior_admin', permissions: ['dashboard.view', 'payments.refund', 'chats.view_all', 'admins.manage'] })
+    .onConflictDoUpdate({ target: rolePermissions.role, set: { permissions: ['dashboard.view', 'payments.refund', 'chats.view_all', 'admins.manage'] } }).run();
+  for (const name of ['getChats', 'getChatMessages', 'manageChat', 'getAdmins', 'manageAdmin', 'refundPayment', 'exportUserMessages']) {
+    await assert.rejects(() => endpoints[name]({ id: 1, paymentId: 1, userId: 1 }, as(6001)), code('OWNER_ONLY'), name);
+  }
+  const dash = await endpoints.getDashboard({}, as(6001));
+  assert.deepEqual(dash.permissions, ['dashboard.view']);
+});
+
+test('owner reads a private chat only with an audit record', async () => {
+  const a = await account(5001);
+  const b = await account(5002);
+  const [chat] = await db.insert(chats).values({ kind: 'anon', status: 'ended', userAId: a.id, userBId: b.id }).returning();
+  await db.insert(chatMessages).values({ chatId: chat.id, senderId: a.id, msgType: 'text', textContent: 'سلام' }).run();
+  const res = await endpoints.getChatMessages({ id: chat.id }, OWNER);
+  assert.equal(res.messages[0].text, 'سلام');
+  assert.equal(await audited('chats.conversation_viewed'), 1);
+  assert.equal((await endpoints.getChats({}, OWNER)).total, 1);
+  assert.equal(await audited('chats.list_viewed'), 1);
+});
+
+test('coin changes need a preview, a reason, and apply once per operation id', async () => {
+  const user = await account(5001);
+  const before = (await row(users, user.id)).coinBalance;
+  const input = { userId: user.id, action: 'adjust_coins', delta: 30 };
+  const preview = await endpoints.updateUser(input, OWNER);
+  assert.equal(preview.preview, true);
+  assert.equal(preview.nextBalance, before + 30);
+  assert.equal((await row(users, user.id)).coinBalance, before);
+  await assert.rejects(() => endpoints.updateUser({ ...input, confirm: true, opId: 'operation-1' }, OWNER), code('REASON_REQUIRED'));
+  const confirmed = { ...input, confirm: true, opId: 'operation-1', reason: 'جبران' };
+  assert.equal((await endpoints.updateUser(confirmed, OWNER)).balance, before + 30);
+  assert.equal((await endpoints.updateUser(confirmed, OWNER)).duplicate, true);
+  assert.equal((await row(users, user.id)).coinBalance, before + 30);
+  assert.equal(await audited('users.coins_adjusted'), 1);
+});
+
+test('withdrawal payout is previewed first and settled once', async () => {
+  const user = await account(5001);
+  const [request] = await db.insert(withdrawalRequests).values({ userId: user.id, amountToman: 150000, destType: 'card', destMasked: '6037****', destFull: '6037000000000000', status: 'pending' }).returning();
+  const list = await endpoints.getWithdrawals({}, OWNER);
+  assert.equal('destFull' in list.items[0], false);
+  assert.equal((await endpoints.decideWithdrawal({ requestId: request.id, action: 'pay' }, OWNER)).preview, true);
+  assert.equal((await row(withdrawalRequests, request.id)).status, 'pending');
+  const confirmed = { requestId: request.id, action: 'pay', confirm: true, reason: 'واریز شد' };
+  await endpoints.decideWithdrawal(confirmed, OWNER);
+  assert.equal((await row(withdrawalRequests, request.id)).status, 'paid');
+  await assert.rejects(() => endpoints.decideWithdrawal(confirmed, OWNER), code('NOT_PENDING'));
+});
+
+test('Stars refund preview never contacts Telegram; confirmation refunds once', async () => {
+  const user = await account(5001);
+  const order = await createStarOrder(user.id, 100, 5, { packageId: 'pack_test' });
+  await settleStarPayment({ from: { id: 5001 }, successful_payment: { currency: 'XTR', total_amount: 5, invoice_payload: order.payload, telegram_payment_charge_id: 'charge_panel' } });
+  const payment = await db.select().from(payments).where(eq(payments.chargeId, 'charge_panel')).get();
+  const refundCalls = () => apiCalls.filter((c) => c.method === 'refundStarPayment').length;
+  apiCalls.length = 0;
+  assert.equal((await endpoints.refundPayment({ paymentId: payment.id }, OWNER)).preview, true);
+  await assert.rejects(() => endpoints.refundPayment({ paymentId: payment.id, confirm: true }, OWNER), code('REASON_REQUIRED'));
+  assert.equal(refundCalls(), 0);
+  await endpoints.refundPayment({ paymentId: payment.id, confirm: true, reason: 'درخواست کاربر' }, OWNER);
+  await assert.rejects(() => endpoints.refundPayment({ paymentId: payment.id, confirm: true, reason: 'درخواست کاربر' }, OWNER));
+  assert.equal(refundCalls(), 1);
+  assert.equal((await row(payments, payment.id)).status, 'refunded');
+});
+
+test('an expired short ban does not lift a longer one', async () => {
+  const user = await account(5001);
+  await endpoints.updateUser({ userId: user.id, action: 'ban', hours: 0, reason: 'تخلف جدی' }, OWNER);
+  await db.insert(bans).values({ userId: user.id, reason: 'short', active: true, expiresAt: new Date(Date.now() - 60000) }).run();
+  const active = await getActiveBan(user.id);
+  assert.equal(active?.expiresAt ?? null, null);
+  assert.ok(active);
+  assert.equal((await row(users, user.id)).status, 'banned');
+  await endpoints.updateUser({ userId: user.id, action: 'unban' }, OWNER);
+  assert.equal((await row(users, user.id)).status, 'active');
+});
+
+test('owner manages admins and role permissions; owner-only permissions cannot be granted', async () => {
+  await account(6001);
+  await endpoints.manageAdmin({ action: 'add', user: '6001', role: 'support' }, OWNER);
+  await assert.rejects(() => endpoints.getBroadcasts({}, as(6001)), code('FORBIDDEN'));
+  const res = await endpoints.manageAdmin({ action: 'set_permissions', role: 'support', permissions: ['broadcast.send', 'payments.refund', 'chats.view_all'] }, OWNER);
+  assert.deepEqual(res.permissions, ['dashboard.view', 'broadcast.send']);
+  await endpoints.getBroadcasts({}, as(6001));
+  const { admins } = await endpoints.getAdmins({}, OWNER);
+  await endpoints.manageAdmin({ action: 'update', id: admins[0].id, active: false }, OWNER);
+  await assert.rejects(() => endpoints.getDashboard({}, as(6001)), code('FORBIDDEN'));
+  await assert.rejects(() => endpoints.manageAdmin({ action: 'add', user: '100001', role: 'support' }, OWNER), code('TARGET_IS_OWNER'));
+});
+
+test('limited admins cannot sanction another admin or the owner', async () => {
+  const owner = await account(100001);
+  const peer = await account(6002);
+  await db.insert(botAdmins).values([{ tgId: 6001, role: 'senior_admin', active: true, addedById: 100001 }, { tgId: 6002, role: 'support', active: true, addedById: 100001 }]).run();
+  await assert.rejects(() => endpoints.updateUser({ userId: owner.id, action: 'ban', reason: 'تست' }, as(6001)), code('TARGET_IS_OWNER'));
+  await assert.rejects(() => endpoints.updateUser({ userId: peer.id, action: 'ban', reason: 'تست' }, as(6001)), code('TARGET_IS_ADMIN'));
+});
+
+test('settings are partial, validated, and accept prices without a stored default', async () => {
+  await endpoints.updateSettings({ section: 'monetization', value: { vip30: 150, unknown: 1 } }, OWNER);
+  const saved = await getSetting('monetization');
+  assert.equal(saved.vip30, 150);
+  assert.equal(saved.teddy, 50);
+  assert.equal('unknown' in saved, false);
+  await assert.rejects(() => endpoints.updateSettings({ section: 'matching', value: { searchTimeoutSec: 5 } }, OWNER), code('INVALID_CONFIG:matching.searchTimeoutSec'));
+});

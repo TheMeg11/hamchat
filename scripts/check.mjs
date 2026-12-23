@@ -138,21 +138,19 @@ const webappFiles = walk(WEBAPP);
 if (!fs.existsSync(path.join(WEBAPP, 'index.html'))) {
   errors.push('Missing webapp/index.html');
 }
-const appJsPath = path.join(WEBAPP, 'app.js');
-if (fs.existsSync(appJsPath)) {
-  const appJs = fs.readFileSync(appJsPath, 'utf8');
+for (const file of webappFiles.filter((f) => f.endsWith('.js'))) {
+  const rel = path.relative(ROOT, file);
+  const src = fs.readFileSync(file, 'utf8');
   try {
-    execFileSync(process.execPath, ['--check', appJsPath], { stdio: 'pipe' });
+    execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   } catch (e) {
-    errors.push(`Syntax error in webapp/app.js: ${e.stderr?.toString() || e.message}`);
+    errors.push(`Syntax error in ${rel}: ${e.stderr?.toString() || e.message}`);
   }
-  const epRe = /callEndpoint\(\s*['"]([A-Za-z0-9_]+)['"]/g;
-  let m;
-  while ((m = epRe.exec(appJs)) !== null) {
-    const epFile = path.join(TGCLOUD, 'endpoints', `${m[1]}.js`);
-    if (!fs.existsSync(epFile)) {
-      errors.push(`webapp/app.js calls missing endpoint: ${m[1]}`);
-    }
+  for (const [, spec] of src.matchAll(/(?:from|import)\s*\(?['"](\.{1,2}\/[^'"]+)['"]/g)) {
+    if (!fs.existsSync(path.resolve(path.dirname(file), spec))) errors.push(`Broken relative import in ${rel}: ${spec}`);
+  }
+  for (const [, name] of src.matchAll(/callEndpoint\(\s*['"]([A-Za-z0-9_]+)['"]/g)) {
+    if (!fs.existsSync(path.join(TGCLOUD, 'endpoints', `${name}.js`))) errors.push(`${rel} calls missing endpoint: ${name}`);
   }
 }
 

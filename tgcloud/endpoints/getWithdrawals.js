@@ -2,6 +2,7 @@ import { db, EndpointError } from 'sdk';
 import { eq, desc } from 'sdk/db';
 import { withdrawalRequests, users } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { clampInt } from '../lib/validators.js';
 
 export default async function (input, ctx) {
   const admin = await requireEndpointAdmin(ctx, 'withdrawals.manage');
@@ -16,9 +17,12 @@ export default async function (input, ctx) {
   }
 
   const status = String(input?.status ?? 'pending');
-  const rows = status === 'all'
-    ? await db.select().from(withdrawalRequests).orderBy(desc(withdrawalRequests.createdAt)).limit(50).all()
-    : await db.select().from(withdrawalRequests).where(eq(withdrawalRequests.status, status)).orderBy(desc(withdrawalRequests.createdAt)).limit(50).all();
+  const page = clampInt(input?.page, 1, 500, 1);
+  const pageSize = 25;
+  const where = status === 'all' ? undefined : eq(withdrawalRequests.status, status);
+  let query = db.select().from(withdrawalRequests).orderBy(desc(withdrawalRequests.createdAt)).limit(pageSize).offset((page - 1) * pageSize);
+  if (where) query = query.where(where);
+  const [rows, total] = await Promise.all([query.all(), db.$count(withdrawalRequests, where)]);
 
   const items = [];
   for (const r of rows) {
@@ -27,5 +31,5 @@ export default async function (input, ctx) {
     const { destFull: _hidden, ...safe } = r;
     items.push({ ...safe, user: u ?? null });
   }
-  return { items };
+  return { items, total, page, pageSize };
 }

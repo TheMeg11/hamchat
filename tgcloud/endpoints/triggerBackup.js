@@ -3,10 +3,11 @@ import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
 import { listRecentBackups } from '../lib/backup.js';
 
 export default async function (input, ctx) {
-  const admin = await requireEndpointAdmin(ctx, 'backups.create');
   if (input?.listOnly) {
+    await requireEndpointAdmin(ctx, 'backups.view');
     return { backups: await listRecentBackups(20) };
   }
+  const admin = await requireEndpointAdmin(ctx, 'backups.create');
   await tasks.enqueue('sendBackup', {
     targetTgId: admin.tgId,
     triggeredBy: `miniapp:${admin.tgId}`,

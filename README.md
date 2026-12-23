@@ -11,7 +11,7 @@ tgcloud.jsonc                  Static Mini App config & 4 UTC cron schedules
 tgcloud/
   schema.js                    SQLite schema (sdk/db, no foreign keys, atomic patterns)
   handlers/                    Only 4 update handlers (message, callback_query, pre_checkout_query, my_chat_member)
-  endpoints/                   20 authenticated Mini App admin endpoints (ctx.initData.user)
+  endpoints/                   36 authenticated Mini App admin endpoints (ctx.initData.user)
   tasks/                       Background & scheduled tasks (maintenanceTick, drainOutbox, runBroadcast, dailyMaintenance, sendBackup)
   lib/                         32 domain modules + 7 game/content banks + trilingual i18nData
 webapp/                        Zero-build RTL Persian Telegram Mini App admin panel (Vazirmatn font)

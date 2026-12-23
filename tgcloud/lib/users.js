@@ -267,16 +267,22 @@ export async function maybeAwardBirthday(user) {
   return { coins };
 }
 
+// Closes one expired ban and reactivates the user unless another ban is still in force.
+export async function expireBan(ban) {
+  await db.update(bans).set({ active: false, revokedAt: nowDate() }).where(eq(bans.id, ban.id)).run();
+  await db.run(sql`UPDATE users SET status = 'active' WHERE id = ${ban.userId} AND status = 'banned'
+    AND NOT EXISTS (SELECT 1 FROM bans WHERE user_id = ${ban.userId} AND active = 1)`);
+}
+
 export async function getActiveBan(userId) {
-  const row = await db.select().from(bans)
-    .where(and(eq(bans.userId, Number(userId)), eq(bans.active, true))).get();
-  if (!row) return null;
-  if (row.expiresAt && row.expiresAt.getTime() <= Date.now()) {
-    await db.update(bans).set({ active: false, revokedAt: nowDate() }).where(eq(bans.id, row.id)).run();
-    await db.update(users).set({ status: 'active' }).where(eq(users.id, Number(userId))).run();
-    return null;
+  const rows = await db.select().from(bans)
+    .where(and(eq(bans.userId, Number(userId)), eq(bans.active, true))).all();
+  let current = null;
+  for (const row of rows) {
+    if (row.expiresAt && row.expiresAt.getTime() <= Date.now()) await expireBan(row);
+    else current ??= row;
   }
-  return row;
+  return current;
 }
 
 export async function getProfileSummary(userId) {

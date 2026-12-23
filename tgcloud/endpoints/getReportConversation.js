@@ -1,6 +1,6 @@
 import { db, EndpointError } from 'sdk';
-import { eq, asc, and, lte } from 'sdk/db';
-import { reports, chatMessages, users } from '../schema.js';
+import { eq, desc, and, lte } from 'sdk/db';
+import { reports, chatMessages, anonMessages, users } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
 import { addSeconds } from '../lib/text.js';
 
@@ -15,16 +15,17 @@ export default async function (input, ctx) {
 
   await logAudit(admin.tgId, admin.role, 'reports.conversation_viewed', 'report', String(reportId));
 
-  if (!rep.chatId) {
-    return { kind: 'anon_message', report: rep, messages: [], participants: [] };
-  }
-
   const cutoff = addSeconds(rep.createdAt, 5 * 60);
-  const msgs = await db.select().from(chatMessages)
-    .where(and(eq(chatMessages.chatId, rep.chatId), lte(chatMessages.createdAt, cutoff)))
-    .orderBy(asc(chatMessages.createdAt))
-    .limit(200)
-    .all();
+  // Newest messages up to the report are the relevant ones; show them in order.
+  const msgs = rep.chatId
+    ? (await db.select().from(chatMessages)
+      .where(and(eq(chatMessages.chatId, rep.chatId), lte(chatMessages.createdAt, cutoff)))
+      .orderBy(desc(chatMessages.createdAt), desc(chatMessages.id))
+      .limit(200)
+      .all()).reverse()
+    : rep.anonMessageId
+      ? await db.select().from(anonMessages).where(eq(anonMessages.id, rep.anonMessageId)).all()
+      : [];
 
   const [reporter, reported] = await Promise.all([
     db.select({ id: users.id, publicId: users.publicId, displayName: users.displayName }).from(users).where(eq(users.id, rep.reporterId)).get(),
@@ -32,7 +33,7 @@ export default async function (input, ctx) {
   ]);
 
   return {
-    kind: 'chat',
+    kind: rep.chatId ? 'chat' : rep.anonMessageId ? 'anon_message' : 'profile',
     report: rep,
     participants: [reporter, reported].filter(Boolean),
     messages: msgs.map((m) => ({
@@ -41,8 +42,8 @@ export default async function (input, ctx) {
       msgType: m.msgType,
       text: m.textContent,
       fileId: m.mediaFileId || null, // full file_id preserved (v2.21)
-      filtered: m.filtered,
-      filterReason: m.filterReason,
+      filtered: Boolean(m.filtered),
+      filterReason: m.filterReason ?? null,
       createdAt: m.createdAt,
     })),
   };

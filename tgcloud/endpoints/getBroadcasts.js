@@ -1,14 +1,22 @@
 import { db } from 'sdk';
 import { desc } from 'sdk/db';
 import { broadcastCampaigns } from '../schema.js';
-import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { requireEndpointAdmin, countBroadcastAudience } from '../lib/adminCore.js';
 import { AUDIENCE_LABELS } from '../lib/config.js';
+import { clampInt } from '../lib/validators.js';
 
-export default async function (_input, ctx) {
+export default async function (input, ctx) {
   await requireEndpointAdmin(ctx, 'broadcast.send');
-  const items = await db.select().from(broadcastCampaigns)
-    .orderBy(desc(broadcastCampaigns.createdAt))
-    .limit(30)
-    .all();
-  return { items, audiences: AUDIENCE_LABELS };
+  const page = clampInt(input?.page, 1, 500, 1);
+  const pageSize = 15;
+  const [items, total] = await Promise.all([
+    db.select().from(broadcastCampaigns).orderBy(desc(broadcastCampaigns.createdAt), desc(broadcastCampaigns.id))
+      .limit(pageSize).offset((page - 1) * pageSize).all(),
+    db.$count(broadcastCampaigns),
+  ]);
+  const audienceCounts = {};
+  if (input?.withCounts) {
+    for (const key of Object.keys(AUDIENCE_LABELS)) audienceCounts[key] = await countBroadcastAudience(key);
+  }
+  return { items, total, page, pageSize, audiences: AUDIENCE_LABELS, audienceCounts };
 }

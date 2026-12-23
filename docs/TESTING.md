@@ -13,7 +13,7 @@ npm run check
 
 `npm run check` performs syntax, import, module-size, platform-rule, schedule, endpoint, and localization checks without deploying anything.
 
-Latest local result for this implementation: **50 tests passed, 0 failed**. The static check passed for **79 tgcloud modules** and **5 webapp files**. These are local isolated results, not a deployed or production smoke test.
+Latest local result for this implementation: **60 tests passed, 0 failed**. The static check passed for **97 tgcloud modules** and **16 webapp files**. These are local isolated results, not a deployed or production smoke test.
 
 ## Coverage map
 
@@ -26,6 +26,7 @@ Latest local result for this implementation: **50 tests passed, 0 failed**. The 
 - `tests/backup.test.mjs`: complete table inventory, encrypted chunk boundaries, tamper detection, incompatible documents, and isolated empty-database restore.
 - `tests/bootstrap.test.mjs`: clean isolated schema/index/schedule verification and non-isolated bootstrap refusal.
 - `tests/support.test.mjs`: support composition, duplicate-open-ticket guard, admin RBAC, resolution, and banking-detail rejection.
+- `tests/panel.test.mjs`: Mini App authorization for every endpoint, owner-only access, audited chat reading, two-step money operations, role permissions, and overlapping bans.
 - `tests/core.test.mjs`, `tests/endpoints.test.mjs`, and `tests/workflows.test.mjs`: original validators, moderation, keyboards, Mini App authorization, commands, chat, games, referrals, withdrawals, and endpoint integration.
 
 ## Telegram and production boundaries

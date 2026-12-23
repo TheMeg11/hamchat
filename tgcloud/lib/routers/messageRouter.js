@@ -154,6 +154,17 @@ export async function promptRegistrationStep(user, step) {
   }
 }
 
+// Honors app.allowNewRegistrations; admins can always finish registering.
+async function registrationClosed(user) {
+  const app = await getSetting('app');
+  if (app?.allowNewRegistrations !== false || await getAdminRole(user.tgId)) return false;
+  await sendText(user.tgId, {
+    en: '🔒 New registrations are temporarily closed. Please try again later.',
+    ru: '🔒 Регистрация временно закрыта. Попробуйте позже.',
+  }[user.language] ?? '🔒 ثبت‌نام جدید موقتاً بسته است. لطفاً بعداً دوباره امتحان کن.');
+  return true;
+}
+
 export async function showProfile(user) {
   const [likes, prof] = await Promise.all([
     countLikesReceived(user.id),
@@ -498,6 +509,7 @@ export async function routeMessage(msg) {
     }
 
     if (!isRegistered(user)) {
+      if (await registrationClosed(user)) return;
       const step = nextRegistrationStep(user);
       await promptRegistrationStep(user, user.state?.step === 'lang' ? 'lang' : (step ?? 'lang'));
       return;
@@ -541,6 +553,7 @@ export async function routeMessage(msg) {
 
   // 8) Registration FSM enforcement
   if (!isRegistered(user)) {
+    if (await registrationClosed(user)) return;
     const st = user.state?.step ?? nextRegistrationStep(user);
     if (st === 'reg_name' && rawText && !isCommand) {
       const name = normalizeDisplayName(rawText);

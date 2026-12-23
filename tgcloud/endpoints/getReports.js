@@ -10,9 +10,11 @@ export default async function (input, ctx) {
   const status = String(input?.status ?? 'pending');
   const limit = clampInt(input?.limit, 1, 50, 25);
 
-  const rows = status === 'all'
-    ? await db.select().from(reports).orderBy(desc(reports.createdAt)).limit(limit).all()
-    : await db.select().from(reports).where(eq(reports.status, status)).orderBy(desc(reports.createdAt)).limit(limit).all();
+  const page = clampInt(input?.page, 1, 500, 1);
+  const where = status === 'all' ? undefined : eq(reports.status, status);
+  let query = db.select().from(reports).orderBy(desc(reports.createdAt)).limit(limit).offset((page - 1) * limit);
+  if (where) query = query.where(where);
+  const [rows, total] = await Promise.all([query.all(), db.$count(reports, where)]);
 
   const thirtyDaysAgo = addSeconds(nowDate(), -30 * 86400);
   const items = [];
@@ -34,5 +36,5 @@ export default async function (input, ctx) {
       reported: reported ?? null,
     });
   }
-  return { items };
+  return { items, total, page, pageSize: limit };
 }

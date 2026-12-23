@@ -8,7 +8,7 @@ HamChat is a JavaScript ES-module Telegram bot and Mini App admin panel. It runs
 - `tgcloud/handlers/`: `message`, `callback_query`, `pre_checkout_query`, and `my_chat_member` update entry points.
 - `tgcloud/lib/`: registration, matching/chat, economy/refunds, support, analytics, recovery, backup, and shared domain logic.
 - `tgcloud/tasks/`: `maintenanceTick`, `drainOutbox`, `dailyMaintenance`, `sendBackup`, and the self-chaining `runBroadcast` task.
-- `tgcloud/endpoints/`: 20 Mini App RPC endpoints authenticated from verified `ctx.initData.user` data and RBAC permissions.
+- `tgcloud/endpoints/`: 36 Mini App RPC endpoints authenticated from verified `ctx.initData.user` data and RBAC permissions. Private chats, Stars refunds, message export, and admin management are owner-only and cannot be granted to a role; coin, benefit, withdrawal, and refund operations return a preview until called with `confirm: true` and a reason.
 - `webapp/`: zero-build static Mini App panel.
 - `tests/`: Node 22 `node:test` suite with an in-memory SQLite/SDK mock.
 
