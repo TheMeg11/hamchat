@@ -14,12 +14,12 @@ import {
 import { getAdminRole } from '../adminCore.js';
 import { getSetting } from '../config.js';
 import { reportAnswer } from '../dailyQuestion.js';
-import { blockMember, getVisibleProfile, reportProfile, requestOnlineAlert, restartDeck } from '../discover.js';
-import { areFriends, befriend, removeMutualFriend } from '../friends.js';
+import { blockMember, getVisibleProfile, reportProfile, requestOnlineAlert } from '../discover.js';
+import { answerFriendRequest, areFriends, removeMutualFriend, requestFriend } from '../friends.js';
 import { liveTime, reasonMessage, tr } from '../i18n.js';
 import { btn, inline, languageKeyboard } from '../keyboards.js';
 import { partnerIdOf } from '../matching.js';
-import { ackCallback, editText, sendText } from '../outbox.js';
+import { ackCallback, deleteMsgSafe, editText, sendText } from '../outbox.js';
 import { clearProfileMedia } from '../profile.js';
 import {
   acceptLiveChat, askProfileMessage, askProfileReport, cycleBrowseFilter, inviteLiveChat, likeFromCard, likeFromChat, showNextProfile,
@@ -207,8 +207,7 @@ async function referralWallet(user, [action]) {
 // ---- browsing ----
 const browse = {
   start: startBrowsing,
-  again: async (user) => { await restartDeck(user.id); await showNextProfile(user); },
-  filter: cycleBrowseFilter,
+  filter: (user, [id], data, messageId) => cycleBrowseFilter(user, id, messageId),
   async view(user, [id]) {
     const target = await getVisibleProfile(user, id);
     if (target) await showProfileOf(user, target);
@@ -271,7 +270,7 @@ async function inGame(user, [kind, chatId]) {
 const members = {
   // random chat and the running chat
   search: (user) => startRandomChat(user),
-  search_f: (user, [filter]) => startRandomChat(user, { filter, browse: false }),
+  search_f: (user, [filter]) => startRandomChat(user, { filter }),
   async stop_search(user) {
     const stopped = await stopRandomChat(user);
     await showHomeMenu(user, stopped ? tr(user.language, 'search_cancelled') : null);
@@ -289,9 +288,16 @@ const members = {
   async chat_addfriend(user, [id]) {
     const chat = await ownChat(user, id);
     if (!chat) return;
-    const result = await befriend(user, partnerIdOf(chat, user.id), chat.id);
-    if (result.ok) await say(user, 'friend_added');
-    else await sayReason(user, result.reason);
+    const result = await requestFriend(user, partnerIdOf(chat, user.id), chat.id);
+    if (!result.ok) await sayReason(user, result.reason);
+    else if (!result.told) await say(user, { friends: 'friend_already', sent: 'friend_asked', waiting: 'friend_waiting' }[result.status]);
+  },
+  // The answer to somebody's friend request.
+  async fr(user, [answer, id], data, messageId) {
+    const result = await answerFriendRequest(user, id, answer === 'ok');
+    if (!result.ok) return await sayReason(user, result.reason);
+    if (messageId) await deleteMsgSafe(user.tgId, messageId);
+    if (!result.accepted) await say(user, 'friend_declined');
   },
   async like(user, [id]) {
     const chat = await ownChat(user, id);
@@ -323,7 +329,7 @@ const members = {
   },
 
   // profiles
-  br: (user, [action, ...rest]) => browse[action]?.(user, rest),
+  br: (user, [action, ...rest], data, messageId) => browse[action]?.(user, rest, data, messageId),
   likes: (user) => showNextProfile(user, 'l'),
   alert: async (user) => { await requestOnlineAlert(user.id); await say(user, 'notify_set'); },
   live: (user, [id]) => inviteLiveChat(user, id),
@@ -437,7 +443,8 @@ export async function routeCallback(cq) {
   if (app?.maintenanceMode && !['adm', 'support', 'cancel'].includes(name) && !(await getAdminRole(user.tgId))) {
     return await ackCallback(cq.id, truncate(app.maintenanceMessage || tr(user.language, 'maintenance'), 190), true);
   }
-  await ackCallback(cq.id);
+  // A like may have no other answer when it was the last profile.
+  await ackCallback(cq.id, data.startsWith('br:like:') ? '❤️' : '');
   if (name === 'adm') return await handleAdminCallback(user, data);
 
   const messageId = cq.message?.message_id ?? null;

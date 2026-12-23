@@ -13,12 +13,12 @@ npm run check
 
 `npm run check` performs syntax, import, module-size, platform-rule, schedule, endpoint, and localization checks without deploying anything.
 
-Latest local result for this implementation: **93 tests passed, 0 failed**. The static check passed for **118 tgcloud modules** and **17 webapp files**. These are local isolated results, not a deployed or production smoke test.
+Latest local result for this implementation: **99 tests passed, 0 failed**. The static check passed for **118 tgcloud modules** and **17 webapp files**. These are local isolated results, not a deployed or production smoke test.
 
 ## Coverage map
 
 - `tests/birthday.test.mjs`: Jalali/Gregorian round trips, leap-day/month boundaries, picker persistence, navigation/replay, expiry, impossible/future dates, and age validation.
-- `tests/flows.test.mjs`: every member flow as a user sees it (including promo codes, themes, VIP, birthday gifts, bans, and maintenance mode), plus a crawler that presses every reachable button in Persian, English, and Russian.
+- `tests/flows.test.mjs`: every member flow as a user sees it (including friend requests, silent browsing, gifted VIP, promo codes, themes, VIP, birthday gifts, bans, and maintenance mode), plus a crawler that presses every reachable button in Persian, English, and Russian.
 - `tests/registration.test.mjs`: canonical registration requirements, resuming, optional media, final confirmation, incomplete matchmaking rejection, and stale callback protection.
 - `tests/recovery.test.mjs`: concurrent chat claims, cancellation during a queue claim, orphaned participant cleanup/repair for later chats, outbox ambiguity/throttling, broadcast resume/cancellation, and task lease recovery.
 - `tests/economy.test.mjs`: guarded wallet operations, fee policy, Stars validation/idempotency, interrupted order/fulfillment recovery, gift invariants, and existing automatic-refund behavior.

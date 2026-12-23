@@ -11,13 +11,12 @@ import {
 } from './discover.js';
 import { areFriends, toggleProfileLike } from './friends.js';
 import { liveTime, reasonMessage, tr } from './i18n.js';
-import { btn, chatReplyKeyboard, inline, matchCardKeyboard, urlBtn } from './keyboards.js';
-import { getLinkSuffix, shareUrl, startLink } from './links.js';
+import { btn, chatReplyKeyboard, inline, matchCardKeyboard } from './keyboards.js';
 import {
   createChatAtomic, dequeueSearch, enqueueSearch, formatPartnerCard, getActiveChat, getQueueEntry, isBlockedPair,
   refreshSearchStatuses, runMatchCycle,
 } from './matching.js';
-import { deleteMsgSafe, sendText } from './outbox.js';
+import { deleteMsgSafe, editKeyboard, sendText } from './outbox.js';
 import { sendProfile } from './profile.js';
 import { REPORT_REASONS } from './reportFlow.js';
 import { escapeHtml } from './text.js';
@@ -47,6 +46,13 @@ function renderSearchStatus(user, entry, canFilter) {
   return { text, extra: { parse_mode: 'HTML', reply_markup: inline([choices, [btn(tr(lang, 'btn_stop_search'), 'stop_search')]]) } };
 }
 
+// One choice for both: who is searched for and whose profiles are shown.
+async function saveFilter(user, filter) {
+  if (safeFilter(user.browseFilter) === filter) return;
+  user.browseFilter = filter;
+  await db.update(users).set({ browseFilter: filter }).where(eq(users.id, user.id)).run();
+}
+
 const filterAllowed = async () => (await getSetting('app'))?.enableGenderFilter !== false;
 
 async function sendSearchStatus(user) {
@@ -63,11 +69,12 @@ export async function refreshAllSearchStatuses() {
   return await refreshSearchStatuses((user, entry) => renderSearchStatus(user, entry, canFilter));
 }
 
-export async function startRandomChat(user, { filter = 'everyone', browse = true } = {}) {
+export async function startRandomChat(user, { filter = user.browseFilter, browse = true } = {}) {
   const active = await getActiveChat(user.id);
   if (active) return await tellInChat(user, active);
   await introduceBrowsing(user);
-  const result = await enqueueSearch(user, safeFilter(filter));
+  await saveFilter(user, safeFilter(filter));
+  const result = await enqueueSearch(user, user.browseFilter);
   if (!result.ok) {
     await sendText(user.tgId, reasonMessage(user.language, result.reason));
     if (browse) await showNextProfile(user);
@@ -105,7 +112,7 @@ async function introduceBrowsing(user) {
 }
 
 // `mode` is b (browsing), l (people who liked me) or v (a single profile).
-function profileKeyboard(user, target, mode) {
+function profileKeyboard(user, target, mode, canFilter) {
   const lang = user.language;
   const id = target.id;
   const rows = [
@@ -116,29 +123,19 @@ function profileKeyboard(user, target, mode) {
     ],
   ];
   const last = [btn(tr(lang, 'btn_report'), `br:rep:${id}:${mode}`)];
-  if (mode === 'b') last.unshift(btn(tr(lang, 'btn_browse_filter', { filter: tr(lang, `filter_${safeFilter(user.browseFilter)}`) }), 'br:filter'));
+  if (mode === 'b' && canFilter) last.unshift(btn(tr(lang, 'btn_browse_filter', { filter: tr(lang, `filter_${safeFilter(user.browseFilter)}`) }), `br:filter:${id}`));
   return inline([...rows, last]);
 }
 
 export async function showProfileOf(user, target, mode = 'v') {
-  await sendProfile(user, target, { reply_markup: profileKeyboard(user, target, mode) });
+  await sendProfile(user, target, { reply_markup: profileKeyboard(user, target, mode, await filterAllowed()) });
 }
 
+// Without another profile the bot stays silent. Returns whether one was shown.
 export async function showNextProfile(user, mode = 'b') {
   const target = mode === 'l' ? await nextLiker(user) : await nextProfile(user);
-  if (target) return await showProfileOf(user, target, mode);
-  const lang = user.language;
-  if (mode === 'l') {
-    return await sendText(user.tgId, tr(lang, 'likes_empty'), { reply_markup: inline([[btn(tr(lang, 'btn_keep_browsing'), 'br:start')]]) });
-  }
-  const suffix = await getLinkSuffix(user);
-  const link = suffix ? await startLink(`c${suffix}`) : null;
-  await sendText(user.tgId, tr(lang, 'browse_empty'), { reply_markup: inline([
-    [link ? urlBtn(tr(lang, 'btn_share_link'), shareUrl(link, tr(lang, 'share_anon_text'))) : btn(tr(lang, 'btn_my_link'), 'anon_hub')],
-    lang === 'fa' ? [btn(tr(lang, 'btn_question'), 'dq:show')] : [],
-    [btn(tr(lang, 'btn_invite'), 'invite'), btn(tr(lang, 'btn_notify_me'), 'alert:on')],
-    [btn(tr(lang, 'btn_restart_browse'), 'br:again'), btn(tr(lang, 'btn_browse_filter', { filter: tr(lang, `filter_${safeFilter(user.browseFilter)}`) }), 'br:filter')],
-  ]) });
+  if (target) await showProfileOf(user, target, mode);
+  return Boolean(target);
 }
 
 export async function startBrowsing(user) {
@@ -147,10 +144,18 @@ export async function startBrowsing(user) {
 }
 
 // everyone -> girls -> boys -> everyone
-export async function cycleBrowseFilter(user) {
-  user.browseFilter = FILTERS[(FILTERS.indexOf(safeFilter(user.browseFilter)) + 1) % FILTERS.length];
-  await db.update(users).set({ browseFilter: user.browseFilter }).where(eq(users.id, user.id)).run();
-  await showNextProfile(user);
+export async function cycleBrowseFilter(user, id, messageId) {
+  const filter = FILTERS[(FILTERS.indexOf(safeFilter(user.browseFilter)) + 1) % FILTERS.length];
+  await saveFilter(user, filter);
+  // A running search follows the new choice.
+  if ((await getQueueEntry(user.id))?.status === 'waiting') {
+    await startRandomChat(user, { filter, browse: false });
+    if (await getActiveChat(user.id)) return;
+  }
+  // Nobody to show: only the button on the open card changes.
+  if (!(await showNextProfile(user)) && id && messageId) {
+    await editKeyboard(user.tgId, messageId, profileKeyboard(user, { id: Number(id) }, 'b', true));
+  }
 }
 
 export async function notifyLike(target) {
@@ -186,7 +191,8 @@ export async function likeFromCard(user, targetId, mode) {
           parse_mode: 'HTML', effect: 'heart',
           reply_markup: inline([
             [btn(tr(me.language, 'btn_live_chat'), `live:${other.id}`, { style: 'success' }), btn(tr(me.language, 'btn_message'), `frdm:${other.id}`)],
-            ...(me === user ? [[btn(tr(me.language, 'btn_keep_browsing'), mode === 'l' ? 'likes:show' : 'br:start')]] : []),
+            ...(me === user && (mode === 'l' ? await nextLiker(user) : await nextProfile(user))
+              ? [[btn(tr(me.language, 'btn_keep_browsing'), mode === 'l' ? 'likes:show' : 'br:start')]] : []),
           ]),
         }).catch(() => {});
       }
@@ -194,8 +200,8 @@ export async function likeFromCard(user, targetId, mode) {
     }
     if (created) await notifyLike(target);
   }
-  if (mode === 'v') await sendText(user.tgId, tr(user.language, 'liked_toast'));
-  else await showNextProfile(user, mode);
+  if (mode !== 'v') await showNextProfile(user, mode);
+  else if (target) await sendText(user.tgId, tr(user.language, 'liked_toast'));
 }
 
 export async function skipFromCard(user, targetId, mode) {

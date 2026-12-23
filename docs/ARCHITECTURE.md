@@ -4,7 +4,7 @@ HamChat is a JavaScript ES-module Telegram bot and Mini App admin panel. It runs
 
 ## Runtime layout
 
-- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 60 physical tables and no foreign keys.
+- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 61 physical tables and no foreign keys.
 - `tgcloud/handlers/`: `message`, `callback_query`, `pre_checkout_query`, and `my_chat_member` update entry points.
 - `tgcloud/lib/`: registration, matching/chat, economy/refunds, support, analytics, recovery, backup, and shared domain logic.
 - `tgcloud/tasks/`: `maintenanceTick`, `drainOutbox`, `dailyMaintenance`, `sendBackup`, and the self-chaining `runBroadcast` task.
@@ -18,10 +18,11 @@ Runtime code inside `tgcloud/` uses only `sdk` modules and relative `.js` import
 
 - `lib/registration.js`: sign-up steps, preview, and corrections. A member is registered only once `registration_completed_at` is set.
 - `lib/screens.js`, `lib/randomChat.js`, `lib/chatScreens.js`: the seven-button menu, random chat with its live search status, and everything inside a chat.
-- `lib/discover.js`, `lib/anonDm.js`: browsing profiles, likes, and messages to members who are offline. Likes are free; `economy.freeProfileMessages` first messages per day are free, then `messageCost` applies.
+- `lib/discover.js`, `lib/anonDm.js`: browsing profiles, likes, and messages to members who are offline. When no profile or partner is left the bot sends nothing; `users.browse_filter` is the one gender choice for both the search and the profiles. Likes are free; `economy.freeProfileMessages` first messages per day are free, then `messageCost` applies.
 - Anonymous messages arrive closed. `anon_open` shows the content and replies "seen" to the sender's original message once (`anon_messages.seen_at`). The notice never names the reader. Profile and friend messages are shown directly.
 - `lib/ads.js`: advertising links (`?start=<name>`), permission `ads.manage` in the panel. `ad_clicks` holds one row per person and campaign; `users.ad_campaign_id` credits the first campaign that brought somebody who was not a member yet. A campaign cannot use a member's link, and a member cannot claim a suffix that would open a campaign.
 - `lib/storeScreens.js`, `lib/commerce.js`, `lib/themes.js`: the shop, promo codes, profile themes, gifts, and what VIP opens.
+- `lib/friends.js`: «add friend» in a chat is a request (`friend_requests`) the other member accepts or declines; a refusal is never reported and the same request is not repeated for a week. A friend link and a mutual like already carry both consents.
 - `lib/sanctions.js`: the single path for bans and for closing a member's chat and search.
 - `lib/links.js`: anonymous (`c…`) and referral (`r…`) links share one suffix, either the member's username or a random code, chosen once on first use.
 - `lib/dailyQuestion.js`: one of 1000 questions, derived from the Tehran date alone (day index × 367 mod 1000), so everybody gets the same one and none repeats before all have been asked. Persian members only.

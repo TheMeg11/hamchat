@@ -25,6 +25,9 @@ export const DEFAULT_SETTINGS = {
     birthdayReward: 10,
     freeProfileMessages: 10,
     dailyQuestionReward: 3,
+    trialVipDays: 1, // VIP for new members, 0 = off
+    inviteVipCount: 5, // invited friends (after their first chat) for a one-time VIP gift, 0 = off
+    inviteVipDays: 7,
     dailyStreakMax: 9, // most extra coins a claim streak can add
     // null = same price as a chat message
     anonMessageCost: null,
@@ -212,6 +215,9 @@ export function validateSettingsSection(key, value) {
       assertNonNegativeInt(value[field], `economy.${field}`);
     }
     assertNonNegativeInt(value.dailyStreakMax, 'economy.dailyStreakMax', { max: 9 });
+    assertNonNegativeInt(value.trialVipDays, 'economy.trialVipDays', { max: 365 });
+    assertNonNegativeInt(value.inviteVipCount, 'economy.inviteVipCount', { max: 1000 });
+    assertNonNegativeInt(value.inviteVipDays, 'economy.inviteVipDays', { min: 1, max: 365 });
     assertNonNegativeInt(value.referralCommissionPercent, 'economy.referralCommissionPercent', { max: 100 });
   }
   if (key === 'store') {

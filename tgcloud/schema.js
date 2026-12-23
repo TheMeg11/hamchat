@@ -212,6 +212,18 @@ export const friends = table('friends', {
   friendIdx: index('ix_friends_friend').on(t.friendId),
 }));
 
+// One row per direction; asking again reuses it.
+export const friendRequests = table('friend_requests', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  requesterId: integer('requester_id').notNull(),
+  targetId: integer('target_id').notNull(),
+  chatId: integer('chat_id'),
+  status: text('status').notNull().default('pending'),      // pending | accepted | declined
+  requestedAt: integer('requested_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  pairUq: uniqueIndex('uq_friend_requests_pair').on(t.requesterId, t.targetId),
+}));
+
 export const friendshipInvites = table('friendship_invites', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   ownerId: integer('owner_id').notNull().unique(),

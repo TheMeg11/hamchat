@@ -8,6 +8,7 @@ import { beginBirthday, showBirthdayStep } from './birthday.js';
 import { getAdminRole } from './adminCore.js';
 import { getModerationDictionary, getSetting } from './config.js';
 import { awardAdGift } from './ads.js';
+import { giveVip } from './commerce.js';
 import { genderLabel, tr } from './i18n.js';
 import { btn, inline, languageKeyboard } from './keyboards.js';
 import { checkProfanity } from './moderation.js';
@@ -184,7 +185,10 @@ export async function completeRegistration(user) {
   }).where(eq(users.id, user.id)).run();
   const bonus = await awardRegistrationBonus(user.id);
   const gift = await awardAdGift(user);
+  const vipDays = Number((await getSetting('economy'))?.trialVipDays ?? 0);
+  const vip = await giveVip(user.id, vipDays, `trialvip:${user.id}`);
   user.coinBalance = Number(user.coinBalance ?? 0) + bonus.coins + gift;
   return tr(user.language, 'registration_complete', { name: escapeHtml(user.displayName), coins: bonus.coins })
-    + (gift ? `\n\n${tr(user.language, 'ad_gift', { coins: gift })}` : '');
+    + (gift ? `\n\n${tr(user.language, 'ad_gift', { coins: gift })}` : '')
+    + (vip ? `\n\n${tr(user.language, 'trial_vip', { days: vipDays })}` : '');
 }

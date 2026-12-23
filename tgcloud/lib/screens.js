@@ -4,7 +4,7 @@ import { api, db } from 'sdk';
 import { users } from '../schema.js';
 import { eq } from 'sdk/db';
 import { getAdminRole } from './adminCore.js';
-import { getMemberPerks } from './commerce.js';
+import { getMemberPerks, inviteVipProgress } from './commerce.js';
 import { getSetting } from './config.js';
 import { getTodaySummary, listAnswers } from './dailyQuestion.js';
 import { nextTehranMidnight } from './dates.js';
@@ -74,7 +74,10 @@ export async function showProfile(user) {
   await sendProfile(user, user, {
     own: true,
     footer: [tr(lang, 'my_profile_stats', {
-      id: user.publicId, likes, coins: user.coinBalance, chats: user.totalChats, invites: user.referralCount,
+      id: user.publicId, coins: user.coinBalance,
+      // Zeros are left out: they say nothing and make the bot look empty.
+      counts: [['stat_likes', likes], ['stat_chats', user.totalChats], ['stat_invites', user.referralCount]]
+        .filter(([, count]) => count > 0).map(([key, count]) => `${tr(lang, key, { count })}\n`).join(''),
       visible: tr(lang, user.discoverStatus === 'on' ? 'on' : 'off'),
     }), ...perkLines(lang, vipUntil, passUntil)].join('\n'),
     reply_markup: inline([
@@ -170,8 +173,10 @@ export async function showInvite(user) {
   if (!suffix) return;
   const lang = user.language;
   const link = await startLink(`r${suffix}`);
-  const coins = await inviteReward();
-  const body = [tr(lang, 'invite_body', { link }), coins && tr(lang, 'invite_reward', { coins }), tr(lang, 'invite_count', { count: user.referralCount })];
+  const [coins, progress] = await Promise.all([inviteReward(), inviteVipProgress(user.id)]);
+  const body = [tr(lang, 'invite_body', { link }), coins && tr(lang, 'invite_reward', { coins }),
+    progress && [tr(lang, 'invite_vip', progress), progress.done > 0 && tr(lang, 'invite_vip_done', progress)].filter(Boolean).join('\n'),
+    user.referralCount > 0 && tr(lang, 'invite_count', { count: user.referralCount })];
   const share = [tr(lang, 'share_ref_text'), coins && tr(lang, 'share_ref_reward', { coins })].filter(Boolean).join('\n');
   await sendText(user.tgId, body.filter(Boolean).join('\n\n'), { ...html([
     [urlBtn(tr(lang, 'btn_share_invite'), shareUrl(link, `${share} 👆`), 'primary')],
@@ -319,7 +324,7 @@ export async function showDailyQuestion(user, prefix = '') {
   const lang = user.language;
   const { question, count, mine, reward } = await getTodaySummary(user);
   const body = tr(lang, mine ? 'dq_body_done' : 'dq_body', {
-    question: escapeHtml(question.text), count, reward, answer: escapeHtml(truncate(mine?.body, 300)), next: liveTime(lang, nextTehranMidnight()),
+    question: escapeHtml(question.text), count: count > 0 ? `${tr(lang, 'dq_count', { count })}\n` : '', reward, answer: escapeHtml(truncate(mine?.body, 300)), next: liveTime(lang, nextTehranMidnight()),
   });
   await sendText(user.tgId, prefix ? `${prefix}\n\n${body}` : body, html([
     [mine ? btn(tr(lang, 'btn_dq_others'), 'dq:list:0') : btn(tr(lang, 'btn_dq_answer'), 'dq:answer', { style: 'primary' })],
@@ -340,11 +345,11 @@ export async function showAnswers(user, offset = 0) {
   const rows = await listAnswers(user, { offset, limit: PAGE + 1 });
   if (!rows.length) return await sendText(user.tgId, tr(lang, 'dq_first'));
   const items = rows.slice(0, PAGE);
-  const text = items.map((a) => `👤 <b>${escapeHtml(a.displayName)}</b>\n<blockquote expandable>${escapeHtml(a.body)}</blockquote>`).join('\n');
+  const text = items.map((a) => `👤 <b>${escapeHtml(a.displayName)}</b>\n<blockquote><tg-spoiler>${escapeHtml(a.body)}</tg-spoiler></blockquote>`).join('\n');
   const buttons = items.map((a) => [
     ...(a.listed ? [btn(`👤 ${truncate(a.displayName, 18)}`, `br:view:${a.userId}`)] : []),
     btn(tr(lang, 'btn_report'), `dq:report:${a.id}`),
   ]);
   if (rows.length > PAGE) buttons.push([btn(tr(lang, 'btn_dq_more'), `dq:list:${offset + PAGE}`)]);
-  await sendText(user.tgId, `💭 <b>${escapeHtml(question.text)}</b>\n\n${text}`, html(buttons));
+  await sendText(user.tgId, `💭 <b>${escapeHtml(question.text)}</b>\n${tr(lang, 'dq_tap')}\n\n${text}`, html(buttons));
 }
