@@ -1,7 +1,7 @@
 import { db } from 'sdk';
 import { eq, and, desc } from 'sdk/db';
 import {
-  memberProfiles, coinTransactions, bans, reports, adminNotes, adminTags,
+  adCampaigns, memberProfiles, coinTransactions, bans, reports, adminNotes, adminTags,
   payments, refWalletTxns, userPins, violationLogs, withdrawalRequests,
 } from '../schema.js';
 import { requireEndpointAdmin, getAdminRole, can } from '../lib/adminCore.js';
@@ -37,6 +37,9 @@ export default async function (input, ctx) {
   ]);
   const referrer = user.referredById ? (await userBriefs([user.referredById]))[user.referredById] ?? null : null;
 
+  const adCampaign = user.adCampaignId
+    ? await db.select({ id: adCampaigns.id, code: adCampaigns.code }).from(adCampaigns).where(eq(adCampaigns.id, user.adCampaignId)).get() ?? null : null;
+
   // Never expose internal state blobs unnecessarily
   const { state: _state, ...safeUser } = user;
   return {
@@ -46,6 +49,7 @@ export default async function (input, ctx) {
     adminRole,
     pinned: Boolean(pin),
     referrer,
+    adCampaign,
     activeChatId: activeChat?.id ?? null,
     coinTransactions: txns,
     walletTransactions: wallet,

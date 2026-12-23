@@ -1,8 +1,9 @@
 // Messages between two members outside a live chat: anonymous ones (c… links),
 // messages from a visible profile, and free messages between friends. The
-// recipient may be offline. Moderation, charging and refunds live here.
+// recipient may be offline. An anonymous message arrives closed and its sender
+// learns when it is opened. Moderation, charging and refunds live here.
 import { db } from 'sdk';
-import { eq, and, desc } from 'sdk/db';
+import { eq, and, desc, sql } from 'sdk/db';
 import { anonThreads, anonMessages, users } from '../schema.js';
 import { getSetting, getMediaRules, getModerationDictionary } from './config.js';
 import { debitCoins, creditCoins } from './economy.js';
@@ -10,7 +11,7 @@ import { moderateText } from './moderation.js';
 import { isBlockedPair } from './matching.js';
 import { extractMedia } from './chat.js';
 import { freeProfileMessagesLeft } from './discover.js';
-import { callApiSafe, sendText, sendMedia } from './outbox.js';
+import { callApiSafe, deleteMsgSafe, editText, sendText, sendMedia } from './outbox.js';
 import { inline, btn } from './keyboards.js';
 import { tr } from './i18n.js';
 import { allowAction } from './rateGate.js';
@@ -64,6 +65,8 @@ export async function deliverAnonMessage(sender, recipient, msg, { charge = true
 
   const media = extractMedia(msg);
   const textContent = msg.text ?? msg.caption ?? '';
+  // Polls, dice and the like have nothing to show later.
+  if (media.msgType === 'text' && !textContent) return { ok: false, reason: 'MEDIA_DISABLED' };
   const rule = (await getMediaRules())[media.msgType];
   if (rule && !rule.enabled) return { ok: false, reason: 'MEDIA_DISABLED' };
   if (media.fileSize && rule && media.fileSize > rule.maxBytes) return { ok: false, reason: 'MEDIA_TOO_BIG' };
@@ -105,11 +108,11 @@ export async function deliverAnonMessage(sender, recipient, msg, { charge = true
     msgType: media.msgType,
     textContent: textContent || null,
     mediaFileId: media.fileId,
+    payload: media.location ?? media.contact ?? null,
+    senderMsgId: msg.message_id ?? null,
+    replyToId: isReply ? Number(replyTo.id) : null,
   }).returning();
 
-  const lang = recipient.language;
-  const header = `<b>${headerFor(lang, kind, isReply, sender.displayName)}</b>`;
-  const extra = { parse_mode: 'HTML', reply_markup: keyboardFor(lang, kind, saved) };
   const undo = async () => {
     // An undelivered message must neither cost coins nor use up the allowance.
     await db.delete(anonMessages).where(eq(anonMessages.id, saved.id)).run();
@@ -118,24 +121,7 @@ export async function deliverAnonMessage(sender, recipient, msg, { charge = true
 
   let delivered;
   try {
-    if (media.msgType === 'text') {
-      delivered = await sendText(recipient.tgId, `${header}\n\n${escapeHtml(textContent)}`, extra);
-    } else if (['location', 'contact', 'sticker', 'video_note'].includes(media.msgType)) {
-      // These cannot carry a caption, so the sender line goes first.
-      delivered = await sendText(recipient.tgId, header, extra);
-      const to = { chat_id: recipient.tgId };
-      if (delivered?.blocked) { /* handled below */ } else if (media.msgType === 'location') {
-        await callApiSafe('sendLocation', { ...to, latitude: media.location.latitude, longitude: media.location.longitude }, { chatId: recipient.tgId });
-      } else if (media.msgType === 'contact') {
-        await callApiSafe('sendContact', { ...to, phone_number: media.contact.phone_number, first_name: media.contact.first_name }, { chatId: recipient.tgId });
-      } else {
-        await sendMedia(recipient.tgId, media.msgType, media.fileId);
-      }
-    } else {
-      delivered = await sendMedia(recipient.tgId, media.msgType, media.fileId, {
-        ...extra, caption: textContent ? `${header}\n\n${escapeHtml(textContent)}` : header,
-      });
-    }
+    delivered = kind === 'anon' ? await sendNotice(recipient, saved) : await sendContent(recipient, saved, sender.displayName);
   } catch (error) {
     await undo();
     throw error;
@@ -148,6 +134,74 @@ export async function deliverAnonMessage(sender, recipient, msg, { charge = true
     await db.update(anonMessages).set({ ownerMsgId: delivered.message.message_id }).where(eq(anonMessages.id, saved.id)).run();
   }
   return { ok: true, message: saved, charged, kind };
+}
+
+// Points at the recipient's own message that is being answered, if there is one.
+async function replyContext(message) {
+  if (!message.replyToId) return {};
+  const parent = await db.select({ senderMsgId: anonMessages.senderMsgId }).from(anonMessages).where(eq(anonMessages.id, message.replyToId)).get();
+  return parent?.senderMsgId ? { reply_parameters: { message_id: parent.senderMsgId, allow_sending_without_reply: true } } : {};
+}
+
+// An anonymous message arrives closed; its content appears after the tap on Open.
+async function sendNotice(recipient, message) {
+  const lang = recipient.language;
+  return await sendText(recipient.tgId, tr(lang, 'anon_notice'), {
+    reply_markup: inline([[btn(tr(lang, 'btn_anon_open'), `anon_open:${message.id}`)]]), ...await replyContext(message),
+  });
+}
+
+async function sendContent(recipient, message, senderName = '', noticeId = null) {
+  const lang = recipient.language;
+  const { kind, msgType, mediaFileId, payload } = message;
+  const header = `<b>${headerFor(lang, kind, message.direction === 'reply', senderName)}</b>`;
+  const body = message.textContent ? `${header}\n\n${escapeHtml(message.textContent)}` : header;
+  const extra = { parse_mode: 'HTML', reply_markup: keyboardFor(lang, kind, message) };
+
+  // Text takes the place of the notice; other content needs a message of its own.
+  if (msgType === 'text' && noticeId && await editText(recipient.tgId, noticeId, body, extra)) return { edited: true };
+  if (kind === 'anon') Object.assign(extra, await replyContext(message));
+
+  let delivered;
+  if (msgType === 'text') {
+    delivered = await sendText(recipient.tgId, body, extra);
+  } else if (['location', 'contact', 'sticker', 'video_note'].includes(msgType)) {
+    // These cannot carry a caption, so the sender line goes first.
+    delivered = await sendText(recipient.tgId, header, extra);
+    const to = { chat_id: recipient.tgId };
+    if (delivered?.blocked) { /* the caller handles it */ } else if (msgType === 'location') {
+      await callApiSafe('sendLocation', { ...to, latitude: payload.latitude, longitude: payload.longitude }, { chatId: recipient.tgId });
+    } else if (msgType === 'contact') {
+      await callApiSafe('sendContact', { ...to, phone_number: payload.phone_number, first_name: payload.first_name }, { chatId: recipient.tgId });
+    } else {
+      await sendMedia(recipient.tgId, msgType, mediaFileId);
+    }
+  } else {
+    delivered = await sendMedia(recipient.tgId, msgType, mediaFileId, { ...extra, caption: body });
+  }
+  if (noticeId && !delivered?.blocked) await deleteMsgSafe(recipient.tgId, noticeId);
+  return delivered;
+}
+
+// The recipient taps Open: show the message and tell the sender, once.
+export async function openAnonMessage(user, message, noticeId) {
+  if (message.kind !== 'anon') return;
+  const [first] = await db.update(anonMessages).set({ seenAt: nowDate() })
+    .where(and(eq(anonMessages.id, message.id), sql`${anonMessages.seenAt} IS NULL`)).returning();
+  // A double tap is still being answered by the first one.
+  if (!first && (!message.seenAt || Date.now() - message.seenAt.getTime() < 5000)) return;
+  try {
+    await sendContent(user, message, '', noticeId);
+  } catch (error) {
+    if (first) await db.update(anonMessages).set({ seenAt: null }).where(eq(anonMessages.id, message.id)).run();
+    throw error;
+  }
+  if (!first) return;
+  const sender = await getMessageSender(message);
+  if (!sender || sender.botBlocked || sender.status !== 'active' || await isBlockedPair(user.id, sender.id)) return;
+  await sendText(sender.tgId, tr(sender.language, 'anon_seen'), message.senderMsgId
+    ? { reply_parameters: { message_id: message.senderMsgId, allow_sending_without_reply: true } } : {})
+    .catch((error) => console.warn('Seen notice failed:', error?.message));
 }
 
 export async function getMessageSender(message) {

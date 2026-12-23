@@ -7,6 +7,7 @@ import { users } from '../schema.js';
 import { beginBirthday, showBirthdayStep } from './birthday.js';
 import { getAdminRole } from './adminCore.js';
 import { getModerationDictionary, getSetting } from './config.js';
+import { awardAdGift } from './ads.js';
 import { genderLabel, tr } from './i18n.js';
 import { btn, inline, languageKeyboard } from './keyboards.js';
 import { checkDisplayName } from './moderation.js';
@@ -182,6 +183,8 @@ export async function completeRegistration(user) {
     state: null, registrationCompletedAt: user.registrationCompletedAt, discoverStatus: user.discoverStatus,
   }).where(eq(users.id, user.id)).run();
   const bonus = await awardRegistrationBonus(user.id);
-  user.coinBalance = Number(user.coinBalance ?? 0) + bonus.coins;
-  return tr(user.language, 'registration_complete', { name: escapeHtml(user.displayName), coins: bonus.coins });
+  const gift = await awardAdGift(user);
+  user.coinBalance = Number(user.coinBalance ?? 0) + bonus.coins + gift;
+  return tr(user.language, 'registration_complete', { name: escapeHtml(user.displayName), coins: bonus.coins })
+    + (gift ? `\n\n${tr(user.language, 'ad_gift', { coins: gift })}` : '');
 }

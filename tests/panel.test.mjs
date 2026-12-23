@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { resetDb, kv, db, apiCalls } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { auditLogs, bans, botAdmins, chatMessages, chats, payments, profileMedia, reports, rolePermissions, users, withdrawalRequests } from '../tgcloud/schema.js';
+import { adClicks, auditLogs, bans, botAdmins, chatMessages, chats, payments, profileMedia, reports, rolePermissions, users, withdrawalRequests } from '../tgcloud/schema.js';
 import { getSetting, seedDefaults, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
 import { ensureUser, getActiveBan } from '../tgcloud/lib/users.js';
 import { createStarOrder, settleStarPayment } from '../tgcloud/lib/economy.js';
@@ -37,7 +37,7 @@ test('owner-only operations stay closed to every role, even with a stale permiss
   await db.insert(botAdmins).values({ tgId: 6001, role: 'senior_admin', active: true, addedById: 100001 }).run();
   await db.insert(rolePermissions).values({ role: 'senior_admin', permissions: ['dashboard.view', 'payments.refund', 'chats.view_all', 'admins.manage'] })
     .onConflictDoUpdate({ target: rolePermissions.role, set: { permissions: ['dashboard.view', 'payments.refund', 'chats.view_all', 'admins.manage'] } }).run();
-  for (const name of ['getChats', 'getChatMessages', 'manageChat', 'getAdmins', 'manageAdmin', 'refundPayment', 'exportUserMessages']) {
+  for (const name of ['getChats', 'getChatMessages', 'manageChat', 'getAdmins', 'manageAdmin', 'getAds', 'manageAd', 'refundPayment', 'exportUserMessages']) {
     await assert.rejects(() => endpoints[name]({ id: 1, paymentId: 1, userId: 1 }, as(6001)), code('OWNER_ONLY'), name);
   }
   const dash = await endpoints.getDashboard({}, as(6001));
@@ -164,4 +164,32 @@ test('reported profile media: visible to moderators, restored by dismissal, remo
   await endpoints.updateUser({ userId: reported.id, action: 'reset_profile', field: 'photo' }, OWNER);
   assert.equal((await endpoints.getUserDetail({ userId: reported.id }, OWNER)).media.length, 0);
   assert.equal((await row(users, reported.id)).photoFileId, null);
+});
+
+test('advertising links: names are checked against member links and used links cannot be deleted', async () => {
+  const user = await account(5001);
+  await db.update(users).set({ referralCode: 'Eza', anonLinkCode: 'Eza', linkMode: 'code' }).where(eq(users.id, user.id)).run();
+  const create = (input) => endpoints.manageAd({ action: 'create', ...input }, OWNER);
+  await assert.rejects(() => create({ code: 'سلام' }), code('INVALID_AD_CODE'));
+  await assert.rejects(() => create({ code: 'reza' }), code('AD_CODE_IS_MEMBER_LINK'));
+  await assert.rejects(() => create({ code: 'test', costToman: -1 }), code('INVALID_AMOUNT'));
+  const { id } = await create({ code: 'Test', costToman: 500000, giftCoins: 20, note: 'کانال' });
+  await assert.rejects(() => create({ code: 'test' }), code('AD_CODE_TAKEN'));
+  await endpoints.manageAd({ action: 'update', id, costToman: 600000 }, OWNER);
+
+  const { items } = await endpoints.getAds({}, OWNER);
+  assert.equal(items[0].code, 'test');
+  assert.equal(items[0].costToman, 600000);
+  assert.match(items[0].link, /start=test$|^test$/);
+
+  const { id: unused } = await create({ code: 'unused' });
+  await endpoints.manageAd({ action: 'delete', id: unused }, OWNER);
+  await db.insert(adClicks).values({ campaignId: id, userId: user.id }).run();
+  await assert.rejects(() => endpoints.manageAd({ action: 'delete', id }, OWNER), code('AD_HAS_RESULTS'));
+  await endpoints.manageAd({ action: 'set_active', id, active: false }, OWNER);
+  const detail = await endpoints.getAds({ id }, OWNER);
+  assert.equal(detail.campaign.active, false);
+  assert.equal(detail.campaign.stats.people, 1);
+  assert.equal(detail.daily.length, 30);
+  assert.equal(await audited('ads.created'), 2);
 });

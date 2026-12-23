@@ -4,11 +4,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resetDb, cache, kv, db, apiCalls, setApiHandler } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { anonMessages, chats, friends, profileLikes, profileMedia, queueEntries, socialGames, supportTickets, users } from '../tgcloud/schema.js';
+import { adCampaigns, anonMessages, chats, friends, profileLikes, profileMedia, queueEntries, socialGames, supportTickets, users } from '../tgcloud/schema.js';
 import { seedDefaults, setSetting, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
 import { DAILY_QUESTIONS } from '../tgcloud/lib/banks/dailyQuestions.js';
 import { questionForDay } from '../tgcloud/lib/dailyQuestion.js';
 import { birthdayYearOptions } from '../tgcloud/lib/birthday.js';
+import { awardAdGift, campaignDaily, campaignStats } from '../tgcloud/lib/ads.js';
+import { chooseLinkMode } from '../tgcloud/lib/links.js';
 import { actionForLabel } from '../tgcloud/lib/keyboards.js';
 import { getActiveChat } from '../tgcloud/lib/matching.js';
 import { MENU_COMMANDS } from '../tgcloud/lib/setup.js';
@@ -193,11 +195,100 @@ test('an anonymous link opened before sign-up continues after it; replies stay a
   const start = apiCalls.length;
   await guest.say('یک پیام ناشناس');
   owner.log = apiCalls.slice(start).filter((c) => Number(c.params.chat_id) === 508);
-  assert.match(owner.text(), /یک پیام ناشناس/);
+  const sentTo = (tgId, from) => apiCalls.slice(from).filter((c) => Number(c.params.chat_id) === tgId);
+  assert.match(owner.text(), /پیام ناشناس جدید داری/);
+  assert.equal(owner.log.length, 1);
+  assert.equal(owner.buttons().length, 1, 'only the Open button');
+
+  // Opening shows the message to one side and tells the other, once.
+  const question = await db.select().from(anonMessages).get();
+  let from = apiCalls.length;
+  await owner.tap(/^anon_open/);
+  assert.match(owner.text(), /:<\/b>\n\nیک پیام ناشناس/);
   assert.equal(owner.text().includes('Guest'), false, 'the sender stays hidden');
-  await owner.tap(/^anon_reply/);
-  await owner.say('جواب من');
+  let seen = sentTo(509, from);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0].params.text, /مخاطبت پیامت رو دید/);
+  assert.equal(seen[0].params.reply_parameters.message_id, question.senderMsgId);
+  const reply = owner.buttons().find((b) => /^anon_reply/.test(b.callback_data)).callback_data;
+  from = apiCalls.length;
+  await owner.tapData(`anon_open:${question.id}`);
+  assert.equal(sentTo(509, from).length, 0, 'a second tap is not reported again');
+
+  // The answer goes the same way, attached to the question; a photo this time.
+  await owner.tapData(reply);
+  from = apiCalls.length;
+  await owner.send(photo('ans', { caption: 'جواب من' }));
+  const notice = sentTo(509, from);
+  assert.equal(notice.length, 1);
+  assert.equal(notice[0].method, 'sendMessage');
+  assert.equal(notice[0].params.reply_parameters.message_id, question.senderMsgId);
+  from = apiCalls.length;
+  await guest.tapData(notice[0].params.reply_markup.inline_keyboard[0][0].callback_data);
+  assert.deepEqual(guest.log.map((c) => c.method), ['sendPhoto', 'deleteMessage']);
+  assert.match(guest.text(), /جواب من/);
+  seen = sentTo(508, from);
+  assert.match(seen[0].params.text, /مخاطبت پیامت رو دید/);
+  assert.equal(seen[0].params.text.includes('Guest'), false);
   assert.equal(await db.$count(anonMessages), 2);
+});
+
+test('anonymous location and contact are still there when opened; a poll is refused; a failure keeps it closed', async () => {
+  const a = await newMember(515, 'Ann');
+  const b = await newMember(516, 'Bob');
+  const send = async (content) => {
+    await a.tapData(`anon_send:${(await b.row()).id}`);
+    await a.send(content);
+    return (await db.select().from(anonMessages).all()).at(-1);
+  };
+  const place = await send({ location: { latitude: 35.7, longitude: 51.4 } });
+  await b.tapData(`anon_open:${place.id}`);
+  assert.equal(b.log.find((c) => c.method === 'sendLocation').params.latitude, 35.7);
+  await a.tapData(`anon_open:${place.id}`);
+  assert.equal(a.log.some((c) => c.method === 'sendLocation'), false, 'only the recipient can open it');
+
+  const text = await send({ text: 'سلام' });
+  setApiHandler((method) => { if (method === 'editMessageText') throw new Error('network'); });
+  await b.tapData(`anon_open:${text.id}`).catch(() => {});
+  setApiHandler(null);
+  assert.equal((await db.select().from(anonMessages).where(eq(anonMessages.id, text.id)).get()).seenAt, null);
+  await b.tapData(`anon_open:${text.id}`);
+  assert.match(b.text(), /سلام/);
+
+  const before = await db.$count(anonMessages);
+  await send({ poll: { question: 'x' } });
+  assert.equal(await db.$count(anonMessages), before);
+});
+
+test('advertising links: people, sign-ups and gift counted once, members kept apart', async () => {
+  const old = await newMember(520, 'Old');
+  const [ad] = await db.insert(adCampaigns).values({ code: 'test', giftCoins: 50, createdById: OWNER }).returning();
+  const [second] = await db.insert(adCampaigns).values({ code: 'reza', createdById: OWNER }).returning();
+  await old.say('/start test');
+  assert.equal((await old.row()).adCampaignId, null);
+
+  const fresh = member(521, 'Fresh');
+  await fresh.say('/start TEST');
+  await fresh.say('/start test');
+  await fresh.say('/start reza');
+  let stats = (await campaignStats())(ad.id);
+  assert.deepEqual([stats.people, stats.opens, stats.newUsers, stats.registered], [2, 3, 1, 0]);
+  assert.equal((await campaignStats(second.id))(second.id).newUsers, 0, 'the first link keeps the credit');
+  await register(fresh, {});
+  assert.equal((await fresh.row()).coinBalance, 70, 'welcome bonus and the gift of the link');
+  assert.equal(await awardAdGift(await fresh.row()), 0, 'the gift is paid once');
+  stats = (await campaignStats(ad.id))(ad.id);
+  assert.equal(stats.registered, 1);
+  assert.deepEqual((await campaignDaily(ad.id)).at(-1).starts, 2);
+
+  // A member whose username would turn into the campaign's code gets a code instead.
+  const eza = await newMember(522, 'Eza', { username: 'eza' });
+  await chooseLinkMode(await eza.row(), 'username');
+  assert.notEqual((await eza.row()).referralCode, 'eza');
+
+  await db.update(adCampaigns).set({ active: false }).where(eq(adCampaigns.id, ad.id)).run();
+  await old.say('/start test');
+  assert.equal((await campaignStats(ad.id))(ad.id).opens, 3, 'a paused link is not counted');
 });
 
 test('random chat with nobody online: status with a time, then profiles, then a way out', async () => {

@@ -63,7 +63,7 @@ definePage('ledger', {
   }),
 });
 
-const SCOPES = [['', 'همه'], ['users.', 'کاربران'], ['chats.', 'گفتگوها'], ['reports.', 'گزارش‌ها'], ['payments.', 'بازگشت'], ['withdrawals.', 'برداشت'], ['settings.', 'تنظیمات'], ['admins.', 'مدیران'], ['broadcast.', 'پخش'], ['store.', 'فروشگاه'], ['moderation.', 'نظارت'], ['system.', 'سیستم']];
+const SCOPES = [['', 'همه'], ['users.', 'کاربران'], ['chats.', 'گفتگوها'], ['reports.', 'گزارش‌ها'], ['payments.', 'بازگشت'], ['withdrawals.', 'برداشت'], ['settings.', 'تنظیمات'], ['admins.', 'مدیران'], ['broadcast.', 'پخش'], ['ads.', 'تبلیغات'], ['store.', 'فروشگاه'], ['moderation.', 'نظارت'], ['system.', 'سیستم']];
 const SECURITY = { admin_added: 'افزودن مدیر', admin_removed: 'حذف مدیر', unauthorized_endpoint: 'تلاش ورود بدون مجوز', telegram_api_error: 'خطای تلگرام', database_error: 'خطای پایگاه داده' };
 definePage('audit', {
   title: 'گزارش عملیات',

@@ -64,6 +64,7 @@ definePage('more', {
       ${group('ارتباط', [
         go('messages', 'blue', 'گفتگوها', 'chats', 'خواندن و پایان دادن به گفتگوها', isOwner()),
         go('megaphone', 'orange', 'پخش همگانی', 'broadcasts', 'ارسال پیام به گروهی از کاربران', can('broadcast.send')),
+        go('link', 'green', 'لینک‌های تبلیغاتی', 'ads', 'آمار جذب کاربر از هر تبلیغ', isOwner()),
       ])}
       ${group('مالی', [
         go('store', 'green', 'فروشگاه و قیمت‌ها', 'store', 'بسته‌های سکه، کد تخفیف، هدیه‌ها', can('store.manage')),

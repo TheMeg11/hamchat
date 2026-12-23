@@ -4,10 +4,12 @@
 import { db } from 'sdk';
 import { eq, and, inArray, sql } from 'sdk/db';
 import { users } from '../schema.js';
+import { isSuffixReserved } from './ads.js';
 import { getBotUsername } from './config.js';
 import { newLinkCode } from './text.js';
 
 async function claimSuffix(user, mode, suffix) {
+  if (await isSuffixReserved(suffix)) return null;
   try {
     const [saved] = await db.update(users).set({ linkMode: mode, referralCode: suffix, anonLinkCode: suffix })
       .where(and(eq(users.id, user.id), sql`${users.linkMode} IS NULL`)).returning();
@@ -19,7 +21,7 @@ async function claimSuffix(user, mode, suffix) {
 }
 
 // Permanently saves the choice. Falls back to a code when the username is
-// missing or already belongs to another member's link.
+// missing, belongs to another member's link, or would open an advertising link.
 export async function chooseLinkMode(user, mode) {
   if (user.linkMode) return { suffix: user.anonLinkCode, taken: false };
   const wantsName = mode === 'username' && Boolean(user.username);

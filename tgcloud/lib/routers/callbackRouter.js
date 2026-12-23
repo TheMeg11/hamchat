@@ -4,7 +4,7 @@ import { api, db } from 'sdk';
 import { eq } from 'sdk/db';
 import { memberProfiles, storePackages, users } from '../../schema.js';
 import { handleAdminCallback } from '../adminBot.js';
-import { getReceivedMessage } from '../anonDm.js';
+import { getReceivedMessage, openAnonMessage } from '../anonDm.js';
 import { BIRTHDAY_MAX_AGE, BIRTHDAY_MIN_AGE, applyBirthdayCallback, restartBirthday, showBirthdayStep } from '../birthday.js';
 import { endChat } from '../chat.js';
 import { goToNext, handleChatAction, ownChat } from '../chatScreens.js';
@@ -381,6 +381,7 @@ const members = {
     if (target?.status === 'active' && target.id !== user.id) await askAnonMessage(user, target);
     else await say(user, 'link_invalid');
   },
+  anon_open: (user, [id], data, messageId) => withMessage(user, id, (message) => openAnonMessage(user, message, messageId)),
   anon_reply: (user, [id]) => withMessage(user, id, ({ id: messageId, threadId, kind, senderId }) => askFor(
     user, { step: 'anon_reply', targetUserId: senderId, replyTo: { id: messageId, threadId, kind } }, tr(user.language, 'ask_reply'),
   )),

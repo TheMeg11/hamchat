@@ -56,6 +56,10 @@ export const ERRORS = {
   TEDDY_MUST_BE_50: 'قیمت عروسک خرسی باید ۵۰ سکه بماند.',
   TEDDY_MUST_BE_MAX: 'قیمت هدیه‌های دیگر باید کمتر از عروسک خرسی (۵۰) باشد.',
   INVALID_MAX_BYTES: 'سقف حجم باید بین ۱ کیلوبایت تا ۵۰ مگابایت باشد.',
+  INVALID_AD_CODE: 'نام لینک باید ۲ تا ۴۰ نویسه باشد: فقط حروف انگلیسی، عدد، - و _.',
+  AD_CODE_TAKEN: 'لینکی با این نام از قبل ساخته شده است.',
+  AD_CODE_IS_MEMBER_LINK: 'این نام با لینک شخصی یکی از کاربران یکی است. نام دیگری انتخاب کنید.',
+  AD_HAS_RESULTS: 'این لینک آمار دارد و حذف نمی‌شود. می‌توانید آن را متوقف کنید.',
   NETWORK: 'ارتباط با سرور برقرار نشد. اینترنت را بررسی کنید و دوباره تلاش کنید.',
 };
 
@@ -200,7 +204,7 @@ export const TX_TYPES = {
   gender_filter_cost: 'فیلتر جنسیت', gender_filter_refund: 'برگشت فیلتر جنسیت', reconnect_cost: 'اتصال مجدد', reconnect_refund: 'برگشت اتصال مجدد',
   shop_purchase: 'خرید از فروشگاه', shop_refund: 'برگشت خرید', star_purchase: 'خرید با Stars', star_refund_reversal: 'برگشت خرید Stars', referral_convert: 'تبدیل درآمد دعوت',
   game_entry: 'ورودی بازی', gift_coins_received: 'هدیه دریافتی', gift_visual: 'هدیه تصویری', superadmin_free_coins: 'سکه رایگان مدیر', superadmin_free_gift: 'هدیه رایگان مدیر', commission: 'پورسانت دعوت', reversal: 'برگشت پورسانت', convert: 'تبدیل به سکه',
-  daily_question: 'سؤال روز', withdraw: 'برداشت', withdraw_refund: 'برگشت برداشت',
+  daily_question: 'سؤال روز', ad_gift: 'هدیه لینک تبلیغاتی', withdraw: 'برداشت', withdraw_refund: 'برگشت برداشت',
 };
 export const txText = (key) => TX_TYPES[key] ?? key;
 export const MEDIA = {
@@ -226,6 +230,7 @@ export const AUDIT = {
   'store.package_upserted': 'ویرایش بسته سکه', 'store.promo_created': 'ایجاد کد تخفیف', 'store.promo_toggled': 'تغییر وضعیت کد تخفیف', 'media.updated': 'تنظیم رسانه',
   'support.resolved': 'پاسخ به تیکت', 'moderation.word_added': 'افزودن کلمه ممنوع', 'moderation.word_removed': 'حذف کلمه ممنوع', 'moderation.phrase_added': 'افزودن عبارت مجاز',
   'moderation.phrase_removed': 'حذف عبارت مجاز', 'admins.added': 'افزودن مدیر', 'admins.updated': 'ویرایش مدیر', 'admins.removed': 'حذف مدیر', 'admins.permissions_updated': 'تغییر دسترسی نقش',
+  'ads.created': 'ساخت لینک تبلیغاتی', 'ads.updated': 'ویرایش لینک تبلیغاتی', 'ads.paused': 'توقف لینک تبلیغاتی', 'ads.resumed': 'فعال کردن لینک تبلیغاتی', 'ads.deleted': 'حذف لینک تبلیغاتی',
   'backups.requested': 'درخواست پشتیبان', 'backups.created': 'ایجاد پشتیبان', 'system.task_started': 'اجرای دستی وظیفه', 'system.message_retried': 'ارسال دوباره پیام', 'system.message_dismissed': 'حذف پیام ناموفق',
   admin_added: 'افزودن مدیر', admin_removed: 'حذف مدیر',
 };
