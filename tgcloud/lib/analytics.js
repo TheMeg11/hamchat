@@ -8,7 +8,7 @@ import { analyticsEvents, users, queueEntries, chats, payments, refunds, coinTra
 export const ANALYTICS_EVENT_NAMES = new Set([
   'registration_started', 'registration_completed', 'registration_abandoned',
   'search_started', 'search_cancelled', 'search_expired', 'search_abandoned',
-  'match_found', 'match_accepted', 'match_rejected', 'chat_ended',
+  'match_found', 'match_accepted', 'match_rejected', 'match_error', 'chat_ended',
   'payment_succeeded', 'refund_requested', 'refund_completed', 'refund_failed',
   'task_failed', 'broadcast_failed', 'telegram_api_error', 'database_error',
 ]);

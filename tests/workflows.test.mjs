@@ -103,8 +103,8 @@ test('daily bonus streak & referral wallet withdrawal lifecycle', async () => {
 test('report flow: evidence submission and false_report strike', async () => {
   const a = await makeActiveUser(6201, 'Reza');
   const b = await makeActiveUser(6202, 'Mina');
-  await enqueueSearch(a);
-  await enqueueSearch(b);
+  await enqueueSearch(a, 'everyone');
+  await enqueueSearch(b, 'everyone');
   await runMatchCycle();
   const chat = await db.select().from(chats).get();
   // Age the chat past min seconds gate

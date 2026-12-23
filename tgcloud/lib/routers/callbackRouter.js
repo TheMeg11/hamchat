@@ -18,12 +18,12 @@ import { blockMember, getVisibleProfile, reportProfile, requestOnlineAlert } fro
 import { answerFriendRequest, areFriends, removeMutualFriend, requestFriend } from '../friends.js';
 import { liveTime, reasonMessage, tr } from '../i18n.js';
 import { btn, inline, languageKeyboard } from '../keyboards.js';
-import { partnerIdOf } from '../matching.js';
+import { getQueueEntry, partnerIdOf } from '../matching.js';
 import { ackCallback, deleteMsgSafe, editText, sendText } from '../outbox.js';
 import { clearProfileMedia } from '../profile.js';
 import {
-  acceptLiveChat, askProfileMessage, askProfileReport, cycleBrowseFilter, inviteLiveChat, likeFromCard, likeFromChat, showNextProfile,
-  showProfileOf, skipFromCard, startBrowsing, startRandomChat, stopRandomChat,
+  acceptLiveChat, cancelSearch, askProfileMessage, askProfileReport, cycleBrowseFilter, inviteLiveChat, likeFromCard, likeFromChat, showNextProfile,
+  saveFilter, showProfileOf, skipFromCard, startBrowsing, startRandomChat,
 } from '../randomChat.js';
 import { requestReconnect, respondReconnect } from '../reconnect.js';
 import {
@@ -34,7 +34,7 @@ import { REPORT_REASONS, checkReporterGates, getPartnerEvidenceMessages, reasonL
 import {
   askAnonMessage, askCustomCoins, askDailyAnswer, askFor, createGameLink, giveDailyBonus, openDeepLink, saveLinkChoice, sellCoins,
   showAnonHub, showAnswers, showBuyCoins, showCoins, showDailyQuestion, showFriends, showGamesHub, showHelp, showHomeMenu, showInvite,
-  showMediaManager, showProfile, showSettings, toggleSetting,
+  showMediaManager, showPartnerChoice, showProfile, showSettings, toggleSetting,
 } from '../screens.js';
 import { answerCompatQuestion, playTttMove, sendPromptGame, startCompatGame, startTttGame } from '../socialGames.js';
 import { gift, shop, theme } from '../storeScreens.js';
@@ -246,6 +246,15 @@ const profile = {
   name: (user) => askFor(user, { step: 'prof_name' }, tr(user.language, 'ask_new_name')),
   bio: (user) => askFor(user, { step: 'prof_bio' }, tr(user.language, 'ask_bio')),
   lang: (user) => say(user, 'choose_language', {}, { reply_markup: languageKeyboard() }),
+  // Who I am matched with, from the next search on. A running search follows at
+  // once; a running chat is left alone.
+  async partner(user, value, messageId) {
+    if (['everyone', 'male', 'female'].includes(value)) {
+      await saveFilter(user, value);
+      if ((await getQueueEntry(user.id))?.status === 'waiting') await startRandomChat(user, { browse: false });
+    }
+    await showPartnerChoice(user, value ? messageId : null);
+  },
   async tgphoto(user) { if (await useTelegramPhoto(user)) await showMediaManager(user); },
   async clear(user) { await clearProfileMedia(user.id); await say(user, 'media_cleared'); await showMediaManager(user); },
   async show(user) { await setState(user.id, null); user.state = null; await showProfile(user); },
@@ -271,10 +280,7 @@ const members = {
   // random chat and the running chat
   search: (user) => startRandomChat(user),
   search_f: (user, [filter]) => startRandomChat(user, { filter }),
-  async stop_search(user) {
-    const stopped = await stopRandomChat(user);
-    await showHomeMenu(user, stopped ? tr(user.language, 'search_cancelled') : null);
-  },
+  stop_search: (user) => cancelSearch(user), // buttons of earlier versions
   chat_next: goToNext,
   chat_end: (user) => handleChatAction(user, 'chat_end'),
   chat_report_menu: (user) => handleChatAction(user, 'chat_report_menu'),
@@ -401,7 +407,7 @@ const members = {
   rw: referralWallet,
 
   // profile and settings
-  prof: (user, [action]) => profile[action]?.(user),
+  prof: (user, [action, value], data, messageId) => profile[action]?.(user, value, messageId),
   settings: (user) => showSettings(user),
   set: (user, [name], data, messageId) => toggleSetting(user, name, messageId),
   async remind(user) {

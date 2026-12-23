@@ -48,6 +48,10 @@ const TABLE_DEFINITIONS = [
   ['outboundMessages', 'id', true, true], ['analyticsEvents', 'id', true, true],
   ['taskRuns', 'id', false, true], ['refunds', 'id', true, false],
   ['paymentAdjustments', 'id', true, false], ['broadcastRecipients', 'id', true, true],
+  ['activityDays', 'id', true, true], ['memberNotices', 'id', true, true],
+  ['paymentIssues', 'id', true, false], ['abuseStates', 'id', true, true],
+  ['wyrAnswers', 'id', true, false], ['adSpend', 'id', true, false],
+  ['deletionRecords', 'id', true, false], ['restoreRuns', 'id', true, false],
 ];
 
 // JavaScript export keys are not SQLite names. Keep the physical names explicit
@@ -74,6 +78,9 @@ const TABLE_NAMES = {
   supportMessages: 'support_messages', backupRecords: 'backup_records',
   outboundMessages: 'outbound_messages', analyticsEvents: 'analytics_events', taskRuns: 'task_runs',
   refunds: 'refunds', paymentAdjustments: 'payment_adjustments', broadcastRecipients: 'broadcast_recipients',
+  activityDays: 'activity_days', memberNotices: 'member_notices', paymentIssues: 'payment_issues',
+  abuseStates: 'abuse_states', wyrAnswers: 'wyr_answers', adSpend: 'ad_spend',
+  deletionRecords: 'deletion_records', restoreRuns: 'restore_runs',
 };
 
 export const BACKUP_TABLE_INVENTORY = TABLE_DEFINITIONS.map(([name, primaryKey, sensitive, reconstructable]) => ({

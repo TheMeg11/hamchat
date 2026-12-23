@@ -3,11 +3,11 @@
 import { db, tasks } from 'sdk';
 import { eq, and, sql } from 'sdk/db';
 import { bans, broadcastCampaigns, gameInvites, reconnectRequests } from '../schema.js';
-import { runMatchCycle, enforceSearchTimeouts } from '../lib/matching.js';
+import { enforceSearchTimeouts, recoverMatching, runMatchCycle } from '../lib/matching.js';
 import { enforceIdleChats } from '../lib/chat.js';
 import { expireBan } from '../lib/users.js';
 import { expireReconnect } from '../lib/reconnect.js';
-import { refreshAllSearchStatuses } from '../lib/randomChat.js';
+import { matchHooks } from '../lib/randomChat.js';
 import { greetBirthdays } from '../lib/birthdayGifts.js';
 import { sendInactiveReminders } from '../lib/reminders.js';
 import { nowDate } from '../lib/text.js';
@@ -27,9 +27,9 @@ async function tick() {
     .where(and(eq(reconnectRequests.status, 'pending'), sql`${reconnectRequests.expiresAt} <= ${nowSec}`)).limit(20).all();
   for (const request of expiredReconnects) await expireReconnect(request);
 
-  await enforceSearchTimeouts();
-  await runMatchCycle({ maxPairs: 6 });
-  await refreshAllSearchStatuses();
+  await recoverMatching(matchHooks);
+  await enforceSearchTimeouts(matchHooks);
+  await runMatchCycle({ maxPairs: 60, ...matchHooks });
   await greetBirthdays();
   await sendInactiveReminders();
   await enforceIdleChats();

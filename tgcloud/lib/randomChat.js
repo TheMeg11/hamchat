@@ -1,20 +1,21 @@
 // «چت رندوم»: one tap looks for somebody online and, at the same time, shows
 // profiles that can be liked or messaged without being online.
 import { db } from 'sdk';
-import { eq } from 'sdk/db';
+import { and, eq } from 'sdk/db';
 import { queueEntries, users } from '../schema.js';
+import { getAdminRole } from './adminCore.js';
 import { getSetting } from './config.js';
 import { getMessageCost } from './economy.js';
 import {
   clearLiveInvites, countNewLikes, freeProfileMessagesLeft, getVisibleProfile, hasLiveInvite, haveTalked, likeProfile,
-  markViewed, mayNotifyLike, nextLiker, nextProfile, saveLiveInvite, takeOnlineAlerts,
+  markViewed, mayNotifyLike, nextLiker, nextProfile, saveLiveInvite, takeNextProfile, takeOnlineAlerts,
 } from './discover.js';
 import { areFriends, toggleProfileLike } from './friends.js';
-import { liveTime, reasonMessage, tr } from './i18n.js';
-import { btn, chatReplyKeyboard, inline, matchCardKeyboard } from './keyboards.js';
+import { reasonMessage, tr } from './i18n.js';
+import { btn, chatReplyKeyboard, homeReplyKeyboard, inline, matchCardKeyboard, searchReplyKeyboard } from './keyboards.js';
 import {
-  createChatAtomic, dequeueSearch, enqueueSearch, formatPartnerCard, getActiveChat, getQueueEntry, isBlockedPair,
-  refreshSearchStatuses, runMatchCycle,
+  createChatAtomic, dequeueSearch, enqueueSearch, formatPartnerCard, getActiveChat, getQueueEntry, isBlockedPair, matchNow,
+  searchPreference,
 } from './matching.js';
 import { deleteMsgSafe, editKeyboard, sendText } from './outbox.js';
 import { sendProfile } from './profile.js';
@@ -23,7 +24,6 @@ import { escapeHtml } from './text.js';
 import { setState } from './users.js';
 
 const FILTERS = ['everyone', 'female', 'male'];
-const safeFilter = (value) => (FILTERS.includes(value) ? value : 'everyone');
 
 export async function tellInChat(user, chat) {
   await sendText(user.tgId, tr(user.language, 'in_chat_already'), {
@@ -31,57 +31,65 @@ export async function tellInChat(user, chat) {
   });
 }
 
-// ---- live search status ----
-function renderSearchStatus(user, entry, canFilter) {
-  const lang = user.language;
-  const minutes = Math.floor((Date.now() - entry.createdAt.getTime()) / 60_000);
-  // Apps that do not run the time themselves show this text, which the minute
-  // task keeps up to date.
-  const elapsed = minutes < 1 ? tr(lang, 'elapsed_now') : tr(lang, 'elapsed_minutes', { minutes });
-  const text = tr(lang, 'search_status', {
-    started: liveTime(lang, entry.createdAt, elapsed), filter: tr(lang, `filter_${safeFilter(entry.genderFilter)}`),
-  });
-  const choices = canFilter ? [['female', 'btn_only_female'], ['male', 'btn_only_male'], ['everyone', 'btn_everyone']]
-    .filter(([key]) => key !== entry.genderFilter).map(([key, label]) => btn(tr(lang, label), `search_f:${key}`)) : [];
-  return { text, extra: { parse_mode: 'HTML', reply_markup: inline([choices, [btn(tr(lang, 'btn_stop_search'), 'stop_search')]]) } };
-}
-
 // One choice for both: who is searched for and whose profiles are shown.
-async function saveFilter(user, filter) {
-  if (safeFilter(user.browseFilter) === filter) return;
-  user.browseFilter = filter;
-  await db.update(users).set({ browseFilter: filter }).where(eq(users.id, user.id)).run();
+// A chat that is already running stays as it is; only the next search changes.
+export async function saveFilter(user, filter) {
+  if (!FILTERS.includes(filter) || (user.filterChosen && user.browseFilter === filter)) return;
+  Object.assign(user, { browseFilter: filter, filterChosen: true });
+  await db.update(users).set({ browseFilter: filter, filterChosen: true }).where(eq(users.id, user.id)).run();
 }
 
-const filterAllowed = async () => (await getSetting('app'))?.enableGenderFilter !== false;
+// The filter named on the button, or null when the panel switched filters off.
+const shownFilter = async (user) => ((await getSetting('app'))?.enableGenderFilter === false ? null : (await searchPreference(user)).filter);
 
+// The one line shown while searching. The stop button is on the keyboard, not
+// in the message, and nothing in the message changes until it is removed.
 async function sendSearchStatus(user) {
   const entry = await getQueueEntry(user.id);
   if (entry?.status !== 'waiting') return;
-  await deleteMsgSafe(user.tgId, entry.statusMsgId);
-  const { text, extra } = renderSearchStatus(user, entry, await filterAllowed());
-  const sent = await sendText(user.tgId, text, extra);
-  await db.update(queueEntries).set({ statusMsgId: sent?.message?.message_id ?? null }).where(eq(queueEntries.id, entry.id)).run();
+  const sent = await sendText(user.tgId, tr(user.language, 'search_status'), { reply_markup: searchReplyKeyboard(user.language) });
+  const [kept] = await db.update(queueEntries).set({ statusMsgId: sent?.message?.message_id ?? null })
+    .where(and(eq(queueEntries.id, entry.id), eq(queueEntries.searchToken, entry.searchToken), eq(queueEntries.status, 'waiting'))).returning();
+  // The search ended while the line was being sent.
+  if (kept) await deleteMsgSafe(user.tgId, entry.statusMsgId);
+  else await deleteMsgSafe(user.tgId, sent?.message?.message_id);
 }
 
-export async function refreshAllSearchStatuses() {
-  const canFilter = await filterAllowed();
-  return await refreshSearchStatuses((user, entry) => renderSearchStatus(user, entry, canFilter));
-}
+const homeKeyboard = async (user) => homeReplyKeyboard(user.language, { isAdmin: Boolean(await getAdminRole(user.tgId)) });
 
-export async function startRandomChat(user, { filter = user.browseFilter, browse = true } = {}) {
+// Used by the minute task as well: a member whose match fell through is
+// searching again and sees the line again.
+export const matchHooks = {
+  async onRequeue(userId) {
+    const user = await db.select().from(users).where(eq(users.id, Number(userId))).get();
+    if (user) await sendSearchStatus(user).catch((error) => console.warn('search status failed:', error?.message));
+  },
+  async onExpired(user, entry) {
+    await deleteMsgSafe(user.tgId, entry.statusMsgId);
+    const lang = user.language;
+    const browse = Boolean(await nextProfile(user));
+    await sendText(user.tgId, tr(lang, 'search_timeout'), { reply_markup: await homeKeyboard(user) }).catch(() => {});
+    await sendText(user.tgId, tr(lang, browse ? 'search_timeout_browse' : 'search_timeout_next'), { reply_markup: inline([
+      [btn(tr(lang, 'btn_notify_me'), 'alert:on')],
+      [...(browse ? [btn(tr(lang, 'btn_browse'), 'br:start')] : []), btn(tr(lang, 'btn_search_again'), 'search')],
+    ]) }).catch(() => {});
+  },
+};
+
+export async function startRandomChat(user, { filter = null, browse = true } = {}) {
   const active = await getActiveChat(user.id);
   if (active) return await tellInChat(user, active);
   await introduceBrowsing(user);
-  await saveFilter(user, safeFilter(filter));
-  const result = await enqueueSearch(user, user.browseFilter);
+  if (filter) await saveFilter(user, filter);
+  const result = await enqueueSearch(user);
   if (!result.ok) {
     await sendText(user.tgId, reasonMessage(user.language, result.reason));
     if (browse) await showNextProfile(user);
     return;
   }
-  await sendSearchStatus(user);
-  await runMatchCycle({ maxPairs: 2 }).catch((error) => console.warn('match cycle failed:', error?.message));
+  // Pressing the button again while searching must not add a second line.
+  if (!result.alreadyQueued || !result.entry.statusMsgId) await sendSearchStatus(user);
+  await matchNow(user.id, matchHooks).catch((error) => console.warn('match cycle failed:', error?.message));
   if (await getActiveChat(user.id)) return;
   if (!result.alreadyQueued) {
     for (const waiting of await takeOnlineAlerts(user)) {
@@ -96,8 +104,16 @@ export async function startRandomChat(user, { filter = user.browseFilter, browse
 export async function stopRandomChat(user) {
   const entry = await getQueueEntry(user.id);
   const stopped = await dequeueSearch(user.id);
-  if (entry?.statusMsgId) await deleteMsgSafe(user.tgId, entry.statusMsgId);
+  if (stopped && entry?.statusMsgId) await deleteMsgSafe(user.tgId, entry.statusMsgId);
   return stopped;
+}
+
+// The stop button and /stop. Pressed too late or twice, it only says so.
+export async function cancelSearch(user) {
+  const active = await getActiveChat(user.id);
+  const stopped = await stopRandomChat(user);
+  if (!stopped && active) return await tellInChat(user, active);
+  await sendText(user.tgId, tr(user.language, stopped ? 'search_stopped' : 'search_not_running'), { reply_markup: await homeKeyboard(user) });
 }
 
 // ---- browsing ----
@@ -112,7 +128,7 @@ async function introduceBrowsing(user) {
 }
 
 // `mode` is b (browsing), l (people who liked me) or v (a single profile).
-function profileKeyboard(user, target, mode, canFilter) {
+function profileKeyboard(user, target, mode, filter) {
   const lang = user.language;
   const id = target.id;
   const rows = [
@@ -123,17 +139,17 @@ function profileKeyboard(user, target, mode, canFilter) {
     ],
   ];
   const last = [btn(tr(lang, 'btn_report'), `br:rep:${id}:${mode}`)];
-  if (mode === 'b' && canFilter) last.unshift(btn(tr(lang, 'btn_browse_filter', { filter: tr(lang, `filter_${safeFilter(user.browseFilter)}`) }), `br:filter:${id}`));
+  if (mode === 'b' && filter) last.unshift(btn(tr(lang, 'btn_browse_filter', { filter: tr(lang, `filter_${filter}`) }), `br:filter:${id}`));
   return inline([...rows, last]);
 }
 
 export async function showProfileOf(user, target, mode = 'v') {
-  await sendProfile(user, target, { reply_markup: profileKeyboard(user, target, mode, await filterAllowed()) });
+  await sendProfile(user, target, { reply_markup: profileKeyboard(user, target, mode, await shownFilter(user)) });
 }
 
 // Without another profile the bot stays silent. Returns whether one was shown.
 export async function showNextProfile(user, mode = 'b') {
-  const target = mode === 'l' ? await nextLiker(user) : await nextProfile(user);
+  const target = mode === 'l' ? await nextLiker(user) : await takeNextProfile(user);
   if (target) await showProfileOf(user, target, mode);
   return Boolean(target);
 }
@@ -145,16 +161,16 @@ export async function startBrowsing(user) {
 
 // everyone -> girls -> boys -> everyone
 export async function cycleBrowseFilter(user, id, messageId) {
-  const filter = FILTERS[(FILTERS.indexOf(safeFilter(user.browseFilter)) + 1) % FILTERS.length];
+  const filter = FILTERS[(FILTERS.indexOf((await searchPreference(user)).filter) + 1) % FILTERS.length];
   await saveFilter(user, filter);
   // A running search follows the new choice.
   if ((await getQueueEntry(user.id))?.status === 'waiting') {
-    await startRandomChat(user, { filter, browse: false });
+    await startRandomChat(user, { browse: false });
     if (await getActiveChat(user.id)) return;
   }
   // Nobody to show: only the button on the open card changes.
   if (!(await showNextProfile(user)) && id && messageId) {
-    await editKeyboard(user.tgId, messageId, profileKeyboard(user, { id: Number(id) }, 'b', true));
+    await editKeyboard(user.tgId, messageId, profileKeyboard(user, { id: Number(id) }, 'b', filter));
   }
 }
 

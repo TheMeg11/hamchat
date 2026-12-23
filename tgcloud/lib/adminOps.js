@@ -1,9 +1,12 @@
 // Shared administrator operations used by the Mini App endpoints and /admin.
 import { db, EndpointError } from 'sdk';
 import { eq, and } from 'sdk/db';
-import { users, bans, memberProfiles, memberGrants } from '../schema.js';
-import { logAudit } from './adminCore.js';
-import { sendText } from './outbox.js';
+import { users, bans, memberNotices, memberProfiles } from '../schema.js';
+import { audited, logAudit } from './adminCore.js';
+import { creditCoins, debitCoins } from './economy.js';
+import { grantPeriod } from './entitlements.js';
+import { liveTime, tr } from './i18n.js';
+import { enqueueOutbound, sendText } from './outbox.js';
 import { applyBan, sanctionBlock } from './sanctions.js';
 import { addSeconds, newToken, nowDate } from './text.js';
 
@@ -34,6 +37,50 @@ const NOTICES = {
     ru: (p) => `⚠️ Вывод ${p.amount} туманов отклонён, сумма возвращена в кошелёк.\nПричина: ${p.reason}`,
   },
 };
+
+// What a member is told after an administrator changed something of theirs. No
+// reason, no name of the administrator, nothing internal.
+const CHANGE_TEXT = {
+  coins_added: 'change_coins_added', coins_removed: 'change_coins_removed',
+  vip_added: 'change_vip_added', vip_removed: 'change_vip_removed',
+  pass_added: 'change_pass_added', pass_removed: 'change_pass_removed',
+};
+
+// Sent only after the change succeeded, and once per operation: the row is the
+// claim, so a repeated confirmation finds it and reports the first delivery.
+export async function notifyChange(user, kind, opKey, params) {
+  try {
+    const [notice] = await db.insert(memberNotices).values({ opKey: `${kind}:${opKey}`, userId: user.id, kind })
+      .onConflictDoNothing({ target: memberNotices.opKey }).returning();
+    if (!notice) {
+      const earlier = await db.select().from(memberNotices).where(eq(memberNotices.opKey, `${kind}:${opKey}`)).get();
+      return { status: earlier?.status ?? 'pending' };
+    }
+    const status = await deliverChange(user, kind, params);
+    await db.update(memberNotices).set({ status, updatedAt: nowDate() }).where(eq(memberNotices.id, notice.id)).run();
+    return { status };
+  } catch (error) {
+    // The change itself stands; only the notice is missing.
+    console.warn('notifyChange failed:', kind, error?.message);
+    return { status: 'failed' };
+  }
+}
+
+async function deliverChange(user, kind, { until, ...params }) {
+  if (user.botBlocked) return 'blocked';
+  const text = tr(user.language, CHANGE_TEXT[kind], { ...params, ...(until ? { until: liveTime(user.language, until) } : {}) });
+  try {
+    const result = await sendText(user.tgId, text, { parse_mode: 'HTML' });
+    return result?.blocked ? 'blocked' : result?.queued ? 'queued' : 'sent';
+  } catch (error) {
+    // Telegram refused with a server error: nothing was delivered, the outbox tries again.
+    if (Number(error?.code) >= 500) {
+      await enqueueOutbound(user.tgId, 'sendMessage', { chat_id: user.tgId, text, parse_mode: 'HTML' }, { delaySec: 30, lastError: `http ${error.code}` });
+      return 'queued';
+    }
+    return 'failed';
+  }
+}
 
 // Best effort: a failed notice never undoes the operation it describes.
 export async function notifyUser(user, key, params = {}) {
@@ -104,19 +151,31 @@ export async function grantPreview(target, kind, days) {
 }
 
 export async function applyGrant(admin, target, kind, days, reason, opKey) {
-  const { grant, profile, next } = await grantPreview(target, kind, days);
-  const now = nowDate();
-  const inserted = await db.insert(memberGrants).values({
-    userId: target.id, sku: grant.sku, purchaseId: `admin:${opKey}`, expiresAt: next ?? now,
-  }).onConflictDoNothing({ target: memberGrants.purchaseId }).returning({ id: memberGrants.id });
-  if (!inserted.length) return { ok: true, duplicate: true, until: profile?.[grant.field] ?? null };
-  if (profile) {
-    await db.update(memberProfiles).set({ [grant.field]: next, updatedAt: now }).where(eq(memberProfiles.userId, target.id)).run();
-  } else {
-    await db.insert(memberProfiles).values({ userId: target.id, [grant.field]: next }).run();
-  }
-  await logAudit(admin.tgId, admin.role, days ? 'users.benefit_granted' : 'users.benefit_revoked', 'user', String(target.id), { kind, days, reason });
-  return { ok: true, until: next };
+  const { grant, current } = await grantPreview(target, kind, days);
+  return await audited(admin, days ? 'users.benefit_granted' : 'users.benefit_revoked', {
+    targetType: 'user', targetId: target.id, detail: { kind, days, reason }, correlationId: opKey,
+  }, async () => {
+    const { duplicate, until } = await grantPeriod(target.id, grant.sku, days, `admin:${opKey}`);
+    const notice = await notifyChange(target, days ? `${kind}_added` : `${kind}_removed`, opKey, { days, until });
+    return { ok: true, duplicate, until: days ? until : null, notice, audit: { before: { until: unixOrNull(current) }, after: { until: days ? unixOrNull(until) : null } } };
+  });
+}
+
+const unixOrNull = (date) => (date ? Math.floor(date.getTime() / 1000) : null);
+
+// The one way an administrator changes coins, from the panel and from /admin.
+export async function adjustCoins(admin, target, delta, reason, opKey) {
+  return await audited(admin, 'users.coins_adjusted', {
+    targetType: 'user', targetId: target.id, detail: { delta, reason }, correlationId: opKey,
+  }, async () => {
+    const options = { note: `${admin.tgId}: ${reason}`.slice(0, 200), reference: `admadj:${opKey}` };
+    const res = delta > 0
+      ? await creditCoins(target.id, delta, 'admin_adjust', options)
+      : await debitCoins(target.id, -delta, 'admin_adjust', { ...options, applyFeePolicy: false });
+    if (!res.ok) return res;
+    const notice = await notifyChange(target, delta > 0 ? 'coins_added' : 'coins_removed', opKey, { amount: Math.abs(delta), balance: res.balance });
+    return { ok: true, balance: res.balance, duplicate: Boolean(res.duplicate), notice, audit: { before: { balance: res.balance - delta }, after: { balance: res.balance } } };
+  });
 }
 
 export async function userBriefs(ids) {

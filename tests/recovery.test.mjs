@@ -69,7 +69,7 @@ test('cancellation during a queue claim prevents chat creation', async () => {
       age: 24, gender: 'male', status: 'active', registrationCompletedAt: new Date(),
     }).where(eq(users.id, user.id)).run();
     const fresh = await db.select().from(users).where(eq(users.id, user.id)).get();
-    assert.equal((await enqueueSearch(fresh)).ok, true);
+    assert.equal((await enqueueSearch(fresh, 'everyone')).ok, true);
     return fresh;
   }
   const a = await queuedUser(9301, 'CancelA');

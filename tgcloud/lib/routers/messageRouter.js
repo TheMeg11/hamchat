@@ -22,7 +22,7 @@ import { looksLikeFileId, sendFileLookup } from '../mediaInspect.js';
 import { moderateText } from '../moderation.js';
 import { sendText } from '../outbox.js';
 import { bannedText } from '../reportFlow.js';
-import { startBrowsing, startRandomChat, stopRandomChat } from '../randomChat.js';
+import { cancelSearch, startBrowsing, startRandomChat } from '../randomChat.js';
 import { convertToCoins, requestWithdrawal } from '../refWallet.js';
 import {
   handleRegistrationMessage, promptRegistrationStep, receiveProfileMedia, registrationClosed, validDisplayName,
@@ -53,10 +53,7 @@ const ACTIONS = {
   bonus: giveDailyBonus,
   question: showDailyQuestion,
   admin_panel: showAdminHome,
-  stop_search: async (user) => {
-    const stopped = await stopRandomChat(user);
-    await showHomeMenu(user, stopped ? tr(user.language, 'search_cancelled') : null);
-  },
+  stop_search: cancelSearch,
   // /stop leaves whatever is running: the chat, otherwise the search.
   stop: async (user) => (await getActiveChat(user.id) ? handleChatAction(user, 'chat_end') : ACTIONS.stop_search(user)),
   gift: async (user) => (await getActiveChat(user.id)
@@ -104,7 +101,7 @@ const step = {
     if (!bio || !moderateText(bio, rules, dict.words, dict.allow).ok) {
       return await sendText(user.tgId, tr(user.language, 'bio_blocked'), cancelKeyboard(user));
     }
-    await saveProfileField(user, { bio });
+    await saveProfileField(user, { bio, bioStatus: 'pending' });
   },
   // Stays open, so several files or an album can be sent one after another.
   prof_photo: (user, msg) => receiveProfileMedia(user, msg, mediaRows(user)),

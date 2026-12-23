@@ -18,8 +18,7 @@ import {
   logAudit,
 } from './adminCore.js';
 import { resolveUser, getUserById, setState } from './users.js';
-import { banUser, unbanUser } from './adminOps.js';
-import { creditCoins, debitCoins } from './economy.js';
+import { adjustCoins, banUser, unbanUser } from './adminOps.js';
 import { decideReport, reasonLabel } from './reportFlow.js';
 import { extractMedia } from './chat.js';
 import { exportUserTranscriptToChat } from './messageExport.js';
@@ -278,11 +277,8 @@ export async function handleAdminCallback(adminUser, data) {
         return true;
       }
       const { targetUserId, delta, reason, opId } = st;
-      const options = { note: `${adminUser.tgId}: ${reason}`.slice(0, 200), reference: `admadj:${opId}` };
-      const res = delta > 0
-        ? await creditCoins(targetUserId, delta, 'admin_adjust', options)
-        : await debitCoins(targetUserId, -delta, 'admin_adjust', { ...options, applyFeePolicy: false });
-      await logAudit(adminUser.tgId, role, 'users.coins_adjusted', 'user', String(targetUserId), { delta, reason, ok: res.ok });
+      const target = await getUserById(targetUserId);
+      const res = target ? await adjustCoins({ tgId: adminUser.tgId, role }, target, delta, reason, opId) : { ok: false, reason: 'USER_NOT_FOUND' };
       await sendText(adminUser.tgId, res.ok
         ? `✅ موجودی جدید کاربر #${targetUserId}: <b>${formatInt(res.balance)}</b> سکه` : failure(res.reason), { parse_mode: 'HTML' });
       return true;

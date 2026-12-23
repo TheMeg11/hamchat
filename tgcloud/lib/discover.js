@@ -8,6 +8,7 @@ import { getSetting } from './config.js';
 import { tehranDayStart } from './dates.js';
 import { addMutualFriend } from './friends.js';
 import { allowAction } from './rateGate.js';
+import { searchPreference } from './matching.js';
 import { checkReporterGates, isTrustedReporter } from './reportFlow.js';
 import { addSeconds, nowDate } from './text.js';
 
@@ -20,9 +21,22 @@ const MEDIA_REVIEW_REPORTS = 3;
 const LISTED = `u.status = 'active' AND u.bot_blocked = 0 AND u.discover_status = 'on' AND u.registration_completed_at IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = :me AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = :me))`;
 const LIKED_ME = 'EXISTS (SELECT 1 FROM profile_likes l WHERE l.liker_id = u.id AND l.liked_id = :me)';
+// Already shown in the viewer's present pass through the profiles.
+const NOT_SHOWN = 'NOT EXISTS (SELECT 1 FROM profile_views v WHERE v.viewer_id = :me AND v.target_id = u.id AND v.cycle >= :cycle)';
+// A new pass starts by itself, but not before this much time: with few members
+// the same faces would otherwise return at once.
+const CYCLE_MIN_SECONDS = 12 * 3600;
 const NOT_ANSWERED = 'NOT EXISTS (SELECT 1 FROM profile_views v WHERE v.viewer_id = :me AND v.target_id = u.id AND v.hidden_until > :now)';
 const LIKES_INBOX = `u.id != :me AND ${LISTED} AND ${LIKED_ME} AND ${NOT_ANSWERED}
   AND NOT EXISTS (SELECT 1 FROM profile_likes m WHERE m.liker_id = :me AND m.liked_id = u.id)`;
+
+// Rows that no longer hide anything are dropped, so the table stays about as
+// large as what members really looked at in the last weeks.
+export async function pruneProfileViews(limit = 2000) {
+  const now = Math.floor(Date.now() / 1000);
+  await db.run(sql`DELETE FROM profile_views WHERE id IN (SELECT v.id FROM profile_views v LEFT JOIN users u ON u.id = v.viewer_id
+    WHERE v.hidden_until <= ${now} AND (u.id IS NULL OR v.cycle < u.browse_cycle) LIMIT ${limit})`);
+}
 
 const params = (user) => ({ ':me': user.id, ':now': Math.floor(Date.now() / 1000) });
 const load = async (row) => (row ? await db.select().from(users).where(eq(users.id, Number(row.id))).get() : null);
@@ -33,18 +47,60 @@ export async function getVisibleProfile(viewer, targetId) {
   return await load(await db.get(`SELECT u.id FROM users u WHERE u.id = :id AND ${LISTED}`, { ':me': viewer.id, ':id': id })) ?? null;
 }
 
-// People who already like the viewer first, then VIP, then profiles with media, then the
-// most recently online.
-export async function nextProfile(user) {
-  const gender = ['male', 'female'].includes(user.browseFilter) && (await getSetting('app'))?.enableGenderFilter !== false ? user.browseFilter : null;
-  return await load(await db.get(
-    `SELECT u.id FROM users u WHERE u.id != :me AND ${LISTED} AND ${NOT_ANSWERED} ${gender ? 'AND u.gender = :gender' : ''}
-     ORDER BY ${LIKED_ME} DESC,
+// Most recently active first. last_seen_at is written at most once a minute, so
+// people within the same minute are equal, and only then do VIP, a like for the
+// viewer and media decide. Without a known activity a profile comes last.
+async function findProfile(user, cycle, gender) {
+  const now = Math.floor(Date.now() / 1000);
+  return await db.get(
+    `SELECT u.id FROM users u WHERE u.id != :me AND ${LISTED} AND ${NOT_ANSWERED} AND ${NOT_SHOWN} ${gender ? 'AND u.gender = :gender' : ''}
+     ORDER BY COALESCE(u.last_seen_at, 0) / 60 DESC,
        EXISTS (SELECT 1 FROM member_profiles mp WHERE mp.user_id = u.id AND mp.vip_until > :now) DESC,
-       (EXISTS (SELECT 1 FROM profile_media p WHERE p.user_id = u.id) AND u.media_hidden = 0) DESC,
-       u.last_seen_at DESC, u.id DESC LIMIT 1`,
-    { ...params(user), ...(gender ? { ':gender': gender } : {}) },
-  ));
+       ${LIKED_ME} DESC,
+       (u.media_hidden = 0 AND u.show_photo = 1 AND EXISTS (SELECT 1 FROM profile_media p WHERE p.user_id = u.id AND p.review_status = 'approved')) DESC,
+       u.id DESC LIMIT 1`,
+    { ':me': user.id, ':now': now, ':cycle': cycle, ...(gender ? { ':gender': gender } : {}) },
+  );
+}
+
+// Who is next, without changing anything. `restart` means every profile of this
+// pass was shown and the answer belongs to a new one.
+async function peekProfile(user) {
+  const row = await db.get(sql`SELECT browse_cycle AS cycle, browse_cycle_at AS since FROM users WHERE id = ${user.id}`);
+  const cycle = Number(row?.cycle ?? 1);
+  const { filter, strict } = await searchPreference(user);
+  const wishes = filter === 'everyone' ? [null] : strict ? [filter] : [filter, null];
+  const old = row?.since && Math.floor(Date.now() / 1000) - Number(row.since) >= CYCLE_MIN_SECONDS;
+  for (const pass of old ? [cycle, cycle + 1] : [cycle]) {
+    for (const gender of wishes) {
+      const found = await findProfile(user, pass, gender);
+      if (found) return { id: Number(found.id), cycle: pass, restart: pass > cycle };
+    }
+  }
+  return null;
+}
+
+export async function nextProfile(user) {
+  return await load(await peekProfile(user));
+}
+
+// Picks the next profile and records it as shown. The record is also the claim:
+// two quick taps get two different people, never the same card twice.
+export async function takeNextProfile(user) {
+  for (let i = 0; i < 5; i++) {
+    const next = await peekProfile(user);
+    if (!next) return null;
+    const now = Math.floor(Date.now() / 1000);
+    if (next.restart) {
+      await db.run(sql`UPDATE users SET browse_cycle = ${next.cycle}, browse_cycle_at = ${now} WHERE id = ${user.id} AND browse_cycle = ${next.cycle - 1}`);
+    } else {
+      await db.run(sql`UPDATE users SET browse_cycle_at = ${now} WHERE id = ${user.id} AND browse_cycle_at IS NULL`);
+    }
+    const taken = await db.all(sql`INSERT INTO profile_views (viewer_id, target_id, action, hidden_until, cycle) VALUES (${user.id}, ${next.id}, 'seen', 0, ${next.cycle})
+      ON CONFLICT (viewer_id, target_id) DO UPDATE SET cycle = ${next.cycle} WHERE profile_views.cycle < ${next.cycle} RETURNING id`);
+    if (taken.length) return await load(next);
+  }
+  return null;
 }
 
 export async function nextLiker(user) {

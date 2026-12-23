@@ -71,7 +71,13 @@ test('coin changes need a preview, a reason, and apply once per operation id', a
   assert.equal((await endpoints.updateUser(confirmed, OWNER)).balance, before + 30);
   assert.equal((await endpoints.updateUser(confirmed, OWNER)).duplicate, true);
   assert.equal((await row(users, user.id)).coinBalance, before + 30);
-  assert.equal(await audited('users.coins_adjusted'), 1);
+  // Each confirmation leaves "started" and its outcome; the repeat is marked as one.
+  const trail = await db.select().from(auditLogs).where(eq(auditLogs.action, 'users.coins_adjusted')).all();
+  assert.deepEqual(trail.map((entry) => entry.result), ['started', 'ok', 'started', 'ok']);
+  assert.deepEqual([trail[1].before, trail[1].after], [{ balance: before }, { balance: before + 30 }]);
+  assert.equal(trail[1].detail.duplicate, undefined);
+  assert.equal(trail[3].detail.duplicate, true);
+  assert.equal(new Set(trail.map((entry) => entry.correlationId)).size, 1);
 });
 
 test('withdrawal payout is previewed first and settled once', async () => {

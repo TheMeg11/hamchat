@@ -3,11 +3,10 @@ import { eq, and } from 'sdk/db';
 import { users, adminNotes, adminTags, userPins } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
 import {
-  applyGrant, banUser, grantPreview, loadTarget, notifyUser,
+  adjustCoins, applyGrant, banUser, grantPreview, loadTarget, notifyUser,
   operationKey, requireReason, unbanUser,
 } from '../lib/adminOps.js';
 import { closeUserActivity, sanctionBlock } from '../lib/sanctions.js';
-import { creditCoins, debitCoins } from '../lib/economy.js';
 import { clearProfileMedia } from '../lib/profile.js';
 import { allowAction } from '../lib/rateGate.js';
 
@@ -41,12 +40,8 @@ const ACTIONS = {
     if (delta < 0 && target.coinBalance + delta < 0) throw new EndpointError('INSUFFICIENT_COINS', { code: 'INSUFFICIENT_COINS' });
     if (input.confirm !== true) return { preview: true, delta, balance: target.coinBalance, nextBalance: target.coinBalance + delta };
     const reason = requireReason(input.reason);
-    const options = { note: `${admin.tgId}: ${reason}`.slice(0, 200), reference: `admadj:${operationKey(input.opId)}` };
-    const res = unwrap(delta > 0
-      ? await creditCoins(target.id, delta, 'admin_adjust', options)
-      : await debitCoins(target.id, -delta, 'admin_adjust', { ...options, applyFeePolicy: false }));
-    if (!res.duplicate) await logAudit(admin.tgId, admin.role, 'users.coins_adjusted', 'user', String(target.id), { delta, balance: res.balance, reason });
-    return { ok: true, balance: res.balance, duplicate: Boolean(res.duplicate) };
+    const res = unwrap(await adjustCoins(admin, target, delta, reason, operationKey(input.opId)));
+    return { ok: true, balance: res.balance, duplicate: res.duplicate, notice: res.notice };
   },
 
   async grant(input, ctx) {
@@ -74,7 +69,7 @@ const ACTIONS = {
     const target = await loadTarget(input.userId);
     const removed = await db.delete(adminNotes).where(and(eq(adminNotes.id, Number(input.noteId)), eq(adminNotes.userId, target.id))).returning();
     if (!removed.length) throw new EndpointError('Note not found', { code: 'NOT_FOUND' });
-    await logAudit(admin.tgId, admin.role, 'users.note_removed', 'user', String(target.id), { body: removed[0].body.slice(0, 200) });
+    await logAudit(admin.tgId, admin.role, 'users.note_removed', 'user', String(target.id), { noteId: removed[0].id });
     return { ok: true };
   },
 
@@ -116,7 +111,7 @@ const ACTIONS = {
     if (!await allowAction('admin_dm', admin.tgId, 20, 60)) throw new EndpointError('Rate limit exceeded', { code: 'RATE_LIMITED' });
     const notice = await notifyUser(target, 'message', { body });
     if (!notice.delivered) throw new EndpointError(notice.reason, { code: notice.reason });
-    await logAudit(admin.tgId, admin.role, 'users.message_sent', 'user', String(target.id), { body: body.slice(0, 500) });
+    await logAudit(admin.tgId, admin.role, 'users.message_sent', 'user', String(target.id), { length: body.length });
     return { ok: true, queued: notice.queued };
   },
 
@@ -131,9 +126,7 @@ const ACTIONS = {
     if (!Object.hasOwn(fields, field)) throw new EndpointError('Unknown profile field', { code: 'INVALID_FIELD' });
     if (field === 'photo') await clearProfileMedia(target.id);
     else await db.update(users).set(fields[field]).where(eq(users.id, target.id)).run();
-    await logAudit(admin.tgId, admin.role, 'users.profile_reset', 'user', String(target.id), {
-      field, previous: field === 'name' ? target.displayName : field === 'bio' ? target.bio : null,
-    });
+    await logAudit(admin.tgId, admin.role, 'users.profile_reset', 'user', String(target.id), { field });
     return { ok: true };
   },
 

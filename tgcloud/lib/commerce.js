@@ -14,6 +14,7 @@ import {
 } from '../schema.js';
 import { getSetting } from './config.js';
 import { debitCoins, creditCoins, createStarOrder } from './economy.js';
+import { grantPeriod, isPeriod } from './entitlements.js';
 import { isSuperadminUser } from './feePolicy.js';
 import { addSeconds, newToken, nowDate } from './text.js';
 import { sendText } from './outbox.js';
@@ -21,6 +22,8 @@ import { tr } from './i18n.js';
 import { btn, inline } from './keyboards.js';
 import { THEMES } from './themes.js';
 import { normalizePromoCode } from './validators.js';
+
+const PERIOD_DAYS = { vip30: 30, msg_pass7: 7 };
 
 export const VISUAL_GIFTS = {
   rose: { emoji: '🌹', fa: 'گل', en: 'Rose', ru: 'Роза' },
@@ -209,24 +212,9 @@ export async function confirmQuote(payerUser, quoteId) {
       await db.update(shopQuotes).set({ status: 'refunded' }).where(eq(shopQuotes.id, quote.id)).run();
       return { ok: false, reason: 'RECIPIENT_UNAVAILABLE', refunded: true };
     }
-  } else if (quote.sku === 'vip30' || quote.sku === 'msg_pass7') {
-    const days = quote.sku === 'vip30' ? 30 : 7;
-    const prof = await db.select().from(memberProfiles).where(eq(memberProfiles.userId, quote.recipientId)).get();
-    const field = quote.sku === 'vip30' ? 'vipUntil' : 'messagePassUntil';
-    const currentUntil = prof?.[field] && prof[field].getTime() > Date.now() ? prof[field] : nowDate();
-    const nextUntil = addSeconds(currentUntil, days * 86400);
-    if (!prof) {
-      await db.insert(memberProfiles).values({ userId: quote.recipientId, [field]: nextUntil }).run();
-    } else {
-      await db.update(memberProfiles).set({ [field]: nextUntil, updatedAt: nowDate() })
-        .where(eq(memberProfiles.userId, quote.recipientId)).run();
-    }
-    await db.insert(memberGrants).values({
-      userId: quote.recipientId,
-      sku: quote.sku,
-      purchaseId: ref,
-      expiresAt: nextUntil,
-    }).onConflictDoNothing().run();
+  } else if (isPeriod(quote.sku)) {
+    await grantPeriod(quote.recipientId, quote.sku, PERIOD_DAYS[quote.sku], ref);
+    if (quote.recipientId !== quote.payerId) await finishBenefitGift(quote);
   } else {
     await db.insert(memberGrants).values({
       userId: quote.recipientId,
@@ -273,14 +261,8 @@ export async function createEmojiSetOrder(payerUser, key) {
 // VIP that is given, not bought. `purchaseId` makes it happen once.
 export async function giveVip(userId, days, purchaseId) {
   if (days <= 0) return null;
-  const { vipUntil } = await getMemberPerks(userId);
-  const until = addSeconds(vipUntil ?? nowDate(), days * 86400);
-  const [given] = await db.insert(memberGrants).values({ userId: Number(userId), sku: 'vip30', purchaseId, expiresAt: until })
-    .onConflictDoNothing({ target: memberGrants.purchaseId }).returning({ id: memberGrants.id });
-  if (!given) return null;
-  await db.insert(memberProfiles).values({ userId: Number(userId), vipUntil: until })
-    .onConflictDoUpdate({ target: memberProfiles.userId, set: { vipUntil: until, updatedAt: nowDate() } }).run();
-  return until;
+  const { duplicate, until } = await grantPeriod(userId, 'vip30', days, purchaseId);
+  return duplicate ? null : until;
 }
 
 const inviteVipId = (userId) => `invitevip:${userId}`;

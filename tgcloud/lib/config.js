@@ -48,6 +48,7 @@ export const DEFAULT_SETTINGS = {
     searchTimeoutSec: 300,
     idleTimeoutSec: 900,
     repeatMatchCooldownMin: 30,
+    preferenceRelaxSec: 45, // how long only the default gender is searched for before everybody is
   },
   moderation: {
     blockUrls: true,
@@ -65,6 +66,7 @@ export const DEFAULT_SETTINGS = {
     reportSuspendDays: 7,
     autoBanMinReporterAgeHours: 24,
     autoBanMinReporterChats: 3,
+    profileReview: 'before', // before = photos and bios are hidden until approved | after = shown, then reviewed
   },
   app: {
     maintenanceMode: false,
@@ -232,6 +234,7 @@ export function validateSettingsSection(key, value) {
     assertNonNegativeInt(value.searchTimeoutSec, 'matching.searchTimeoutSec', { min: 60 });
     assertNonNegativeInt(value.idleTimeoutSec, 'matching.idleTimeoutSec', { min: 120 });
     assertNonNegativeInt(value.repeatMatchCooldownMin, 'matching.repeatMatchCooldownMin');
+    assertNonNegativeInt(value.preferenceRelaxSec, 'matching.preferenceRelaxSec', { max: 3600 });
   }
   if (key === 'monetization') {
     for (const [field, val] of Object.entries(value)) {
@@ -252,6 +255,7 @@ export function validateSettingsSection(key, value) {
     for (const field of ['reportMinChatSeconds', 'reportMinPartnerMessages', 'autoBanMinReporterAgeHours', 'autoBanMinReporterChats']) {
       assertNonNegativeInt(value[field], `moderation.${field}`);
     }
+    if (!['before', 'after'].includes(value.profileReview)) throw new Error('INVALID_CONFIG:moderation.profileReview');
     if (!Array.isArray(value.profanityEscalationHours) || !value.profanityEscalationHours.length || value.profanityEscalationHours.length > 10) {
       throw new Error('INVALID_CONFIG:moderation.profanityEscalationHours');
     }
