@@ -13,7 +13,7 @@ npm run check
 
 `npm run check` performs syntax, import, module-size, platform-rule, schedule, endpoint, and localization checks without deploying anything.
 
-Latest local result for this implementation: **78 tests passed, 0 failed**. The static check passed for **111 tgcloud modules** and **16 webapp files**. These are local isolated results, not a deployed or production smoke test.
+Latest local result for this implementation: **81 tests passed, 0 failed**. The static check passed for **114 tgcloud modules** and **17 webapp files**. These are local isolated results, not a deployed or production smoke test.
 
 ## Coverage map
 

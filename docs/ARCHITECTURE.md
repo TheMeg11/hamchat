@@ -4,11 +4,11 @@ HamChat is a JavaScript ES-module Telegram bot and Mini App admin panel. It runs
 
 ## Runtime layout
 
-- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 58 physical tables and no foreign keys.
+- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 60 physical tables and no foreign keys.
 - `tgcloud/handlers/`: `message`, `callback_query`, `pre_checkout_query`, and `my_chat_member` update entry points.
 - `tgcloud/lib/`: registration, matching/chat, economy/refunds, support, analytics, recovery, backup, and shared domain logic.
 - `tgcloud/tasks/`: `maintenanceTick`, `drainOutbox`, `dailyMaintenance`, `sendBackup`, and the self-chaining `runBroadcast` task.
-- `tgcloud/endpoints/`: 36 Mini App RPC endpoints authenticated from verified `ctx.initData.user` data and RBAC permissions. Private chats, Stars refunds, message export, and admin management are owner-only and cannot be granted to a role; coin, benefit, withdrawal, and refund operations return a preview until called with `confirm: true` and a reason.
+- `tgcloud/endpoints/`: 38 Mini App RPC endpoints authenticated from verified `ctx.initData.user` data and RBAC permissions. Private chats, Stars refunds, message export, and admin management are owner-only and cannot be granted to a role; coin, benefit, withdrawal, and refund operations return a preview until called with `confirm: true` and a reason.
 - `webapp/`: zero-build static Mini App panel.
 - `tests/`: Node 22 `node:test` suite with an in-memory SQLite/SDK mock.
 
@@ -19,6 +19,8 @@ Runtime code inside `tgcloud/` uses only `sdk` modules and relative `.js` import
 - `lib/registration.js`: sign-up steps, preview, and corrections. A member is registered only once `registration_completed_at` is set.
 - `lib/screens.js`, `lib/randomChat.js`, `lib/chatScreens.js`: the seven-button menu, random chat with its live search status, and everything inside a chat.
 - `lib/discover.js`, `lib/anonDm.js`: browsing profiles, likes, and messages to members who are offline. Likes are free; `economy.freeProfileMessages` first messages per day are free, then `messageCost` applies.
+- Anonymous messages arrive closed. `anon_open` shows the content and replies "seen" to the sender's original message once (`anon_messages.seen_at`). The notice never names the reader. Profile and friend messages are shown directly.
+- `lib/ads.js`: advertising links (`?start=<name>`), owner-only in the panel. `ad_clicks` holds one row per person and campaign; `users.ad_campaign_id` credits the first campaign that brought somebody who was not a member yet. A campaign cannot use a member's link, and a member cannot claim a suffix that would open a campaign.
 - `lib/links.js`: anonymous (`c…`) and referral (`r…`) links share one suffix, either the member's username or a random code, chosen once on first use.
 - `lib/dailyQuestion.js`: one of 1000 questions, derived from the Tehran date alone (day index × 367 mod 1000), so everybody gets the same one and none repeats before all have been asked. Persian members only.
 - `lib/reminders.js`: at most one inactivity reminder per week, with an off switch.

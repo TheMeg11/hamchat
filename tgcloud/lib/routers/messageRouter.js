@@ -5,6 +5,7 @@ import { eq } from 'sdk/db';
 import { users } from '../../schema.js';
 import { showAdminHome, handleAdminTextStep } from '../adminBot.js';
 import { getAdminRole } from '../adminCore.js';
+import { recordAdStart } from '../ads.js';
 import { deliverAnonMessage } from '../anonDm.js';
 import { relayChatMessage } from '../chat.js';
 import { handleChatAction } from '../chatScreens.js';
@@ -180,7 +181,7 @@ async function deliver(user, msg, options) {
     await markViewed(user.id, target.id, 'message');
     return await sendText(user.tgId, tr(lang, 'message_sent'), { reply_markup: inline([[btn(tr(lang, 'btn_keep_browsing'), 'br:start')]]) });
   }
-  if (options.replyTo) return await sendText(user.tgId, tr(lang, 'reply_sent'));
+  if (options.replyTo) return await sendText(user.tgId, tr(lang, result.kind === 'anon' ? 'anon_reply_sent' : 'reply_sent'));
   if (result.kind === 'friend') return await sendText(user.tgId, tr(lang, 'friend_sent'));
   return await sendText(user.tgId, tr(lang, 'anon_sent'), { reply_markup: inline([[btn(tr(lang, 'btn_my_link'), 'anon_hub')]]) });
 }
@@ -226,6 +227,9 @@ export async function routeMessage(msg) {
   const isCommand = text.startsWith('/');
   const cmd = isCommand ? first.split('@')[0].toLowerCase() : '';
   const arg = isCommand ? text.slice(first.length).trim() : '';
+
+  // Counted before anything can stop the visit (ban, maintenance, closed sign-up).
+  const fromAd = cmd === '/start' && arg ? await recordAdStart(user, arg) : false;
 
   const ban = await getActiveBan(user.id);
   if (ban) {
@@ -278,7 +282,7 @@ export async function routeMessage(msg) {
   }
 
   if (cmd === '/start') {
-    if (arg && await openDeepLink(user, arg, registered)) return;
+    if (arg && !fromAd && await openDeepLink(user, arg, registered)) return;
     if (!registered) {
       if (await registrationClosed(user)) return;
       const next = user.state?.step === 'lang' || !user.acceptedRulesAt ? 'lang' : nextRegistrationStep(user);

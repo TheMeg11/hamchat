@@ -9,7 +9,7 @@ const DANGER_PARTS = ['reject', 'block', '_ban', 'frdel_ok:'];
 const SUCCESS_EXACT = new Set(['bonus', 'reg_accept']);
 const SUCCESS_PARTS = ['confirm', 'accept', 'approve', 'live_ok:', 'adm_bcf_fwd'];
 const PRIMARY_EXACT = new Set(['chat_next', 'adm_bcf_copy']);
-const PRIMARY_PARTS = ['m:recon', 'anon_reply:'];
+const PRIMARY_PARTS = ['m:recon', 'anon_reply:', 'anon_open:'];
 
 export function buttonStyle(callbackData = '') {
   const data = String(callbackData);

@@ -184,7 +184,7 @@ export async function getAnalyticsMetrics(options = {}) {
         (SELECT COALESCE(SUM(p.amount), 0) FROM refunds r INNER JOIN payments p ON p.id = r.payment_id WHERE r.requested_at >= ${range.fromSec} AND r.requested_at <= ${range.toSec} AND r.status = 'completed') AS refundStars,
         (SELECT COALESCE(SUM(amount), 0) FROM coin_transactions WHERE created_at >= ${range.fromSec} AND created_at <= ${range.toSec} AND amount > 0) AS issuedCoins,
         (SELECT COALESCE(SUM(ABS(amount)), 0) FROM coin_transactions WHERE created_at >= ${range.fromSec} AND created_at <= ${range.toSec} AND amount < 0) AS consumedCoins,
-        (SELECT COALESCE(SUM(amount), 0) FROM coin_transactions WHERE created_at >= ${range.fromSec} AND created_at <= ${range.toSec} AND amount > 0 AND tx_type IN ('registration_bonus', 'daily_bonus', 'birthday_reward', 'referral_reward', 'superadmin_free_coins', 'superadmin_free_gift')) AS freeCoins,
+        (SELECT COALESCE(SUM(amount), 0) FROM coin_transactions WHERE created_at >= ${range.fromSec} AND created_at <= ${range.toSec} AND amount > 0 AND tx_type IN ('registration_bonus', 'daily_bonus', 'birthday_reward', 'referral_reward', 'daily_question', 'ad_gift', 'superadmin_free_coins', 'superadmin_free_gift')) AS freeCoins,
         (SELECT COALESCE(SUM(amount), 0) FROM coin_transactions WHERE created_at >= ${range.fromSec} AND created_at <= ${range.toSec} AND amount > 0 AND tx_type IN ('star_purchase', 'gift_coins_received')) AS paidCoins
     `),
     db.get(sql`

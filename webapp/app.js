@@ -6,6 +6,7 @@ import './js/pages/work.js';
 import './js/pages/chats.js';
 import './js/pages/content.js';
 import './js/pages/insights.js';
+import './js/pages/ads.js';
 import './js/pages/manage.js';
 
 const TABS = [

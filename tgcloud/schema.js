@@ -76,6 +76,7 @@ export const users = table('users', {
   onlineAlertAt: integer('online_alert_at', { mode: 'timestamp' }),  // one-shot "tell me when somebody searches"
   remindersOff: boolean('reminders_off').notNull().default(false),
   mediaHidden: boolean('media_hidden').notNull().default(false),     // hidden by reports until reviewed
+  adCampaignId: integer('ad_campaign_id'),                  // advertising link that brought this person
 }, (t) => ({
   publicIdUq: uniqueIndex('uq_users_public_id').on(t.publicId),
   referralCodeUq: uniqueIndex('uq_users_referral_code').on(t.referralCode),
@@ -84,6 +85,7 @@ export const users = table('users', {
   usernameIdx: index('ix_users_username').on(sql`lower(${t.username})`),
   referredByIdx: index('ix_users_referred_by').on(t.referredById),
   registeredIdx: index('ix_users_registered_at').on(t.registeredAt),
+  adCampaignIdx: index('ix_users_ad_campaign').on(t.adCampaignId),
   discoverIdx: index('ix_users_discover').on(t.discoverStatus, t.gender, t.lastSeenAt),
 }));
 
@@ -560,12 +562,40 @@ export const anonMessages = table('anon_messages', {
   msgType: text('msg_type').notNull().default('text'),
   textContent: text('text_content'),
   mediaFileId: text('media_file_id'),
+  payload: json('payload'),                                 // location or contact, which have no file
   ownerMsgId: integer('owner_msg_id'),
+  senderMsgId: integer('sender_msg_id'),                    // the sender's own message, for "seen" replies
+  replyToId: integer('reply_to_id'),
+  seenAt: integer('seen_at', { mode: 'timestamp' }),        // opened with the button (anonymous messages only)
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   ownerIdx: index('ix_anon_msgs_owner').on(t.ownerId, t.createdAt),
   senderIdx: index('ix_anon_msgs_sender').on(t.senderId, t.createdAt),
   threadIdx: index('ix_anon_msgs_thread').on(t.threadId, t.createdAt),
+}));
+
+// ---------------------------------------------------- advertising links ----
+export const adCampaigns = table('ad_campaigns', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  code: text('code').notNull().unique(),                    // lower-case start parameter
+  note: text('note'),
+  costToman: integer('cost_toman').notNull().default(0),
+  giftCoins: integer('gift_coins').notNull().default(0),
+  active: boolean('active').notNull().default(true),
+  createdById: integer('created_by_id').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+// One row per person and campaign.
+export const adClicks = table('ad_clicks', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  campaignId: integer('campaign_id').notNull(),
+  userId: integer('user_id').notNull(),
+  opens: integer('opens').notNull().default(1),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  lastAt: integer('last_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  campaignUserUq: uniqueIndex('uq_ad_clicks_campaign_user').on(t.campaignId, t.userId),
 }));
 
 // -------------------------------------------------- games & reconnect ------
