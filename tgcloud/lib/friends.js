@@ -3,6 +3,7 @@ import { db } from 'sdk';
 import { eq, and, desc } from 'sdk/db';
 import { friends, friendshipInvites, profileLikes, users } from '../schema.js';
 import { getSetting } from './config.js';
+import { tr } from './i18n.js';
 import { sendText } from './outbox.js';
 import { nowDate } from './text.js';
 
@@ -10,15 +11,30 @@ export async function addMutualFriend(userAId, userBId, sourceChatId = null) {
   if (Number(userAId) === Number(userBId)) return { ok: false, reason: 'SELF' };
   const growth = await getSetting('growth');
   const maxFriends = Math.max(5, Number(growth?.maxFriends ?? 50));
-  const countA = await db.$count(friends, eq(friends.userId, Number(userAId)));
-  if (countA >= maxFriends) return { ok: false, reason: 'LIMIT_REACHED' };
+  if (await areFriends(userAId, userBId)) return { ok: true, created: false };
+  for (const id of [userAId, userBId]) {
+    if (await db.$count(friends, eq(friends.userId, Number(id))) >= maxFriends) return { ok: false, reason: 'LIMIT_REACHED' };
+  }
 
   await db.insert(friends).values([
     { userId: Number(userAId), friendId: Number(userBId), sourceChatId },
     { userId: Number(userBId), friendId: Number(userAId), sourceChatId },
   ]).onConflictDoNothing().run();
 
-  return { ok: true };
+  return { ok: true, created: true };
+}
+
+// For friendships made by one side (chat menu, friend link): the other member is told.
+export async function befriend(user, otherId, sourceChatId = null) {
+  if (await (await import('./matching.js')).isBlockedPair(user.id, Number(otherId))) return { ok: false, reason: 'BLOCKED' };
+  const result = await addMutualFriend(user.id, otherId, sourceChatId);
+  if (result.created) {
+    const other = await db.select().from(users).where(eq(users.id, Number(otherId))).get();
+    if (other && !other.botBlocked) {
+      await sendText(other.tgId, tr(other.language, 'friend_added_by', { name: user.displayName })).catch(() => {});
+    }
+  }
+  return result;
 }
 
 export async function removeMutualFriend(userAId, userBId) {
@@ -89,13 +105,7 @@ export async function toggleProfileLike(likerId, likedId, chatId = null) {
   const total = await db.$count(profileLikes, eq(profileLikes.likedId, Number(likedId)));
   if (created) {
     const likedUser = await db.select().from(users).where(eq(users.id, Number(likedId))).get();
-    if (likedUser && !likedUser.botBlocked) {
-      await sendText(likedUser.tgId, likedUser.language === 'en'
-        ? `❤️ Someone liked your profile! Total likes: ${total}`
-        : likedUser.language === 'ru'
-          ? `❤️ Кто-то лайкнул ваш профиль! Всего лайков: ${total}`
-          : `❤️ یکی پروفایلت رو لایک کرد! مجموع لایک‌ها: ${total}`);
-    }
+    if (likedUser) await (await import('./randomChat.js')).notifyLike(likedUser);
   }
   return { ok: true, liked: true, total };
 }

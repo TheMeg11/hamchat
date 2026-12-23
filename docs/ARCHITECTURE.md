@@ -4,7 +4,7 @@ HamChat is a JavaScript ES-module Telegram bot and Mini App admin panel. It runs
 
 ## Runtime layout
 
-- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 55 physical tables and no foreign keys.
+- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 58 physical tables and no foreign keys.
 - `tgcloud/handlers/`: `message`, `callback_query`, `pre_checkout_query`, and `my_chat_member` update entry points.
 - `tgcloud/lib/`: registration, matching/chat, economy/refunds, support, analytics, recovery, backup, and shared domain logic.
 - `tgcloud/tasks/`: `maintenanceTick`, `drainOutbox`, `dailyMaintenance`, `sendBackup`, and the self-chaining `runBroadcast` task.
@@ -13,6 +13,18 @@ HamChat is a JavaScript ES-module Telegram bot and Mini App admin panel. It runs
 - `tests/`: Node 22 `node:test` suite with an in-memory SQLite/SDK mock.
 
 Runtime code inside `tgcloud/` uses only `sdk` modules and relative `.js` imports. It does not use Node built-ins, `process.env`, timers, or npm runtime dependencies. Database integrity uses guarded single-statement updates, unique constraints, idempotency references, and explicit recovery states; multi-statement transactions are not available.
+
+## Member flows
+
+- `lib/registration.js`: sign-up steps, preview, and corrections. A member is registered only once `registration_completed_at` is set.
+- `lib/screens.js`, `lib/randomChat.js`, `lib/chatScreens.js`: the seven-button menu, random chat with its live search status, and everything inside a chat.
+- `lib/discover.js`, `lib/anonDm.js`: browsing profiles, likes, and messages to members who are offline. Likes are free; `economy.freeProfileMessages` first messages per day are free, then `messageCost` applies.
+- `lib/links.js`: anonymous (`c…`) and referral (`r…`) links share one suffix, either the member's username or a random code, chosen once on first use.
+- `lib/dailyQuestion.js`: one of 1000 questions, derived from the Tehran date alone (day index × 367 mod 1000), so everybody gets the same one and none repeats before all have been asked. Persian members only.
+- `lib/reminders.js`: at most one inactivity reminder per week, with an off switch.
+- Texts of these flows live in `lib/i18nFlows.js`; `npm run check` verifies that every key used exists in three languages.
+
+Profile media is visible immediately. Reports by three different members hide it (`users.media_hidden`) until a moderator dismisses the reports or restores it in the panel.
 
 ## Schedules
 

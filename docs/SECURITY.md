@@ -31,4 +31,4 @@ See [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md) and [ECONOMY_AUDIT.md](ECONOM
 
 ## Verification limits
 
-The local suite mocks Telegram and uses disposable SQLite. It is not a penetration test, a live payment test, or proof of production configuration. Age eligibility remains 13–90 in the registration picker; no verified-age or separate minor/adult matching claim is made.
+The local suite mocks Telegram and uses disposable SQLite. It is not a penetration test, a live payment test, or proof of production configuration. The bot is for adults: the rules require 18+, and the birthday picker and the server accept only dates that make the member at least 18. The date is self-declared; there is no document-based age verification.

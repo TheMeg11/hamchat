@@ -5,7 +5,7 @@ import {
 import {
   avatar, badge, cell, changed, definePage, empty, formSheet, group, kv, listPage, moneySheet, open, run, section, sheet,
 } from '../ui.js';
-import { bubbles, mediaActions } from '../media.js';
+import { bubbles, mediaActions, mediaList } from '../media.js';
 import { amount, unbanSheet } from './users.js';
 
 definePage('work', {
@@ -68,7 +68,12 @@ definePage('report', {
       ${r.status === 'pending' && can('reports.resolve') ? section('تصمیم', Object.entries(DECISIONS).map(([key, [title, ic, sub]]) => cell({ icon: ic, tone: { warn: 'orange', temp_ban: 'red', perm_ban: 'red', dismiss: 'gray', false_report: 'violet' }[key], title, sub, act: 'decide', data: { key }, danger: key === 'perm_ban', lines: 2 }))) : ''}
       ${!d ? html`<div class="notice">${icon('lock')}<span>نقش شما اجازه دیدن متن گفتگو را ندارد.</span></div>`
         : d.messages.length ? html`<div class="group-head"><h3>${d.kind === 'chat' ? 'گفتگو تا لحظه گزارش' : 'پیام گزارش‌شده'}</h3></div>${bubbles(d.messages, d.participants, r.reporterId)}`
-          : empty('messages', 'پیامی ذخیره نشده', d.kind === 'profile' ? 'این گزارش درباره پروفایل کاربر است.' : '')}`);
+          : d.kind === 'profile' ? '' : empty('messages', 'پیامی ذخیره نشده')}
+      ${d?.kind === 'profile' && d.profile ? section('پروفایل گزارش‌شده', [
+        d.profile.mediaHidden && html`<div class="cell">بعد از چند گزارش، عکس و ویدیو از دید بقیه پنهان شده است. رد کردن همه گزارش‌ها دوباره نمایشش می‌دهد.</div>`,
+        html`<div class="cell prewrap">${d.profile.bio || 'بیو ندارد'}</div>`,
+        ...mediaList(d.profile.media),
+      ]) : ''}`);
     Object.assign(view.actions, mediaActions, {
       decide: ({ key }) => formSheet({
         title: DECISIONS[key][0], intro: html`<p class="lead">${DECISIONS[key][2]}</p>`, danger: key.endsWith('ban'), submit: DECISIONS[key][0],

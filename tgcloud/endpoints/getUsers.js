@@ -33,7 +33,7 @@ export default async function (input, ctx) {
 
   if (status === 'banned') clauses.push("status = 'banned'");
   else if (status === 'active') clauses.push("status = 'active'");
-  else if (status === 'incomplete') clauses.push("(accepted_rules_at IS NULL OR age < 13 OR gender = '')");
+  else if (status === 'incomplete') clauses.push("(accepted_rules_at IS NULL OR age < 18 OR gender = '')");
   else if (status === 'new24h') clauses.push(`registered_at >= ${now - 86400}`);
   else if (status === 'new7d') clauses.push(`registered_at >= ${now - 7 * 86400}`);
   else if (status === 'new30d') clauses.push(`registered_at >= ${now - 30 * 86400}`);

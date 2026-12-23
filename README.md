@@ -13,7 +13,7 @@ tgcloud/
   handlers/                    Only 4 update handlers (message, callback_query, pre_checkout_query, my_chat_member)
   endpoints/                   36 authenticated Mini App admin endpoints (ctx.initData.user)
   tasks/                       Background & scheduled tasks (maintenanceTick, drainOutbox, runBroadcast, dailyMaintenance, sendBackup)
-  lib/                         32 domain modules + 7 game/content banks + trilingual i18nData
+  lib/                         domain modules, member flows, game/content banks (including 1000 daily questions), trilingual texts
 webapp/                        Zero-build RTL Persian Telegram Mini App admin panel (Vazirmatn font)
 scripts/check.mjs              Offline validator (syntax, imports, size, forbidden APIs, schedules, endpoints)
 tests/                         Node 22 native test suite backed by real node:sqlite DatabaseSync
@@ -33,7 +33,7 @@ tests/                         Node 22 native test suite backed by real node:sql
 ```bash
 npm install
 npm run check   # syntax, relative .js imports, size <1 MiB, forbidden APIs, Bale/Railway scrub, jsonc/endpoints
-npm test        # 17 unit & SQLite integration tests (node:sqlite)
+npm test        # unit, member-flow & SQLite integration tests (node:sqlite)
 ```
 
 ## Deploying to Telegram Serverless

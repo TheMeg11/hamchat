@@ -24,6 +24,12 @@ export function toAsciiDigits(value) {
   return String(value ?? '').replace(/[۰-۹٠-٩]/g, (ch) => FA_AR_DIGITS[ch] ?? ch);
 }
 
+// Numbers in Persian messages use Persian digits.
+export function digits(lang, value) {
+  const text = String(value ?? '');
+  return lang === 'en' || lang === 'ru' ? text : text.replace(/\d/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[d]);
+}
+
 export function formatInt(n) {
   const num = Number(n ?? 0);
   if (!Number.isFinite(num)) return '0';
@@ -49,8 +55,18 @@ export function newPublicId() {
   return 'U' + randomHex(4).toUpperCase();
 }
 
-export function newReferralCode() {
-  return randomHex(5);
+// Short code for r…/c… links: 7 characters without look-alikes (0/o, 1/l/i),
+// 31^7 = 27.5 billion combinations.
+const CODE_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';
+export function newLinkCode(length = 7) {
+  let out = '';
+  while (out.length < length) {
+    const bytes = new Uint8Array(length * 2);
+    crypto.getRandomValues(bytes);
+    // 248 = 8 * 31: larger bytes are dropped so every character is equally likely.
+    for (const b of bytes) if (b < 248 && out.length < length) out += CODE_ALPHABET[b % 31];
+  }
+  return out;
 }
 
 export function newToken(bytes = 18) {

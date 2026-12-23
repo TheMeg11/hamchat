@@ -18,14 +18,14 @@ export async function setChatCooldown(chatId, retryAfterSec = 1) {
   await cache.set(`${CHAT_COOLDOWN_PREFIX}${chatId}`, true, { ttl });
 }
 
-// Narrowest-first check: cooldown -> per-chat (~2/s burst) -> global (~25/s safe ceiling).
+// Narrowest-first check: cooldown -> per-chat (short bursts of 5) -> global (~25/s safe ceiling).
 export async function allowImmediateSend(chatId, { bulk = false } = {}) {
   if (await isChatCoolingDown(chatId)) {
     return { ok: false, reason: 'chat_cooldown', retryAfter: 2 };
   }
   const sec = nowUnixSec();
   const chatCount = await cache.incr(`${CHAT_SEC_PREFIX}${chatId}:${sec}`, 1, { ttl: 3 });
-  if (chatCount > (bulk ? 1 : 3)) {
+  if (chatCount > (bulk ? 1 : 5)) {
     return { ok: false, reason: 'chat_rate', retryAfter: 1 };
   }
   const globalCap = bulk ? 15 : 25;

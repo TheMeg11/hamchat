@@ -16,6 +16,7 @@ import { debitCoins, creditCoins, createStarOrder } from './economy.js';
 import { isSuperadminUser } from './feePolicy.js';
 import { addSeconds, newToken, nowDate } from './text.js';
 import { sendText } from './outbox.js';
+import { tr } from './i18n.js';
 
 export const VISUAL_GIFTS = {
   rose: { emoji: '🌹', fa: 'گل', en: 'Rose', ru: 'Роза' },
@@ -38,7 +39,7 @@ export const EMOJI_SETS = {
 };
 
 export const SHOP_PRODUCTS = {
-  games: { fa: '🎮 بازی‌های دوز و همکاری', en: '🎮 Tic-tac-toe & co-op', ru: '🎮 Крестики-нолики + кооп', defaultPrice: 25 },
+  games: { fa: '🎮 بازی‌های دوز و چالش دونفره', en: '🎮 Tic-tac-toe & co-op', ru: '🎮 Крестики-нолики + кооп', defaultPrice: 25 },
   theme_ocean: { fa: '🌊 قالب اقیانوس', en: '🌊 Ocean theme', ru: '🌊 Тема Океан', defaultPrice: 15 },
   theme_garden: { fa: '🌿 قالب باغ', en: '🌿 Garden theme', ru: '🌿 Тема Сад', defaultPrice: 15 },
   vip30: { fa: '⭐ اشتراک VIP (۳۰ روز)', en: '⭐ VIP 30 days', ru: '⭐ VIP 30 дней', defaultPrice: 120 },
@@ -161,7 +162,7 @@ export async function confirmQuote(payerUser, quoteId) {
     let delivered = null;
     if (recipient && !recipient.botBlocked) {
       const label = recipient.language === 'en' ? g.en : recipient.language === 'ru' ? g.ru : g.fa;
-      delivered = await sendText(recipient.tgId, `${g.emoji} یک هدیه «${label}» دریافت کردی!`, { queueOnThrottle: false });
+      delivered = await sendText(recipient.tgId, tr(recipient.language, 'gift_got', { emoji: g.emoji, name: label }), { queueOnThrottle: false });
     }
     if (delivered && !delivered.blocked) {
       await db.update(giftEvents)

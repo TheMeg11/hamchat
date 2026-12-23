@@ -142,7 +142,7 @@ export async function getDashboardStats() {
 
   const aggUsers = await db.get(sql`
     SELECT
-      SUM(CASE WHEN accepted_rules_at IS NULL OR age < 13 OR gender = '' THEN 1 ELSE 0 END) AS incomplete,
+      SUM(CASE WHEN accepted_rules_at IS NULL OR age < 18 OR gender = '' THEN 1 ELSE 0 END) AS incomplete,
       SUM(CASE WHEN registered_at >= ${d24} THEN 1 ELSE 0 END) AS new24h,
       SUM(CASE WHEN registered_at >= ${d7} THEN 1 ELSE 0 END) AS new7d,
       SUM(CASE WHEN registered_at >= ${d30} THEN 1 ELSE 0 END) AS new30d,

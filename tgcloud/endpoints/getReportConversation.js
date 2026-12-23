@@ -2,6 +2,7 @@ import { db, EndpointError } from 'sdk';
 import { eq, desc, and, lte } from 'sdk/db';
 import { reports, chatMessages, anonMessages, users } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { listProfileMedia } from '../lib/profile.js';
 import { addSeconds } from '../lib/text.js';
 
 export default async function (input, ctx) {
@@ -27,14 +28,17 @@ export default async function (input, ctx) {
       ? await db.select().from(anonMessages).where(eq(anonMessages.id, rep.anonMessageId)).all()
       : [];
 
-  const [reporter, reported] = await Promise.all([
+  const [reporter, reported, media] = await Promise.all([
     db.select({ id: users.id, publicId: users.publicId, displayName: users.displayName }).from(users).where(eq(users.id, rep.reporterId)).get(),
-    db.select({ id: users.id, publicId: users.publicId, displayName: users.displayName }).from(users).where(eq(users.id, rep.reportedId)).get(),
+    db.select({ id: users.id, publicId: users.publicId, displayName: users.displayName, bio: users.bio, mediaHidden: users.mediaHidden })
+      .from(users).where(eq(users.id, rep.reportedId)).get(),
+    listProfileMedia(rep.reportedId),
   ]);
 
   return {
     kind: rep.chatId ? 'chat' : rep.anonMessageId ? 'anon_message' : 'profile',
     report: rep,
+    profile: reported ? { bio: reported.bio, mediaHidden: reported.mediaHidden, media: media.map(({ kind, fileId }) => ({ kind, fileId })) } : null,
     participants: [reporter, reported].filter(Boolean),
     messages: msgs.map((m) => ({
       id: m.id,

@@ -6,7 +6,8 @@ import { isValidJalaliDate, jalaliToGregorian, computeAge, tehranDay } from '../
 import { normalizeQuery, escapeLike } from '../tgcloud/lib/search.js';
 import { moderateText, checkProfanity, checkContact, checkDisplayName } from '../tgcloud/lib/moderation.js';
 import { tr } from '../tgcloud/lib/i18n.js';
-import { STRINGS } from '../tgcloud/lib/i18nData.js';
+import { STRINGS as BASE_STRINGS } from '../tgcloud/lib/i18nData.js';
+import { FLOW_STRINGS } from '../tgcloud/lib/i18nFlows.js';
 import { homeReplyKeyboard, chatReplyKeyboard, matchCardKeyboard, actionForLabel } from '../tgcloud/lib/keyboards.js';
 
 test('text helpers: digits, HTML escape, strict int, sha256', async () => {
@@ -65,6 +66,8 @@ test('moderation: profanity, homoglyphs, obfuscation, contact leaks, allowlist',
   assert.equal(checkDisplayName('آرش').ok, true);
 });
 
+const STRINGS = { ...BASE_STRINGS, ...FLOW_STRINGS };
+
 test('i18n: trilingual lookup and zero Bale/account-link strings', () => {
   assert.ok(tr('fa', 'welcome').length > 0);
   assert.ok(tr('en', 'welcome').length > 0);
@@ -99,5 +102,6 @@ test('keyboards: zero raw i18n keys, all reply buttons map to actions in fa/en/r
     }
   }
   assert.ok(tr('fa', 'accept') !== 'accept');
-  assert.ok(tr('fa', 'chat_started_hint') !== 'chat_started_hint');
+  // The app says «همچت» everywhere; these are the wrong words it replaced.
+  assert.equal(/همدست|هم‌صحبت|هم صحبت/.test(JSON.stringify(STRINGS)), false);
 });

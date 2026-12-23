@@ -113,7 +113,7 @@ for (const file of files) {
   }
 
   // Import validation (relative .js or allowed sdk/* only)
-  const importRe = /(?:from|import)\s*\(?['"]([^'"]+)['"]\)?/g;
+  const importRe = /\b(?:from|import)\s*\(?['"]([^'"]+)['"]\)?/g;
   let m;
   while ((m = importRe.exec(src)) !== null) {
     const spec = m[1];
@@ -154,25 +154,43 @@ for (const file of webappFiles.filter((f) => f.endsWith('.js'))) {
   }
 }
 
-// 5) Validate all literal tr() i18n keys exist in tgcloud/lib/i18nData.js
-const i18nPath = path.join(TGCLOUD, 'lib', 'i18nData.js');
-if (fs.existsSync(i18nPath)) {
-  const { STRINGS } = await import(`file://${i18nPath}`);
-  for (const [k, v] of Object.entries(STRINGS)) {
-    for (const lang of ['fa', 'en', 'ru']) {
-      if (!v?.[lang] || typeof v[lang] !== 'string') {
-        errors.push(`i18n key "${k}" missing "${lang}" translation`);
-      }
-    }
+// 5) Every text exists in three languages, and every literal tr() key exists.
+const importLib = (name) => import(`file://${path.join(TGCLOUD, 'lib', name)}`);
+const texts = { ...(await importLib('i18nData.js')).STRINGS, ...(await importLib('i18nFlows.js')).FLOW_STRINGS };
+for (const [k, v] of Object.entries(texts)) {
+  for (const lang of ['fa', 'en', 'ru']) {
+    if (!v?.[lang] || typeof v[lang] !== 'string') errors.push(`i18n key "${k}" missing "${lang}" translation`);
   }
-  const trRe = /\btr\s*\([^,]+,\s*['"]([A-Za-z0-9_]+)['"]/g;
-  for (const file of files) {
-    const rel = path.relative(ROOT, file);
+}
+for (const file of files) {
+  const src = fs.readFileSync(file, 'utf8');
+  for (const [, key] of src.matchAll(/\b(?:tr\s*\([^,]+,|t\(|say\(user,)\s*'([A-Za-z0-9_]+)'/g)) {
+    if (!(key in texts)) errors.push(`Missing i18n key "${key}" referenced in ${path.relative(ROOT, file)}`);
+  }
+}
+
+// 6) Named imports must exist in the module they come from: a missing one only
+// shows up when that line runs, which is how /support once broke unnoticed.
+const exportsOf = new Map();
+function exportedNames(file) {
+  if (!exportsOf.has(file)) {
     const src = fs.readFileSync(file, 'utf8');
-    let m;
-    while ((m = trRe.exec(src)) !== null) {
-      if (!(m[1] in STRINGS)) {
-        errors.push(`Missing i18n key "${m[1]}" referenced in ${rel}`);
+    const names = new Set([...src.matchAll(/^export\s+(?:async\s+)?(?:function\*?|const|let|class)\s+([A-Za-z0-9_$]+)/gm)].map((m) => m[1]));
+    for (const [, list] of src.matchAll(/^export\s*\{([^}]*)\}/gm)) {
+      for (const item of list.split(',')) if (item.trim()) names.add(item.trim().split(/\s+as\s+/).at(-1));
+    }
+    exportsOf.set(file, names);
+  }
+  return exportsOf.get(file);
+}
+for (const file of files) {
+  const src = fs.readFileSync(file, 'utf8');
+  for (const [, list, spec] of src.matchAll(/^import\s*\{([^}]*)\}\s*from\s*'([^']+)'/gm)) {
+    for (const item of list.split(',').map((x) => x.trim()).filter(Boolean)) {
+      const [name] = item.split(/\s+as\s+/);
+      const target = spec.startsWith('.') ? path.resolve(path.dirname(file), spec) : null;
+      if (target && fs.existsSync(target) && !exportedNames(target).has(name)) {
+        errors.push(`${path.relative(ROOT, file)} imports "${name}", which ${spec} does not export`);
       }
     }
   }

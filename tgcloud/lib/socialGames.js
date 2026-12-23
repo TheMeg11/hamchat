@@ -8,7 +8,8 @@ import { socialGames, users } from '../schema.js';
 import { pickRandomCompatQuestions, getCompatQuestion, pickIcebreaker, pickTruthDare, pickCoopPrompt } from './contentBanks.js';
 import { sendText, editText } from './outbox.js';
 import { inline, btn } from './keyboards.js';
-import { escapeHtml, nowDate } from './text.js';
+import { tr } from './i18n.js';
+import { digits, escapeHtml, nowDate } from './text.js';
 
 const WIN_LINES = [
   [0, 1, 2], [3, 4, 5], [6, 7, 8],
@@ -23,7 +24,9 @@ function checkTttWinner(board) {
   return board.every(Boolean) ? 'draw' : null;
 }
 
-function renderTttBoard(game, viewerId) {
+function renderTttBoard(game, viewer) {
+  const viewerId = viewer.id;
+  const lang = viewer.language;
   const board = game.state?.board ?? Array(9).fill('');
   const myMark = game.initiatorId === viewerId ? '❌' : '⭕';
   const rows = [];
@@ -38,9 +41,9 @@ function renderTttBoard(game, viewerId) {
     rows.push(row);
   }
   const status = game.status === 'finished'
-    ? (game.result === 'draw' ? '🤝 مساوی!' : game.result === (game.initiatorId === viewerId ? 'X' : 'O') ? '🎉 برنده شدی!' : '😅 باختی!')
-    : (game.turnUserId === viewerId ? `🎯 نوبت توئه (${myMark})` : '⏳ منتظر حرکت همچتت...');
-  return { text: `🎮 <b>دوز (Tic-Tac-Toe)</b>\n${status}`, reply_markup: inline(rows) };
+    ? tr(lang, game.result === 'draw' ? 'ttt_draw' : game.result === (game.initiatorId === viewerId ? 'X' : 'O') ? 'ttt_won' : 'ttt_lost')
+    : (game.turnUserId === viewerId ? tr(lang, 'ttt_your_turn', { mark: myMark }) : tr(lang, 'not_your_turn'));
+  return { text: `<b>${tr(lang, 'game_ttt')}</b>\n${status}`, reply_markup: inline(rows) };
 }
 
 export async function startTttGame(chat, initiatorId, opponentId) {
@@ -59,10 +62,13 @@ export async function startTttGame(chat, initiatorId, opponentId) {
     db.select().from(users).where(eq(users.id, game.initiatorId)).get(),
     db.select().from(users).where(eq(users.id, game.opponentId)).get(),
   ]);
-  const rA = renderTttBoard(game, game.initiatorId);
-  const rB = renderTttBoard(game, game.opponentId);
-  const mA = uA ? await sendText(uA.tgId, rA.text, { parse_mode: 'HTML', reply_markup: rA.reply_markup }) : null;
-  const mB = uB ? await sendText(uB.tgId, rB.text, { parse_mode: 'HTML', reply_markup: rB.reply_markup }) : null;
+  const send = async (viewer) => {
+    if (!viewer) return null;
+    const board = renderTttBoard(game, viewer);
+    return await sendText(viewer.tgId, board.text, { parse_mode: 'HTML', reply_markup: board.reply_markup });
+  };
+  const mA = await send(uA);
+  const mB = await send(uB);
   await db.update(socialGames)
     .set({ msgA: mA?.message?.message_id ?? null, msgB: mB?.message?.message_id ?? null })
     .where(eq(socialGames.id, game.id))
@@ -94,7 +100,7 @@ export async function playTttMove(user, gameId, expectedVersion, cellIdx) {
       version: sql`${socialGames.version} + 1`,
       updatedAt: nowDate(),
     })
-    .where(and(eq(socialGames.id, game.id), eq(socialGames.version, game.version)))
+    .where(and(eq(socialGames.id, game.id), eq(socialGames.version, game.version), eq(socialGames.status, 'active')))
     .returning();
   if (!updated.length) return { ok: false, reason: 'STALE_MOVE' };
 
@@ -104,11 +110,11 @@ export async function playTttMove(user, gameId, expectedVersion, cellIdx) {
     db.select().from(users).where(eq(users.id, next.opponentId)).get(),
   ]);
   if (uA && next.msgA) {
-    const rA = renderTttBoard(next, next.initiatorId);
+    const rA = renderTttBoard(next, uA);
     await editText(uA.tgId, next.msgA, rA.text, { parse_mode: 'HTML', reply_markup: rA.reply_markup });
   }
   if (uB && next.msgB) {
-    const rB = renderTttBoard(next, next.opponentId);
+    const rB = renderTttBoard(next, uB);
     await editText(uB.tgId, next.msgB, rB.text, { parse_mode: 'HTML', reply_markup: rB.reply_markup });
   }
   return { ok: true, game: next, winner };
@@ -119,7 +125,7 @@ function renderCompatQuestion(game, user, qIndex) {
   const q = getCompatQuestion(qIds[qIndex]);
   if (!q) return null;
   const lang = user.language || 'fa';
-  const text = `💞 <b>تست تفاهم (${qIndex + 1}/${qIds.length})</b>\n\n${escapeHtml(q.q[lang] ?? q.q.fa)}`;
+  const text = `<b>${tr(lang, 'game_compat')} (${digits(lang, `${qIndex + 1}/${qIds.length}`)})</b>\n\n${escapeHtml(q.q[lang] ?? q.q.fa)}`;
   const rows = q.options.map((opt, idx) => [btn(opt[lang] ?? opt.fa, `cmp:${game.id}:${qIndex}:${idx}`)]);
   return { text, reply_markup: inline(rows) };
 }
@@ -155,7 +161,9 @@ export async function startCompatGame(chat, initiatorId, opponentId) {
   return game;
 }
 
-export async function answerCompatQuestion(user, gameId, qIndex, optionIdx) {
+const option = (q, index, lang) => q?.options?.[index]?.[lang] ?? q?.options?.[index]?.fa ?? '—';
+
+export async function answerCompatQuestion(user, gameId, qIndex, optionIdx, tries = 3) {
   const game = await db.select().from(socialGames).where(eq(socialGames.id, Number(gameId))).get();
   if (!game || game.kind !== 'compat' || game.status !== 'active') return { ok: false, reason: 'GAME_OVER' };
   const isA = game.initiatorId === user.id;
@@ -180,7 +188,8 @@ export async function answerCompatQuestion(user, gameId, qIndex, optionIdx) {
     pct = Math.round((match / Math.max(1, total)) * 100);
   }
 
-  await db.update(socialGames)
+  // Both players may answer in the same moment; only the latest version is written.
+  const saved = await db.update(socialGames)
     .set({
       state,
       status: bothDone ? 'finished' : 'active',
@@ -188,8 +197,9 @@ export async function answerCompatQuestion(user, gameId, qIndex, optionIdx) {
       version: sql`${socialGames.version} + 1`,
       updatedAt: nowDate(),
     })
-    .where(eq(socialGames.id, game.id))
-    .run();
+    .where(and(eq(socialGames.id, game.id), eq(socialGames.version, game.version), eq(socialGames.status, 'active')))
+    .returning();
+  if (!saved.length) return tries > 0 ? await answerCompatQuestion(user, gameId, qIndex, optionIdx, tries - 1) : { ok: false, reason: 'GAME_OVER' };
 
   if (bothDone) {
     const [uA, uB] = await Promise.all([
@@ -200,13 +210,14 @@ export async function answerCompatQuestion(user, gameId, qIndex, optionIdx) {
       if (!u) continue;
       const lines = (state.questionIds ?? []).map((qid, i) => {
         const q = getCompatQuestion(qid);
-        const aOpt = q?.options?.[state.answersA[String(i)]]?.[u.language] ?? '—';
-        const bOpt = q?.options?.[state.answersB[String(i)]]?.[u.language] ?? '—';
-        return `${i + 1}. ${q?.q?.[u.language] ?? ''}\n   ${aOpt}  |  ${bOpt}`;
-      }).join('\n');
+        const aOpt = option(q, state.answersA[String(i)], u.language);
+        const bOpt = option(q, state.answersB[String(i)], u.language);
+        const [mine, theirs] = u.id === game.initiatorId ? [aOpt, bOpt] : [bOpt, aOpt];
+        return `${aOpt === bOpt ? '✅' : '▫️'} ${escapeHtml(q?.q?.[u.language] ?? q?.q?.fa ?? '')}\n${tr(u.language, 'compat_line', { mine: escapeHtml(mine), theirs: escapeHtml(theirs) })}`;
+      }).join('\n\n');
       await sendText(
         u.tgId,
-        `💞 <b>نتیجه تست تفاهم: شما ${pct}٪ تفاهم دارید!</b>\n\n${lines}`,
+        `${tr(u.language, 'compat_result', { pct })}\n\n${lines}`,
         { parse_mode: 'HTML' },
       );
     }
@@ -220,17 +231,16 @@ export async function answerCompatQuestion(user, gameId, qIndex, optionIdx) {
   return { ok: true, finished: false, waiting: true };
 }
 
-export async function sendPromptGame(chat, kind, lang = 'fa') {
+// Both partners get the same prompt, each in their own language when it exists.
+export async function sendPromptGame(chat, kind) {
   const [uA, uB] = await Promise.all([
     db.select().from(users).where(eq(users.id, chat.userAId)).get(),
     db.select().from(users).where(eq(users.id, chat.userBId)).get(),
   ]);
-  const text = kind === 'truthdare'
-    ? `🎯 <b>جرأت یا حقیقت:</b>\n${escapeHtml(pickTruthDare(lang))}`
-    : kind === 'coop'
-      ? `🤝 <b>چالش همکاری:</b>\n${escapeHtml(pickCoopPrompt(lang))}`
-      : `💡 <b>سوال یخ‌شکن:</b>\n${escapeHtml(pickIcebreaker(lang))}`;
+  const pick = kind === 'truthdare' ? pickTruthDare : kind === 'coop' ? pickCoopPrompt : pickIcebreaker;
+  const title = kind === 'truthdare' || kind === 'coop' ? `game_${kind}` : 'game_icebreaker';
+  const shared = uA?.language === uB?.language ? pick(uA?.language ?? 'fa') : null;
   for (const u of [uA, uB]) {
-    if (u && !u.botBlocked) await sendText(u.tgId, text, { parse_mode: 'HTML' });
+    if (u && !u.botBlocked) await sendText(u.tgId, `<b>${tr(u.language, title)}</b>\n${escapeHtml(shared ?? pick(u.language))}`, { parse_mode: 'HTML' });
   }
 }

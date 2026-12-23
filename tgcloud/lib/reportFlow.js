@@ -4,15 +4,16 @@
 // - Auto-ban counts ONLY trusted reports (verified evidence + aged/experienced reporter + no fake history).
 // - Blocking always remains available regardless of report suspension.
 import { db } from 'sdk';
-import { eq, and, desc, gte, inArray, sql } from 'sdk/db';
-import { reports, chats, chatMessages, anonMessages, bans, users } from '../schema.js';
+import { eq, and, desc, gte, inArray, isNull, sql } from 'sdk/db';
+import { reports, chats, chatMessages, anonMessages, anonThreads, bans, users } from '../schema.js';
 import { getSetting } from './config.js';
+import { tr } from './i18n.js';
 import { sendText } from './outbox.js';
 import { addSeconds, nowDate } from './text.js';
 
 export const REPORT_REASONS = [
   { key: 'harassment', fa: 'توهین و آزار', en: 'Harassment', ru: 'Оскорбления' },
-  { key: 'sexual', fa: 'محتوای نامناسب / +۱۸', en: 'Sexual / +18 content', ru: 'Контент +18' },
+  { key: 'sexual', fa: 'محتوای جنسی یا نامناسب', en: 'Sexual content', ru: 'Сексуальный контент' },
   { key: 'spam', fa: 'اسپم / تبلیغات', en: 'Spam / ads', ru: 'Спам / реклама' },
   { key: 'contact', fa: 'درخواست پی‌وی / تماس', en: 'Contact info / DM request', ru: 'Контакты / переход в ЛС' },
   { key: 'bad_name', fa: 'نام نامناسب', en: 'Inappropriate name', ru: 'Неприемлемое имя' },
@@ -96,7 +97,7 @@ export async function getPartnerEvidenceMessages(chatId, partnerId, limit = 6) {
     .all();
 }
 
-async function isTrustedReporter(reporter, hasEvidence) {
+export async function isTrustedReporter(reporter, hasEvidence) {
   if (!hasEvidence || !reporter) return false;
   const modCfg = await getSetting('moderation');
   const minAgeHours = Math.max(0, Number(modCfg?.autoBanMinReporterAgeHours ?? 24));
@@ -208,7 +209,13 @@ export async function submitAnonReport(reporter, anonMessageId, reason) {
   if (!gate.ok) return gate;
 
   const am = await db.select().from(anonMessages).where(eq(anonMessages.id, Number(anonMessageId))).get();
-  if (!am || am.ownerId !== reporter.id) return { ok: false, reason: 'INVALID_MESSAGE' };
+  const thread = am ? await db.select().from(anonThreads).where(eq(anonThreads.id, am.threadId)).get() : null;
+  if (!thread || am.senderId === reporter.id || (thread.ownerId !== reporter.id && thread.senderId !== reporter.id)) {
+    return { ok: false, reason: 'INVALID_MESSAGE' };
+  }
+  const previous = await db.select({ id: reports.id }).from(reports)
+    .where(and(eq(reports.reporterId, reporter.id), eq(reports.anonMessageId, am.id))).get();
+  if (previous) return { ok: false, reason: 'ALREADY_REPORTED' };
 
   const trusted = await isTrustedReporter(reporter, true);
   const [rep] = await db.insert(reports).values({
@@ -270,14 +277,10 @@ export async function decideReport(reportId, action, moderatorTgId, note = '') {
       .where(eq(users.id, rep.reportedId))
       .run();
     if (reporter && !reporter.botBlocked) {
-      await sendText(reporter.tgId, reporter.language === 'en'
-        ? '⚠️ Your recent report was reviewed as a false report. Repeated false reports temporarily suspend reporting.'
-        : '⚠️ گزارش اخیر شما پس از بررسی «گزارش فیک» تشخیص داده شد. تکرار گزارش فیک باعث محدود شدن امکان گزارش‌دهی می‌شود.');
+      await sendText(reporter.tgId, tr(reporter.language, 'report_was_false'));
     }
   } else if (action === 'warn' && reported && !reported.botBlocked) {
-    await sendText(reported.tgId, reported.language === 'en'
-      ? `⚠️ Official warning: Please follow HamChat rules.${cleanNote ? '\nNote: ' + cleanNote : ''}`
-      : `⚠️ اخطار رسمی: لطفاً قوانین هم‌چت را رعایت کنید.${cleanNote ? '\nتوضیح: ' + cleanNote : ''}`);
+    await sendText(reported.tgId, tr(reported.language, 'moderator_warning') + (cleanNote ? `\n📝 ${cleanNote}` : ''));
   } else if (action === 'temp_ban' || action === 'perm_ban') {
     const expiresAt = action === 'temp_ban' ? addSeconds(nowDate(), 24 * 3600) : null;
     await db.insert(bans).values({
@@ -292,10 +295,14 @@ export async function decideReport(reportId, action, moderatorTgId, note = '') {
       .where(eq(users.id, rep.reportedId))
       .run();
     if (reported && !reported.botBlocked) {
-      await sendText(reported.tgId, action === 'perm_ban'
-        ? '🚫 حساب شما به دلیل نقض قوانین مسدود شد.'
-        : '🚫 حساب شما به مدت ۲۴ ساعت مسدود شد.');
+      await sendText(reported.tgId, tr(reported.language, action === 'perm_ban' ? 'banned_for_good' : 'banned_for_day'));
     }
+  }
+
+  // Once every complaint about a profile was rejected, its media comes back.
+  if (reported?.mediaHidden && (action === 'dismiss' || action === 'false_report')) {
+    const open = await db.$count(reports, and(eq(reports.reportedId, reported.id), eq(reports.status, 'pending'), isNull(reports.chatId), isNull(reports.anonMessageId)));
+    if (!open) await db.update(users).set({ mediaHidden: false }).where(eq(users.id, reported.id)).run();
   }
 
   return { ok: true, report: claimed[0] };

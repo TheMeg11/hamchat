@@ -2,16 +2,14 @@
 // Pure module — zero database or network calls.
 import { tr, LANG_NAMES } from './i18n.js';
 
-const DANGER_EXACT = new Set(['chat_end', 'chat_block', 'chat_report', 'stop_search', 'chat_safety', 'fr_end']);
-const DANGER_PARTS = ['cancel', 'reject', 'block', 'delete', 'frdel_', 'anon_report', '_ban', 'rp:false'];
-const SUCCESS_EXACT = new Set(['chat_gift', 'bonus', 'm:coins', 'bage_ok', 'wallet', 'store', 'reg_accept']);
-const SUCCESS_PARTS = ['buy', 'pay', 'confirm', 'accept', 'approve', 'claim', 'custom_coins', 'gift_', 'rw:convert', 'adm_bcf_fwd'];
-const PRIMARY_EXACT = new Set([
-  'search', 'chat_next', 'chat_fun', 'gh:home', 'm:fun', 'chat_more',
-  'home_more', 'anon_reply', 'chat_back', 'chat_icebreaker', 'chat_wyr',
-  'chat_compat', 'chat_addfriend', 'quick_connect', 'adm_bcf_copy', 'search_any',
-]);
-const PRIMARY_PARTS = ['m:recon', 'frdm_', 'gi:', 'gh:pick:', 'like:'];
+// Only confirmations, purchases and destructive actions are coloured by default,
+// so the coloured buttons in the menus keep standing out.
+const DANGER_EXACT = new Set(['chat_end', 'stop_search']);
+const DANGER_PARTS = ['reject', 'block', '_ban', 'frdel_ok:'];
+const SUCCESS_EXACT = new Set(['bonus', 'reg_accept']);
+const SUCCESS_PARTS = ['confirm', 'accept', 'approve', 'live_ok:', 'adm_bcf_fwd'];
+const PRIMARY_EXACT = new Set(['chat_next', 'adm_bcf_copy']);
+const PRIMARY_PARTS = ['m:recon', 'anon_reply:'];
 
 export function buttonStyle(callbackData = '') {
   const data = String(callbackData);
@@ -52,22 +50,14 @@ function rbtn(text, style) {
   return style ? { text, style } : { text };
 }
 
-export function homeReplyKeyboard(lang, { searching = false, isAdmin = false } = {}) {
-  const rows = searching
-    ? [
-      [rbtn(tr(lang, 'btn_stop_search'), 'danger'), rbtn(tr(lang, 'btn_anon_hub'))],
-      [rbtn(tr(lang, 'btn_games_hub')), rbtn(tr(lang, 'btn_friends'))],
-      [rbtn(tr(lang, 'btn_profile')), rbtn(tr(lang, 'btn_home_more'))],
-    ]
-    : [
-      [rbtn(tr(lang, 'btn_search'), 'primary'), rbtn(tr(lang, 'btn_anon_hub'))],
-      [rbtn(tr(lang, 'btn_games_hub')), rbtn(tr(lang, 'btn_friends'))],
-      [rbtn(tr(lang, 'btn_profile')), rbtn(tr(lang, 'btn_coins'), 'success')],
-      [rbtn(tr(lang, 'btn_rewards'), 'success'), rbtn(tr(lang, 'btn_home_more'))],
-    ];
-  if (isAdmin) {
-    rows.push([rbtn(tr(lang, 'btn_admin'))]);
-  }
+export function homeReplyKeyboard(lang, { isAdmin = false } = {}) {
+  const rows = [
+    [rbtn(tr(lang, 'btn_search'), 'success')],
+    [rbtn(tr(lang, 'btn_anon_hub'), 'primary'), rbtn(tr(lang, 'btn_profile'))],
+    [rbtn(tr(lang, 'btn_games_hub')), rbtn(tr(lang, 'btn_friends'))],
+    [rbtn(tr(lang, 'btn_coins')), rbtn(tr(lang, 'btn_home_more'))],
+  ];
+  if (isAdmin) rows.push([rbtn(tr(lang, 'btn_admin'))]);
   return { keyboard: rows, resize_keyboard: true, is_persistent: true };
 }
 
@@ -76,7 +66,7 @@ export function chatReplyKeyboard(lang, { isFriendRoom = false } = {}) {
     return {
       keyboard: [
         [rbtn(tr(lang, 'btn_rk_fun')), rbtn(tr(lang, 'btn_chat_partner'))],
-        [rbtn(tr(lang, 'btn_room_end'), 'danger')],
+        [rbtn(tr(lang, 'btn_chat_safety')), rbtn(tr(lang, 'btn_end'), 'danger')],
       ],
       resize_keyboard: true,
       is_persistent: true,
@@ -86,7 +76,7 @@ export function chatReplyKeyboard(lang, { isFriendRoom = false } = {}) {
     keyboard: [
       [rbtn(tr(lang, 'btn_next'), 'primary'), rbtn(tr(lang, 'btn_end'), 'danger')],
       [rbtn(tr(lang, 'btn_rk_fun')), rbtn(tr(lang, 'btn_chat_partner'))],
-      [rbtn(tr(lang, 'btn_chat_safety'), 'danger'), rbtn(tr(lang, 'btn_chat_more'))],
+      [rbtn(tr(lang, 'btn_chat_safety')), rbtn(tr(lang, 'btn_chat_more'))],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -107,7 +97,7 @@ export function matchCardKeyboard(lang, chatId, { liked = false, isFriendRoom = 
   const likeLabel = liked ? '❤️' : '🤍';
   if (isFriendRoom) {
     return inline([
-      [btn(likeLabel, `like:${chatId}`), btn(tr(lang, 'btn_room_end'), 'chat_end')],
+      [btn(likeLabel, `like:${chatId}`), btn(tr(lang, 'btn_end'), 'chat_end')],
     ]);
   }
   return inline([
@@ -126,29 +116,43 @@ export function matchCardKeyboard(lang, chatId, { liked = false, isFriendRoom = 
 // Prevents button taps from ever being relayed to a chat partner.
 const ACTION_KEYS = [
   ['btn_search', 'search'],
-  ['btn_stop_search', 'stop_search'],
   ['btn_anon_hub', 'anon_hub'],
   ['btn_games_hub', 'games_hub'],
   ['btn_friends', 'friends'],
   ['btn_profile', 'profile'],
   ['btn_coins', 'coins'],
-  ['btn_rewards', 'free_coins'],
   ['btn_home_more', 'home_more'],
   ['btn_admin', 'admin_panel'],
   ['btn_next', 'chat_next'],
   ['btn_end', 'chat_end'],
-  ['btn_room_end', 'chat_end'],
   ['btn_rk_fun', 'chat_fun'],
   ['btn_chat_partner', 'chat_card'],
   ['btn_chat_safety', 'chat_report_menu'],
   ['btn_chat_more', 'chat_more'],
 ];
 
+// Labels of earlier versions: Telegram keeps showing an old keyboard until the
+// bot sends a new one, so those buttons must keep working.
+const LEGACY_LABELS = {
+  search: ['🔍 شروع گفت‌وگو', '🔍 Find partner', '🔍 Поиск собеседника'],
+  stop_search: ['🛑 توقف جستجو', '🛑 Stop search', '🛑 Остановить поиск'],
+  anon_hub: ['💌 Anonymous msg'],
+  games_hub: ['🎮 Играть с друзьями'],
+  friends: ['👥 لیست دوستان', '👥 Friends list', '👥 Список друзей'],
+  profile: ['👤 Profile & settings', '👤 Профиль и настройки'],
+  coins: ['👛 کیف پول', '👛 Wallet', '👛 Кошелёк', '🎁 سکه رایگان', '🪙 Free coins', '🪙 Бесплатные монеты'],
+  chat_end: ['🚪 پایان گفتگو', '🚪 پایان اتاق بازی', '🚪 Leave the room', '🚪 Выйти из комнаты'],
+  chat_fun: ['🎲 بازی و سرگرمی', '🎲 Games & fun', '🎲 Игры и развлечения'],
+  chat_card: ['👤 مشخصات هم‌چت', '👤 Анкета собеседника'],
+  chat_report_menu: ['🛡 گزارش / بلاک', '🛡 Report / Block', '🛡 Жалоба / Блок'],
+};
+
 const LABEL_TO_ACTION = new Map();
+for (const [action, labels] of Object.entries(LEGACY_LABELS)) {
+  for (const label of labels) LABEL_TO_ACTION.set(label, action);
+}
 for (const [key, action] of ACTION_KEYS) {
-  for (const lang of ['fa', 'en', 'ru']) {
-    LABEL_TO_ACTION.set(tr(lang, key).trim(), action);
-  }
+  for (const lang of ['fa', 'en', 'ru']) LABEL_TO_ACTION.set(tr(lang, key).trim(), action);
 }
 
 export function actionForLabel(text) {

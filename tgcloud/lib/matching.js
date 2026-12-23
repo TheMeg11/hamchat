@@ -5,12 +5,11 @@ import { db } from 'sdk';
 import { eq, and, or, asc, gt, sql } from 'sdk/db';
 import { queueEntries, chats, chatParticipants, users, blocks, recentPairs, profileLikes } from '../schema.js';
 import { getSetting } from './config.js';
-import { ageGroupFor } from './dates.js';
 import { debitCoins, creditCoins } from './economy.js';
 import { isRegistered } from './users.js';
 import { tr, genderLabel } from './i18n.js';
-import { chatReplyKeyboard, matchCardKeyboard } from './keyboards.js';
-import { sendText } from './outbox.js';
+import { chatReplyKeyboard, matchCardKeyboard, inline, btn } from './keyboards.js';
+import { sendText, editText, deleteMsgSafe } from './outbox.js';
 import { escapeHtml, nowDate, addSeconds, newToken } from './text.js';
 import { recordAnalyticsEvent } from './analytics.js';
 
@@ -87,6 +86,12 @@ export async function enqueueSearch(user, genderFilter = 'everyone') {
   const timeout = Math.max(60, Number(matching?.searchTimeoutSec ?? 300));
   const existing = await getQueueEntry(user.id);
   if (existing && ['waiting', 'matching'].includes(existing.status) && (!existing.expiresAt || existing.expiresAt.getTime() > Date.now())) {
+    // Choosing another gender while waiting changes the running search.
+    if (existing.status === 'waiting' && existing.genderFilter !== filter) {
+      await db.update(queueEntries).set({ genderFilter: filter, updatedAt: now })
+        .where(and(eq(queueEntries.id, existing.id), eq(queueEntries.status, 'waiting'))).run();
+      existing.genderFilter = filter;
+    }
     return { ok: true, alreadyQueued: true, entry: existing };
   }
   if (!existing && await queueCount() >= Number(matching?.maxQueueSize ?? 1000)) {
@@ -96,7 +101,6 @@ export async function enqueueSearch(user, genderFilter = 'everyone') {
   const searchToken = newToken(8);
   const values = {
     userId: user.id,
-    ageGroup: ageGroupFor(user.age),
     gender: user.gender,
     genderFilter: filter,
     createdAt: now,
@@ -107,6 +111,7 @@ export async function enqueueSearch(user, genderFilter = 'everyone') {
     claimToken: null,
     chatId: null,
     notifiedAt: null,
+    statusMsgId: null,
   };
   let entry;
   if (existing) {
@@ -151,11 +156,10 @@ export async function dequeueSearch(userId) {
   return true;
 }
 
-export function formatPartnerCard(viewerLang, partner, { isFriendRoom = false } = {}) {
-  const title = isFriendRoom ? tr(viewerLang, 'private_room_opened') : tr(viewerLang, 'partner_found');
+export function formatPartnerCard(viewerLang, partner, { isFriendRoom = false, title = tr(viewerLang, isFriendRoom ? 'private_room_opened' : 'partner_found') } = {}) {
   const bioLine = partner.bio ? `\n📝 ${escapeHtml(partner.bio)}` : '';
   const cityLine = partner.city ? `\n📍 ${escapeHtml(partner.city)}` : '';
-  return `<b>${title}</b>\n\n👤 ${escapeHtml(partner.displayName)}\n🎂 ${partner.age} | ${genderLabel(partner.gender, viewerLang)}${cityLine}${bioLine}`;
+  return `<b>${title}</b>\n\n👤 ${escapeHtml(partner.displayName)}\n🎂 ${tr(viewerLang, 'years_old', { age: Number(partner.age) || 0 })} | ${genderLabel(partner.gender, viewerLang)}${cityLine}${bioLine}`;
 }
 
 async function chargeGenderFilterIfNeeded(userId, filter, chatId) {
@@ -208,8 +212,7 @@ async function releaseClaim(claim, { cancel = false } = {}) {
   )).run();
 }
 
-async function compatiblePair(a, b, { ageSep, cooldownCutoff, cooldownMin }) {
-  if (ageSep && a.ageGroup !== b.ageGroup) return false;
+async function compatiblePair(a, b, { cooldownCutoff, cooldownMin }) {
   if (a.genderFilter !== 'everyone' && a.genderFilter !== b.gender) return false;
   if (b.genderFilter !== 'everyone' && b.genderFilter !== a.gender) return false;
   if (await isBlockedPair(a.userId, b.userId)) return false;
@@ -336,16 +339,18 @@ async function deliverMatch(pair) {
 
   let resA = null;
   let resB = null;
+  const { wrapDisplayName } = await import('./commerce.js');
   try {
+    const [nameA, nameB] = await Promise.all([wrapDisplayName(uA.id, uA.displayName), wrapDisplayName(uB.id, uB.displayName)]);
     const [likeA, likeB] = await Promise.all([
       db.select({ id: profileLikes.id }).from(profileLikes).where(and(eq(profileLikes.likerId, uA.id), eq(profileLikes.likedId, uB.id))).get(),
       db.select({ id: profileLikes.id }).from(profileLikes).where(and(eq(profileLikes.likerId, uB.id), eq(profileLikes.likedId, uA.id))).get(),
     ]);
-    resA = await sendText(uA.tgId, formatPartnerCard(uA.language, uB), {
+    resA = await sendText(uA.tgId, formatPartnerCard(uA.language, { ...uB, displayName: nameB }), {
       parse_mode: 'HTML', reply_markup: matchCardKeyboard(uA.language, chat.id, { liked: Boolean(likeA) }),
     });
     await sendText(uA.tgId, tr(uA.language, 'chat_instructions'), { reply_markup: chatReplyKeyboard(uA.language) });
-    resB = await sendText(uB.tgId, formatPartnerCard(uB.language, uA), {
+    resB = await sendText(uB.tgId, formatPartnerCard(uB.language, { ...uA, displayName: nameA }), {
       parse_mode: 'HTML', reply_markup: matchCardKeyboard(uB.language, chat.id, { liked: Boolean(likeB) }),
     });
     await sendText(uB.tgId, tr(uB.language, 'chat_instructions'), { reply_markup: chatReplyKeyboard(uB.language) });
@@ -356,7 +361,10 @@ async function deliverMatch(pair) {
 
   await db.update(chats).set({ cardMsgA: resA?.message?.message_id ?? null, cardMsgB: resB?.message?.message_id ?? null })
     .where(eq(chats.id, chat.id)).run();
-  await db.update(queueEntries).set({ notifiedAt: nowDate() }).where(eq(queueEntries.chatId, chat.id)).run();
+  const matchedRows = await db.update(queueEntries).set({ notifiedAt: nowDate() }).where(eq(queueEntries.chatId, chat.id)).returning();
+  for (const row of matchedRows) {
+    if (row.statusMsgId) await deleteMsgSafe(row.userId === aId ? uA.tgId : uB.tgId, row.statusMsgId);
+  }
   return { ok: true, resA, resB, feeA, feeB };
 }
 
@@ -376,7 +384,6 @@ async function recoverFailedDelivery(pair, reason) {
 export async function runMatchCycle({ maxPairs = 6 } = {}) {
   const matching = await getSetting('matching');
   if (matching?.enabled === false) return { matched: 0 };
-  const ageSep = Boolean(matching?.ageGroupSeparation);
   const cooldownMin = Math.max(0, Number(matching?.repeatMatchCooldownMin ?? 30));
   const cooldownCutoff = addSeconds(nowDate(), -cooldownMin * 60);
   const nowSec = unix();
@@ -393,7 +400,7 @@ export async function runMatchCycle({ maxPairs = 6 } = {}) {
     for (let j = i + 1; j < entries.length; j++) {
       const b = entries[j];
       if (used.has(b.userId)) continue;
-      if (!await compatiblePair(a, b, { ageSep, cooldownCutoff, cooldownMin })) continue;
+      if (!await compatiblePair(a, b, { cooldownCutoff, cooldownMin })) continue;
       const [userA, userB] = await Promise.all([freshUser(a.userId), freshUser(b.userId)]);
       if (!eligible(userA) || !eligible(userB)) continue;
 
@@ -475,24 +482,19 @@ export async function runMatchCycle({ maxPairs = 6 } = {}) {
   return { matched: delivered, attempted: pairs.length };
 }
 
-export async function getSearchStatus(user) {
-  const entry = await getQueueEntry(user.id);
-  if (!entry) return { status: 'idle' };
-  if (!['waiting', 'matching'].includes(entry.status)) return { status: entry.status, entry };
+// Edits the waiting members' status message so the elapsed time stays true.
+export async function refreshSearchStatuses(render, limit = 40) {
   const nowSec = unix();
-  const elapsed = Math.max(0, nowSec - unix(entry.createdAt));
-  const remaining = entry.expiresAt ? Math.max(0, unix(entry.expiresAt) - nowSec) : 0;
-  const candidates = await db.select().from(queueEntries)
-    .where(and(eq(queueEntries.status, 'waiting'), sql`${queueEntries.userId} != ${user.id}`, sql`${queueEntries.expiresAt} > ${nowSec}`))
-    .limit(60).all();
-  let hasCandidates = false;
-  for (const candidate of candidates) {
-    if (await compatiblePair(entry, candidate, { ageSep: false, cooldownCutoff: new Date(0), cooldownMin: 0 })) {
-      hasCandidates = true;
-      break;
-    }
+  const rows = await db.select().from(queueEntries)
+    .where(and(eq(queueEntries.status, 'waiting'), sql`${queueEntries.statusMsgId} IS NOT NULL`, sql`${queueEntries.expiresAt} > ${nowSec}`))
+    .orderBy(asc(queueEntries.createdAt)).limit(limit).all();
+  for (const row of rows) {
+    const user = await freshUser(row.userId);
+    if (!user || user.botBlocked) continue;
+    const { text, extra } = render(user, row);
+    await editText(user.tgId, row.statusMsgId, text, extra).catch(() => {});
   }
-  return { status: 'waiting', entry, elapsedSeconds: elapsed, remainingSeconds: remaining, hasCandidates };
+  return rows.length;
 }
 
 export async function enforceSearchTimeouts() {
@@ -520,7 +522,11 @@ export async function enforceSearchTimeouts() {
     if (user && !user.botBlocked) {
       const abandoned = user.lastSeenAt && unix(user.lastSeenAt) < nowSec - maxSec;
       if (abandoned) await recordAnalyticsEvent('search_abandoned', { userId: user.id, at: now, value: waitingSeconds });
-      await sendText(user.tgId, tr(user.language, 'search_timeout')).catch(() => {});
+      await deleteMsgSafe(user.tgId, row.statusMsgId);
+      await sendText(user.tgId, tr(user.language, 'search_timeout'), { reply_markup: inline([
+        [btn(tr(user.language, 'btn_notify_me'), 'alert:on')],
+        [btn(tr(user.language, 'btn_browse'), 'br:start'), btn(tr(user.language, 'btn_search_again'), 'search')],
+      ]) }).catch(() => {});
     }
   }
   return expired.length + staleClaims.length;

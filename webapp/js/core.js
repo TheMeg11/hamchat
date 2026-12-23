@@ -177,7 +177,7 @@ export const newOpId = () => Array.from(crypto.getRandomValues(new Uint8Array(12
 // --------------------------------------------------------------- labels ----
 export const ROLES = { owner: 'مالک', senior_admin: 'مدیر ارشد', moderator: 'ناظر', support: 'پشتیبان' };
 export const REASONS = {
-  harassment: 'توهین و آزار', sexual: 'محتوای نامناسب / +۱۸', spam: 'اسپم / تبلیغات', contact: 'درخواست پی‌وی / تماس', bad_name: 'نام نامناسب', other: 'سایر موارد',
+  harassment: 'توهین و آزار', sexual: 'محتوای جنسی یا نامناسب', spam: 'اسپم / تبلیغات', contact: 'درخواست پی‌وی / تماس', bad_name: 'نام نامناسب', other: 'سایر موارد',
   profanity: 'فحاشی', url: 'لینک', phone: 'شماره تلفن', email: 'ایمیل', handle: 'آیدی تلگرام', instagram: 'آیدی اینستاگرام',
 };
 export const reasonText = (key) => REASONS[key] ?? key ?? '—';
@@ -200,7 +200,7 @@ export const TX_TYPES = {
   gender_filter_cost: 'فیلتر جنسیت', gender_filter_refund: 'برگشت فیلتر جنسیت', reconnect_cost: 'اتصال مجدد', reconnect_refund: 'برگشت اتصال مجدد',
   shop_purchase: 'خرید از فروشگاه', shop_refund: 'برگشت خرید', star_purchase: 'خرید با Stars', star_refund_reversal: 'برگشت خرید Stars', referral_convert: 'تبدیل درآمد دعوت',
   game_entry: 'ورودی بازی', gift_coins_received: 'هدیه دریافتی', gift_visual: 'هدیه تصویری', superadmin_free_coins: 'سکه رایگان مدیر', superadmin_free_gift: 'هدیه رایگان مدیر', commission: 'پورسانت دعوت', reversal: 'برگشت پورسانت', convert: 'تبدیل به سکه',
-  withdraw: 'برداشت', withdraw_refund: 'برگشت برداشت',
+  daily_question: 'سؤال روز', withdraw: 'برداشت', withdraw_refund: 'برگشت برداشت',
 };
 export const txText = (key) => TX_TYPES[key] ?? key;
 export const MEDIA = {

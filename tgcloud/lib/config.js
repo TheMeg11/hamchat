@@ -7,7 +7,7 @@ import { eq } from 'sdk/db';
 import { appSettings, mediaTypes, rolePermissions, dictionaryWords, allowlistPhrases, storePackages } from '../schema.js';
 import { DEFAULT_DICTIONARY, DEFAULT_ALLOWLIST } from './profanity.js';
 
-export const BOT_SETUP_VERSION = '4.0.0';
+export const BOT_SETUP_VERSION = '5.0.0';
 export const SCHEMA_VERSION = '4.0.0';
 export const BACKUP_FORMAT_VERSION = '1';
 export const BACKUP_ENCRYPTION_KV_KEY = 'config:backup_encryption_key';
@@ -26,6 +26,8 @@ export const DEFAULT_SETTINGS = {
     nameChangeCost: 10,
     ageChangeCost: 10,
     birthdayReward: 10,
+    freeProfileMessages: 10,
+    dailyQuestionReward: 3,
     referralCommissionPercent: 20,
     referralMinWithdrawToman: 100000,
     updatedBy: 'system',
@@ -46,7 +48,6 @@ export const DEFAULT_SETTINGS = {
     idleTimeoutSec: 900,
     repeatMatchCooldownMin: 30,
     genderFilterEnabled: true,
-    ageGroupSeparation: false,
   },
   moderation: {
     blockUrls: true,
@@ -213,7 +214,7 @@ function assertNonNegativeInt(value, label, { min = 0, max = Number.MAX_SAFE_INT
 export function validateSettingsSection(key, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('INVALID_CONFIG_SECTION');
   if (key === 'economy') {
-    for (const field of ['initialReward', 'messageCost', 'dailyBonus', 'genderFilterMatchCost', 'referralRewardPerParty', 'nameChangeCost', 'ageChangeCost', 'birthdayReward', 'referralMinWithdrawToman']) {
+    for (const field of ['initialReward', 'messageCost', 'dailyBonus', 'genderFilterMatchCost', 'referralRewardPerParty', 'nameChangeCost', 'ageChangeCost', 'birthdayReward', 'freeProfileMessages', 'dailyQuestionReward', 'referralMinWithdrawToman']) {
       assertNonNegativeInt(value[field], `economy.${field}`);
     }
     assertNonNegativeInt(value.referralCommissionPercent, 'economy.referralCommissionPercent', { max: 100 });

@@ -1,0 +1,266 @@
+// «چت رندوم»: one tap looks for somebody online and, at the same time, shows
+// profiles that can be liked or messaged without being online.
+import { db } from 'sdk';
+import { eq } from 'sdk/db';
+import { queueEntries, users } from '../schema.js';
+import { getSetting } from './config.js';
+import {
+  clearLiveInvites, countNewLikes, freeProfileMessagesLeft, getVisibleProfile, hasLiveInvite, haveTalked, likeProfile,
+  markViewed, mayNotifyLike, nextLiker, nextProfile, saveLiveInvite, takeOnlineAlerts,
+} from './discover.js';
+import { areFriends } from './friends.js';
+import { reasonMessage, tr } from './i18n.js';
+import { btn, chatReplyKeyboard, inline, matchCardKeyboard, urlBtn } from './keyboards.js';
+import { getLinkSuffix, shareUrl, startLink } from './links.js';
+import {
+  createChatAtomic, dequeueSearch, enqueueSearch, formatPartnerCard, getActiveChat, getQueueEntry, isBlockedPair,
+  refreshSearchStatuses, runMatchCycle,
+} from './matching.js';
+import { deleteMsgSafe, sendText } from './outbox.js';
+import { sendProfile } from './profile.js';
+import { REPORT_REASONS } from './reportFlow.js';
+import { escapeHtml } from './text.js';
+import { setState } from './users.js';
+
+const FILTERS = ['everyone', 'female', 'male'];
+const safeFilter = (value) => (FILTERS.includes(value) ? value : 'everyone');
+
+export async function tellInChat(user, chat) {
+  await sendText(user.tgId, tr(user.language, 'in_chat_already'), {
+    reply_markup: chatReplyKeyboard(user.language, { isFriendRoom: chat.kind === 'friend' }),
+  });
+}
+
+// ---- live search status ----
+function renderSearchStatus(user, entry, cost) {
+  const lang = user.language;
+  const started = Math.floor(entry.createdAt.getTime() / 1000);
+  const minutes = Math.floor((Date.now() / 1000 - started) / 60);
+  const fallback = minutes < 1 ? tr(lang, 'elapsed_now') : tr(lang, 'elapsed_minutes', { minutes });
+  // Telegram shows <tg-time> as a running "x minutes ago"; older apps show the
+  // text inside, which the minute task keeps up to date.
+  const text = tr(lang, 'search_status', {
+    started: `<tg-time unix="${started}" format="r">${fallback}</tg-time>`,
+    filter: tr(lang, `filter_${safeFilter(entry.genderFilter)}`),
+  });
+  const choices = [
+    entry.genderFilter !== 'female' && btn(tr(lang, 'btn_only_female', { cost }), 'search_f:female'),
+    entry.genderFilter !== 'male' && btn(tr(lang, 'btn_only_male', { cost }), 'search_f:male'),
+    entry.genderFilter !== 'everyone' && btn(tr(lang, 'btn_everyone_free'), 'search_f:everyone'),
+  ].filter(Boolean);
+  return { text, extra: { parse_mode: 'HTML', reply_markup: inline([choices, [btn(tr(lang, 'btn_stop_search'), 'stop_search')]]) } };
+}
+
+async function filterCost() {
+  const [econ, app] = await Promise.all([getSetting('economy'), getSetting('app')]);
+  return app?.enableGenderFilter === false ? 0 : Math.max(0, Number(econ?.genderFilterMatchCost ?? 5));
+}
+
+async function sendSearchStatus(user) {
+  const entry = await getQueueEntry(user.id);
+  if (entry?.status !== 'waiting') return;
+  await deleteMsgSafe(user.tgId, entry.statusMsgId);
+  const { text, extra } = renderSearchStatus(user, entry, await filterCost());
+  // The search must start even if this Telegram version rejects the time tag.
+  const sent = await sendText(user.tgId, text, extra)
+    .catch(() => sendText(user.tgId, text.replace(/<\/?tg-time[^>]*>/g, ''), extra));
+  await db.update(queueEntries).set({ statusMsgId: sent?.message?.message_id ?? null }).where(eq(queueEntries.id, entry.id)).run();
+}
+
+export async function refreshAllSearchStatuses() {
+  const cost = await filterCost();
+  return await refreshSearchStatuses((user, entry) => renderSearchStatus(user, entry, cost));
+}
+
+export async function startRandomChat(user, { filter = 'everyone', browse = true } = {}) {
+  const active = await getActiveChat(user.id);
+  if (active) return await tellInChat(user, active);
+  await introduceBrowsing(user);
+  const result = await enqueueSearch(user, safeFilter(filter));
+  if (!result.ok) {
+    await sendText(user.tgId, reasonMessage(user.language, result.reason), result.reason === 'INSUFFICIENT_COINS'
+      ? { reply_markup: inline([[btn(tr(user.language, 'btn_get_coins'), 'wallet')]]) } : {});
+    if (browse && result.reason !== 'INSUFFICIENT_COINS') await showNextProfile(user);
+    return;
+  }
+  await sendSearchStatus(user);
+  await runMatchCycle({ maxPairs: 2 }).catch((error) => console.warn('match cycle failed:', error?.message));
+  if (await getActiveChat(user.id)) return;
+  if (!result.alreadyQueued) {
+    for (const waiting of await takeOnlineAlerts(user)) {
+      await sendText(waiting.tgId, tr(waiting.language, 'notify_fired'), {
+        reply_markup: inline([[btn(tr(waiting.language, 'btn_search'), 'search', { style: 'success' })]]),
+      }).catch(() => {});
+    }
+  }
+  if (browse) await showNextProfile(user);
+}
+
+export async function stopRandomChat(user) {
+  const entry = await getQueueEntry(user.id);
+  const stopped = await dequeueSearch(user.id);
+  if (entry?.statusMsgId) await deleteMsgSafe(user.tgId, entry.statusMsgId);
+  return stopped;
+}
+
+// ---- browsing ----
+// Members from before this feature are listed only after being told about it.
+async function introduceBrowsing(user) {
+  if (user.discoverStatus) return;
+  user.discoverStatus = 'on';
+  await db.update(users).set({ discoverStatus: 'on' }).where(eq(users.id, user.id)).run();
+  await sendText(user.tgId, tr(user.language, 'browse_notice'), {
+    reply_markup: inline([[btn(tr(user.language, 'set_visible', { state: tr(user.language, 'on') }), 'set:visible')]]),
+  });
+}
+
+// `mode` is b (browsing), l (people who liked me) or v (a single profile).
+function profileKeyboard(user, target, mode) {
+  const lang = user.language;
+  const id = target.id;
+  const rows = [
+    [
+      btn(tr(lang, 'btn_like'), `br:like:${id}:${mode}`),
+      btn(tr(lang, 'btn_message'), `br:msg:${id}`),
+      ...(mode === 'v' ? [] : [btn(tr(lang, 'btn_next_profile'), `br:next:${id}:${mode}`)]),
+    ],
+  ];
+  const last = [btn(tr(lang, 'btn_report'), `br:rep:${id}:${mode}`)];
+  if (mode === 'b') last.unshift(btn(tr(lang, 'btn_browse_filter', { filter: tr(lang, `filter_${safeFilter(user.browseFilter)}`) }), 'br:filter'));
+  return inline([...rows, last]);
+}
+
+export async function showProfileOf(user, target, mode = 'v') {
+  await sendProfile(user, target, { reply_markup: profileKeyboard(user, target, mode) });
+}
+
+export async function showNextProfile(user, mode = 'b') {
+  const target = mode === 'l' ? await nextLiker(user) : await nextProfile(user);
+  if (target) return await showProfileOf(user, target, mode);
+  const lang = user.language;
+  if (mode === 'l') {
+    return await sendText(user.tgId, tr(lang, 'likes_empty'), { reply_markup: inline([[btn(tr(lang, 'btn_keep_browsing'), 'br:start')]]) });
+  }
+  const suffix = await getLinkSuffix(user);
+  const link = suffix ? await startLink(`c${suffix}`) : null;
+  await sendText(user.tgId, tr(lang, 'browse_empty'), { reply_markup: inline([
+    [link ? urlBtn(tr(lang, 'btn_share_link'), shareUrl(link, tr(lang, 'share_anon_text'))) : btn(tr(lang, 'btn_my_link'), 'anon_hub')],
+    lang === 'fa' ? [btn(tr(lang, 'btn_question'), 'dq:show')] : [],
+    [btn(tr(lang, 'btn_invite'), 'invite'), btn(tr(lang, 'btn_notify_me'), 'alert:on')],
+    [btn(tr(lang, 'btn_restart_browse'), 'br:again'), btn(tr(lang, 'btn_browse_filter', { filter: tr(lang, `filter_${safeFilter(user.browseFilter)}`) }), 'br:filter')],
+  ]) });
+}
+
+export async function startBrowsing(user) {
+  await introduceBrowsing(user);
+  await showNextProfile(user);
+}
+
+// everyone -> girls -> boys -> everyone
+export async function cycleBrowseFilter(user) {
+  user.browseFilter = FILTERS[(FILTERS.indexOf(safeFilter(user.browseFilter)) + 1) % FILTERS.length];
+  await db.update(users).set({ browseFilter: user.browseFilter }).where(eq(users.id, user.id)).run();
+  await showNextProfile(user);
+}
+
+export async function notifyLike(target) {
+  if (target.botBlocked || !(await mayNotifyLike(target.id))) return;
+  const count = await countNewLikes(target);
+  await sendText(target.tgId, tr(target.language, 'like_received'), count > 0
+    ? { reply_markup: inline([[btn(tr(target.language, 'btn_see_who'), 'likes:show')]]) } : {}).catch(() => {});
+}
+
+export async function likeFromCard(user, targetId, mode) {
+  const target = await getVisibleProfile(user, targetId);
+  if (!target) await sendText(user.tgId, tr(user.language, 'profile_gone'));
+  else {
+    const { created, mutual } = await likeProfile(user, target);
+    if (mutual && created) {
+      for (const [me, other] of [[user, target], [target, user]]) {
+        await sendText(me.tgId, tr(me.language, 'mutual_like', { name: escapeHtml(other.displayName) }), {
+          parse_mode: 'HTML',
+          reply_markup: inline([
+            [btn(tr(me.language, 'btn_live_chat'), `live:${other.id}`, { style: 'success' }), btn(tr(me.language, 'btn_message'), `frdm:${other.id}`)],
+            ...(me === user ? [[btn(tr(me.language, 'btn_keep_browsing'), mode === 'l' ? 'likes:show' : 'br:start')]] : []),
+          ]),
+        }).catch(() => {});
+      }
+      return;
+    }
+    if (created) await notifyLike(target);
+  }
+  if (mode === 'v') await sendText(user.tgId, tr(user.language, 'liked_toast'));
+  else await showNextProfile(user, mode);
+}
+
+export async function skipFromCard(user, targetId, mode) {
+  if (await getVisibleProfile(user, targetId)) await markViewed(user.id, targetId, 'skip');
+  await showNextProfile(user, mode);
+}
+
+export async function askProfileMessage(user, targetId) {
+  const target = await getVisibleProfile(user, targetId);
+  if (!target) return await sendText(user.tgId, tr(user.language, 'profile_gone'));
+  const [left, econ] = await Promise.all([freeProfileMessagesLeft(user.id), getSetting('economy')]);
+  await setState(user.id, { step: 'prof_msg', targetUserId: target.id });
+  await sendText(user.tgId, tr(user.language, 'ask_profile_message', {
+    name: escapeHtml(target.displayName),
+    quota: left > 0 ? tr(user.language, 'quota_free', { left }) : tr(user.language, 'quota_paid', { cost: Number(econ?.messageCost ?? 1) }),
+  }), { parse_mode: 'HTML', reply_markup: inline([[btn(tr(user.language, 'btn_cancel_plain'), 'cancel')]]) });
+}
+
+export async function askProfileReport(user, targetId, mode) {
+  const lang = user.language;
+  const rows = REPORT_REASONS.filter((r) => r.key !== 'contact').map((r) => [btn(r[lang] ?? r.fa, `br:r:${Number(targetId)}:${r.key}:${mode}`)]);
+  rows.push([btn(tr(lang, 'btn_block'), `br:block:${Number(targetId)}:${mode}`), btn(tr(lang, 'btn_cancel_plain'), 'rp:cancel')]);
+  await sendText(user.tgId, tr(lang, 'report_why'), { reply_markup: inline(rows) });
+}
+
+// ---- live chat between two members who know each other ----
+async function openLiveChat(a, b) {
+  await Promise.all([stopRandomChat(a), stopRandomChat(b)]);
+  const created = await createChatAtomic(a.id, b.id, { kind: 'friend', meta: { live: true } });
+  if (!created.ok) return created;
+  await clearLiveInvites(a.id, b.id);
+  for (const [me, other] of [[a, b], [b, a]]) {
+    // A half-written step must not swallow the first chat message.
+    if (me.state?.step && !String(me.state.step).startsWith('adm_')) await setState(me.id, null);
+    const title = tr(me.language, 'live_opened', { name: escapeHtml(other.displayName) });
+    await sendText(me.tgId, formatPartnerCard(me.language, other, { title }), {
+      parse_mode: 'HTML', reply_markup: matchCardKeyboard(me.language, created.chat.id, { isFriendRoom: true }),
+    });
+    await sendText(me.tgId, tr(me.language, 'live_free'), { reply_markup: chatReplyKeyboard(me.language, { isFriendRoom: true }) });
+  }
+  return created;
+}
+
+async function livePartner(user, targetId) {
+  const target = await db.select().from(users).where(eq(users.id, Number(targetId))).get();
+  if (!target || target.id === user.id || target.status !== 'active' || target.botBlocked) return { reason: 'RECIPIENT_UNAVAILABLE' };
+  if (await isBlockedPair(user.id, target.id)) return { reason: 'BLOCKED' };
+  if (await getActiveChat(user.id) || await getActiveChat(target.id)) return { reason: 'ALREADY_IN_CHAT' };
+  return { target };
+}
+
+export async function inviteLiveChat(user, targetId) {
+  const { target, reason } = await livePartner(user, targetId);
+  if (!target) return await sendText(user.tgId, reasonMessage(user.language, reason));
+  // Only friends, or members who exchanged messages, may ring each other.
+  if (!(await areFriends(user.id, target.id)) && !(await haveTalked(user.id, target.id))) return await sendText(user.tgId, reasonMessage(user.language, 'RECIPIENT_UNAVAILABLE'));
+  if (await hasLiveInvite(target.id, user.id)) return await acceptLiveChat(user, target.id);
+  if (!(await hasLiveInvite(user.id, target.id))) {
+    await saveLiveInvite(user.id, target.id);
+    await sendText(target.tgId, tr(target.language, 'chat_invite_received', { name: user.displayName }), {
+      reply_markup: inline([[btn(tr(target.language, 'btn_accept_chat'), `live_ok:${user.id}`)]]),
+    });
+  }
+  await sendText(user.tgId, tr(user.language, 'chat_invite_sent', { name: target.displayName }));
+}
+
+export async function acceptLiveChat(user, inviterId) {
+  if (!(await hasLiveInvite(Number(inviterId), user.id))) return await sendText(user.tgId, reasonMessage(user.language, 'INVITE_EXPIRED'));
+  const { target, reason } = await livePartner(user, inviterId);
+  const result = target ? await openLiveChat(target, user) : { ok: false, reason };
+  if (!result.ok) await sendText(user.tgId, reasonMessage(user.language, result.reason));
+}
+

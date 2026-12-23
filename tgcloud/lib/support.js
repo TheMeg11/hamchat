@@ -9,7 +9,7 @@ import { allowAction } from './rateGate.js';
 import { sendText } from './outbox.js';
 import { btn, inline } from './keyboards.js';
 import { tr } from './i18n.js';
-import { nowDate } from './text.js';
+import { escapeHtml, nowDate } from './text.js';
 
 export const SUPPORT_KINDS = new Set(['general', 'payment']);
 
@@ -26,8 +26,8 @@ export async function showSupportMenu(user, kind = 'general') {
     [btn(tr(user.language, 'support_create'), createData)],
     [btn(tr(user.language, payment ? 'support_general' : 'support_payment'), otherData)],
   ];
-  if (open) rows.push([btn(tr(user.language, 'support_open_ticket', { id: open.id, status: open.status }), `support:status:${open.id}`)]);
-  await sendText(user.tgId, tr(user.language, key), { reply_markup: inline(rows) });
+  if (open) rows.push([btn(tr(user.language, 'support_open_ticket', { id: String(open.id) }), `support:status:${open.id}`)]);
+  await sendText(user.tgId, tr(user.language, key), { parse_mode: 'HTML', reply_markup: inline(rows) });
 }
 
 function cleanSupportText(value, fallback) {
@@ -40,6 +40,9 @@ function cleanSupportText(value, fallback) {
   return text;
 }
 
+const KIND_FA = { general: 'عمومی', payment: 'پرداخت' };
+const STATUS_FA = { open: 'باز', answered: 'پاسخ داده شد', closed: 'بسته' };
+
 async function notifySupportAdmins(ticket) {
   const owners = await getOwnerIds();
   const admins = await db.select({ tgId: botAdmins.tgId }).from(botAdmins)
@@ -47,8 +50,8 @@ async function notifySupportAdmins(ticket) {
   const recipients = [...new Set([...owners, ...admins.map((a) => Number(a.tgId))].filter((id) => Number.isSafeInteger(id) && id > 0))].slice(0, 10);
   for (const tgId of recipients) {
     if (!(await hasPermission(tgId, 'support.view'))) continue;
-    await sendText(tgId, `🆘 Support ticket #${ticket.id} (${ticket.kind})\nUser internal ID: ${ticket.userId}\nStatus: ${ticket.status}`, {
-      reply_markup: inline([[btn(`Open ticket #${ticket.id}`, `adm:ticket:${ticket.id}`)]]),
+    await sendText(tgId, `🆘 درخواست پشتیبانی تازه: ${ticket.id}\nموضوع: ${KIND_FA[ticket.kind] ?? ticket.kind}\nکاربر: ${ticket.userId}`, {
+      reply_markup: inline([[btn('دیدن و پاسخ دادن', `adm:ticket:${ticket.id}`)]]),
     }).catch(() => {});
   }
 }
@@ -95,8 +98,8 @@ export async function beginSupportTicket(user, kind = 'general') {
   const state = { step: 'support_compose', supportKind: kind, startedAt: Math.floor(Date.now() / 1000) };
   await db.update(users).set({ state }).where(eq(users.id, user.id)).run();
   user.state = state;
-  await sendText(user.tgId, tr(user.language, 'support_compose_prompt', { kind: tr(user.language, kind === 'payment' ? 'support_payment' : 'support_general') }), {
-    reply_markup: inline([[btn(tr(user.language, 'btn_cancel'), 'reg_cancel')]]),
+  await sendText(user.tgId, tr(user.language, 'support_compose_prompt'), {
+    reply_markup: inline([[btn(tr(user.language, 'btn_cancel_plain'), 'cancel')]]),
   });
   return { ok: true, composing: true };
 }
@@ -142,7 +145,7 @@ export async function resolveSupportTicket(ticketId, adminTgId, resolution, next
   }).run();
   const user = await db.select().from(users).where(eq(users.id, ticket.userId)).get();
   if (user && !user.botBlocked) {
-    await sendText(user.tgId, tr(user.language, 'support_resolution_sent', { id: ticket.id, status: nextStatus, resolution: cleanResolution })).catch(() => {});
+    await sendText(user.tgId, tr(user.language, 'support_resolution_sent', { id: String(ticket.id), resolution: escapeHtml(cleanResolution) }), { parse_mode: 'HTML' }).catch(() => {});
   }
   await logAudit(adminTgId, await getAdminRole(adminTgId), 'support.resolved', 'support_ticket', String(ticket.id), { status: nextStatus });
   return { ok: true, ticket: updated };
@@ -156,12 +159,12 @@ export async function showSupportTicketAdmin(adminUser, ticketId) {
     db.select().from(users).where(eq(users.id, ticket.userId)).get(),
     listSupportMessages(ticket.id),
   ]);
-  const transcript = messages.map((message) => `${message.senderRole === 'admin' ? 'Admin' : 'User'}: ${message.body}`).join('\n\n');
+  const transcript = messages.map((message) => `${message.senderRole === 'admin' ? 'مدیر' : 'کاربر'}: ${message.body}`).join('\n\n');
   await sendText(adminUser.tgId,
-    `🆘 Ticket #${ticket.id} · ${ticket.kind} · ${ticket.status}\nUser internal ID: ${ticket.userId} · TG ID: ${owner?.tgId ?? 'unknown'}\n\n${transcript || 'No messages'}`,
+    `🆘 درخواست ${ticket.id} · ${KIND_FA[ticket.kind] ?? ticket.kind} · ${STATUS_FA[ticket.status] ?? ticket.status}\nکاربر: ${owner?.displayName ?? '—'} (${ticket.userId}) · شناسه تلگرام: ${owner?.tgId ?? '—'}\n\n${transcript.slice(-3500) || 'پیامی ندارد'}`,
     { reply_markup: inline([
-      [btn('Answer', `adm:ticket:resolve:${ticket.id}:answered`), btn('Close', `adm:ticket:resolve:${ticket.id}:closed`)],
-      [btn('Back', 'adm:home')],
+      [btn('✍️ پاسخ', `adm:ticket:resolve:${ticket.id}:answered`), btn('بستن', `adm:ticket:resolve:${ticket.id}:closed`)],
+      [btn('بازگشت', 'adm:home')],
     ]) },
   );
   return { ok: true, ticket };
@@ -174,7 +177,7 @@ export async function beginSupportResolution(adminUser, ticketId, nextStatus) {
   if (!ticket) return { ok: false, reason: 'NOT_FOUND' };
   const state = { step: 'adm_support_resolution', ticketId: ticket.id, nextStatus };
   await db.update(users).set({ state }).where(eq(users.id, adminUser.id)).run();
-  await sendText(adminUser.tgId, `Write the resolution for ticket #${ticket.id}. It will be sent to the user and stored in the ticket.`);
+  await sendText(adminUser.tgId, `جواب درخواست ${ticket.id} رو بنویس. برای کاربر فرستاده می‌شه.`);
   return { ok: true };
 }
 
@@ -183,7 +186,7 @@ export async function handleSupportAdminText(adminUser, msg) {
   if (state?.step !== 'adm_support_resolution') return false;
   const result = await resolveSupportTicket(state.ticketId, adminUser.tgId, msg.text ?? '', state.nextStatus);
   await db.update(users).set({ state: null }).where(eq(users.id, adminUser.id)).run();
-  await sendText(adminUser.tgId, result.ok ? `✅ Ticket #${state.ticketId} updated.` : `⚠️ ${result.reason}`);
+  await sendText(adminUser.tgId, result.ok ? `✅ جواب درخواست ${state.ticketId} ثبت شد.` : `⚠️ ثبت نشد (${result.reason})`);
   return true;
 }
 

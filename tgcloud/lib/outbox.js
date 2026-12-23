@@ -4,10 +4,10 @@
 // - Normal sends check the sdk/cache rate gate first; on 429 or throttle they
 //   persist into outbound_messages for tasks/drainOutbox.js to deliver safely.
 // - On 403 (bot blocked / deactivated), users.bot_blocked is marked true automatically.
-import { api, db, BotApiError } from 'sdk';
+import { api, db, tasks, BotApiError } from 'sdk';
 import { eq } from 'sdk/db';
 import { outboundMessages, users } from '../schema.js';
-import { allowImmediateSend, setChatCooldown } from './rateGate.js';
+import { allowAction, allowImmediateSend, setChatCooldown } from './rateGate.js';
 import { addSeconds, nowDate } from './text.js';
 
 export async function markUserBlocked(tgId) {
@@ -34,6 +34,16 @@ export async function enqueueOutbound(chatId, method, params, { priority = 5, de
   }).run();
 }
 
+// A member is waiting for this message, so do not leave it to the next cron
+// minute. One wake-up per second is enough for everything queued meanwhile.
+async function drainSoon(delay) {
+  try {
+    if (await allowAction('drain', 'outbox', 1, 1)) await tasks.enqueue('drainOutbox', {}, { delay: Math.min(60, delay + 1) });
+  } catch (error) {
+    console.warn('drainOutbox wake-up skipped:', error?.message);
+  }
+}
+
 export async function callApiSafe(method, params, { chatId = null, bulk = false, priority = 5, queueOnThrottle = true } = {}) {
   const targetChat = chatId ?? params?.chat_id;
   if (targetChat && queueOnThrottle) {
@@ -44,6 +54,7 @@ export async function callApiSafe(method, params, { chatId = null, bulk = false,
         delaySec: gate.retryAfter || 1,
         lastError: gate.reason,
       });
+      if (!bulk) await drainSoon(gate.retryAfter || 1);
       return { queued: true, message: null };
     }
   }
@@ -65,6 +76,7 @@ export async function callApiSafe(method, params, { chatId = null, bulk = false,
             delaySec: retry,
             lastError: `429 retry_after=${retry}`,
           });
+          if (!bulk) await drainSoon(retry);
           return { queued: true, message: null, retryAfter: retry };
         }
       }
@@ -97,9 +109,8 @@ export async function editText(chatId, messageId, text, extra = {}) {
     return await api.editMessageText(params);
   } catch (e) {
     if (e instanceof BotApiError || typeof e?.code === 'number') {
-      if (e.code === 400 && /message is not modified|message to edit not found|message can't be edited/i.test(e.description ?? '')) {
-        return null;
-      }
+      if (e.code === 400 && /message is not modified/i.test(e.description ?? '')) return { message_id: Number(messageId) };
+      if (e.code === 400 && /message to edit not found|message can't be edited|no text in the message/i.test(e.description ?? '')) return null;
       if (e.code === 403) {
         await markUserBlocked(chatId);
         return null;

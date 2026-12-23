@@ -3,6 +3,7 @@
 import { db } from 'sdk';
 import { eq, and, or, sql } from 'sdk/db';
 import {
+  socialGames,
   chats,
   chatParticipants,
   chatMessages,
@@ -198,9 +199,9 @@ export async function relayChatMessage(sender, msg) {
           applyFeePolicy: false, // v2.22: message_cost is NEVER waived for superadmin!
         });
         if (!debit.ok) {
-          await sendText(sender.tgId, sender.language === 'en'
-            ? '💸 Not enough coins to send a message! Top up in Wallet.'
-            : '💸 سکه‌هات تموم شده! از «کیف پول» یا «سکه رایگان» شارژ کن.');
+          await sendText(sender.tgId, tr(sender.language, 'low_coins_chat'), {
+            reply_markup: inline([[btn(tr(sender.language, 'btn_get_coins'), 'wallet')]]),
+          });
           return { ok: false, reason: 'INSUFFICIENT_COINS' };
         }
         charged = debit.charged;
@@ -326,6 +327,9 @@ export async function endChat(chatId, actorUserId = null, reason = 'ended') {
   const chat = claimed[0];
   await db.update(chatParticipants).set({ status: 'ended', endedAt: chat.endedAt ?? endedAt })
     .where(and(eq(chatParticipants.chatId, chat.id), eq(chatParticipants.status, 'active'))).run();
+  // Otherwise a late move would still reach somebody who left or blocked.
+  await db.update(socialGames).set({ status: 'cancelled', updatedAt: endedAt })
+    .where(and(eq(socialGames.chatId, chat.id), eq(socialGames.status, 'active'))).run();
 
   // Record recent pair for anti-repeat cooldown (only anonymous chats)
   if (chat.kind === 'anon') {
@@ -355,21 +359,17 @@ export async function endChat(chatId, actorUserId = null, reason = 'ended') {
     db.select().from(users).where(eq(users.id, chat.userBId)).get(),
   ]);
 
+  const cost = chat.kind === 'anon' ? await (await import('./reconnect.js')).reconnectCoinCost() : 0;
   for (const u of [uA, uB]) {
     if (!u || u.botBlocked) continue;
-    const isActor = actorUserId && Number(actorUserId) === u.id;
-    const msg = chat.kind === 'friend'
-      ? (u.language === 'en' ? '🚪 Game room closed.' : '🚪 اتاق بازی بسته شد.')
-      : (isActor
-        ? (u.language === 'en' ? '🚪 You ended the chat.' : '🚪 چت رو پایان دادی.')
-        : (u.language === 'en' ? '🚪 Your partner ended the chat.' : '🚪 همچتت گفتگو رو پایان داد.'));
-    const extraBtns = chat.kind === 'anon'
-      ? inline([[btn(u.language === 'en' ? '🔄 Request reconnect' : '🔄 درخواست اتصال مجدد', `m:recon:${chat.id}`), btn(u.language === 'en' ? '🔍 New partner' : '🔍 همچت جدید', 'search')]])
-      : undefined;
-    await sendText(u.tgId, msg, { reply_markup: homeReplyKeyboard(u.language) });
-    if (extraBtns) {
-      await sendText(u.tgId, u.language === 'en' ? 'What next?' : 'می‌خوای چیکار کنی؟', { reply_markup: extraBtns });
-    }
+    const key = reason === 'idle_timeout' ? 'chat_ended_idle'
+      : Number(actorUserId) === u.id ? 'chat_ended_you' : 'chat_ended_partner';
+    await sendText(u.tgId, tr(u.language, key), { reply_markup: homeReplyKeyboard(u.language) });
+    // The one who pressed "next" is already being connected to somebody else.
+    if (reason === 'next' && Number(actorUserId) === u.id) continue;
+    const rows = [[btn(tr(u.language, 'btn_search'), 'search', { style: 'success' })]];
+    if (chat.kind === 'anon' && reason !== 'blocked') rows.push([btn(tr(u.language, 'btn_reconnect', { cost }), `m:recon:${chat.id}`)]);
+    await sendText(u.tgId, tr(u.language, 'what_next'), { reply_markup: inline(rows) });
   }
   return chat;
 }

@@ -64,12 +64,18 @@ export const users = table('users', {
   registrationCompletedAt: integer('registration_completed_at', { mode: 'timestamp' }),
   anonLinkCode: text('anon_link_code'),                     // unique via uq_users_anon_link_code (ALTER TABLE safe)
   lastInviteAt: integer('last_invite_at', { mode: 'timestamp' }),
-  pendingFriendInvite: text('pending_friend_invite'),
+  pendingFriendInvite: text('pending_friend_invite'),       // deep link (c/f/g…) opened before registration finished
   botBlocked: boolean('bot_blocked').notNull().default(false),
   reminderStage: integer('reminder_stage').notNull().default(0),
   lastReminderAt: integer('last_reminder_at', { mode: 'timestamp' }),
   anonNotify: boolean('anon_notify').notNull().default(true),
   showGiftCoins: boolean('show_gift_coins').notNull().default(false),
+  linkMode: text('link_mode'),                              // null = not chosen yet | username | code (permanent)
+  discoverStatus: text('discover_status'),                  // null = not told yet, never listed | on | off
+  browseFilter: text('browse_filter').notNull().default('everyone'), // everyone | male | female
+  onlineAlertAt: integer('online_alert_at', { mode: 'timestamp' }),  // one-shot "tell me when somebody searches"
+  remindersOff: boolean('reminders_off').notNull().default(false),
+  mediaHidden: boolean('media_hidden').notNull().default(false),     // hidden by reports until reviewed
 }, (t) => ({
   publicIdUq: uniqueIndex('uq_users_public_id').on(t.publicId),
   referralCodeUq: uniqueIndex('uq_users_referral_code').on(t.referralCode),
@@ -78,13 +84,14 @@ export const users = table('users', {
   usernameIdx: index('ix_users_username').on(sql`lower(${t.username})`),
   referredByIdx: index('ix_users_referred_by').on(t.referredById),
   registeredIdx: index('ix_users_registered_at').on(t.registeredAt),
+  discoverIdx: index('ix_users_discover').on(t.discoverStatus, t.gender, t.lastSeenAt),
 }));
 
 // ------------------------------------------------------------ matchmaking ----
 export const queueEntries = table('queue_entries', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   userId: integer('user_id').notNull().unique(),
-  ageGroup: text('age_group').notNull().default('18-60'),   // 13-17 | 18-60
+  ageGroup: text('age_group').notNull().default('18-60'),   // legacy: the bot is 18+ only
   gender: text('gender'),                                   // male | female
   genderFilter: text('gender_filter').notNull().default('everyone'), // everyone | male | female
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
@@ -97,6 +104,7 @@ export const queueEntries = table('queue_entries', {
   claimToken: text('claim_token'),
   chatId: integer('chat_id'),
   notifiedAt: integer('notified_at', { mode: 'timestamp' }),
+  statusMsgId: integer('status_msg_id'),                    // live "searching" message edited every minute
 }, (t) => ({
   createdIdx: index('ix_queue_created').on(t.createdAt),
   statusExpiryIdx: index('ix_queue_status_expiry').on(t.status, t.expiresAt),
@@ -219,6 +227,45 @@ export const profileLikes = table('profile_likes', {
 }, (t) => ({
   pairUq: uniqueIndex('uq_profile_likes_pair').on(t.likerId, t.likedId),
   likedIdx: index('ix_profile_likes_liked').on(t.likedId),
+}));
+
+// Up to five photos, videos or GIFs per profile. One row per file, so albums
+// (separate, concurrent updates) can never overwrite each other.
+export const profileMedia = table('profile_media', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  kind: text('kind').notNull(),                             // photo | video | animation
+  fileId: text('file_id').notNull(),
+  fileUniqueId: text('file_unique_id').notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userFileUq: uniqueIndex('uq_profile_media_file').on(t.userId, t.fileUniqueId),
+}));
+
+// What a member already answered while browsing profiles.
+export const profileViews = table('profile_views', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  viewerId: integer('viewer_id').notNull(),
+  targetId: integer('target_id').notNull(),
+  action: text('action').notNull(),                         // skip | like | message | report
+  hiddenUntil: integer('hidden_until', { mode: 'timestamp' }).notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  pairUq: uniqueIndex('uq_profile_views_pair').on(t.viewerId, t.targetId),
+}));
+
+// ------------------------------------------------------- daily question ----
+export const dailyAnswers = table('daily_answers', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  day: text('day').notNull(),                               // YYYY-MM-DD (Tehran)
+  questionId: integer('question_id').notNull(),
+  userId: integer('user_id').notNull(),
+  body: text('body').notNull(),
+  reports: integer('reports').notNull().default(0),
+  hidden: boolean('hidden').notNull().default(false),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  dayUserUq: uniqueIndex('uq_daily_answers_day_user').on(t.day, t.userId),
 }));
 
 // -------------------------------------------------- reports / moderation ---
@@ -509,6 +556,7 @@ export const anonMessages = table('anon_messages', {
   ownerId: integer('owner_id').notNull(),
   senderId: integer('sender_id').notNull(),
   direction: text('direction').notNull().default('to_owner'), // to_owner | reply
+  kind: text('kind').notNull().default('anon'),             // anon | profile | profile_reply | friend
   msgType: text('msg_type').notNull().default('text'),
   textContent: text('text_content'),
   mediaFileId: text('media_file_id'),

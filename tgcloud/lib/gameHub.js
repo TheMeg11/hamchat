@@ -2,9 +2,10 @@
 // Friend rooms are FREE (no message cost), never feed matching history or referral rewards.
 import { db } from 'sdk';
 import { eq, and } from 'sdk/db';
-import { gameInvites, chats, users } from '../schema.js';
+import { gameInvites, users } from '../schema.js';
 import { isBlockedPair, formatPartnerCard, getActiveChat, createChatAtomic } from './matching.js';
 import { sendText } from './outbox.js';
+import { tr } from './i18n.js';
 import { chatReplyKeyboard, matchCardKeyboard } from './keyboards.js';
 import { startTttGame, startCompatGame, sendPromptGame } from './socialGames.js';
 import { addSeconds, newToken, nowDate } from './text.js';
@@ -70,7 +71,7 @@ export async function acceptGameInvite(joiner, token) {
       parse_mode: 'HTML',
       reply_markup: matchCardKeyboard(creator.language, chat.id, { isFriendRoom: true }),
     });
-    await sendText(creator.tgId, '🎮 اتاق بازی خصوصی باز شد — پیام‌ها و بازی‌ها رایگان‌اند!', {
+    await sendText(creator.tgId, tr(creator.language, 'room_opened'), {
       reply_markup: chatReplyKeyboard(creator.language, { isFriendRoom: true }),
     });
   }
@@ -78,7 +79,7 @@ export async function acceptGameInvite(joiner, token) {
     parse_mode: 'HTML',
     reply_markup: matchCardKeyboard(joiner.language, chat.id, { isFriendRoom: true }),
   });
-  await sendText(joiner.tgId, '🎮 اتاق بازی خصوصی باز شد — پیام‌ها و بازی‌ها رایگان‌اند!', {
+  await sendText(joiner.tgId, tr(joiner.language, 'room_opened'), {
     reply_markup: chatReplyKeyboard(joiner.language, { isFriendRoom: true }),
   });
 
@@ -87,7 +88,7 @@ export async function acceptGameInvite(joiner, token) {
   } else if (inv.gameKind === 'compat') {
     await startCompatGame(chat, inv.creatorId, joiner.id);
   } else {
-    await sendPromptGame(chat, inv.gameKind, joiner.language);
+    await sendPromptGame(chat, inv.gameKind);
   }
 
   return { ok: true, chat, invite: inv };

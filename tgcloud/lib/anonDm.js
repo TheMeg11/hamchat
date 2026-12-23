@@ -1,78 +1,99 @@
-// Anonymous-message hub (/msg, deep links /start a<code>), text + media,
-// moderation, coin charging with auto-refund on failure, and reply/report/block.
+// Messages between two members outside a live chat: anonymous ones (c… links),
+// messages from a visible profile, and free messages between friends. The
+// recipient may be offline. Moderation, charging and refunds live here.
 import { db } from 'sdk';
-import { eq, and } from 'sdk/db';
+import { eq, and, desc } from 'sdk/db';
 import { anonThreads, anonMessages, users } from '../schema.js';
 import { getSetting, getMediaRules, getModerationDictionary } from './config.js';
 import { debitCoins, creditCoins } from './economy.js';
 import { moderateText } from './moderation.js';
 import { isBlockedPair } from './matching.js';
 import { extractMedia } from './chat.js';
-import { sendText, sendMedia } from './outbox.js';
+import { freeProfileMessagesLeft } from './discover.js';
+import { callApiSafe, sendText, sendMedia } from './outbox.js';
 import { inline, btn } from './keyboards.js';
+import { tr } from './i18n.js';
+import { allowAction } from './rateGate.js';
 import { escapeHtml, nowDate } from './text.js';
 
-export async function deliverAnonMessage(sender, recipient, msg, { charge = true, isReply = false, replyThreadId = null } = {}) {
-  if (!recipient || recipient.status !== 'active' || recipient.botBlocked) {
-    return { ok: false, reason: 'RECIPIENT_UNAVAILABLE' };
-  }
-  if (sender.id === recipient.id) {
-    return { ok: false, reason: 'SELF' };
-  }
-  if (!isReply && recipient.anonNotify === false) {
-    return { ok: false, reason: 'ANON_DISABLED' };
-  }
-  if (await isBlockedPair(sender.id, recipient.id)) {
-    return { ok: false, reason: 'BLOCKED' };
-  }
+// kind of the message being answered -> kind of the answer
+const REPLY_KIND = { anon: 'anon', profile: 'profile_reply', profile_reply: 'profile_reply', friend: 'friend' };
+
+async function findThread(ownerId, senderId) {
+  const pair = and(eq(anonThreads.ownerId, ownerId), eq(anonThreads.senderId, senderId));
+  const existing = await db.select().from(anonThreads).where(pair).get();
+  if (existing) return existing;
+  const [created] = await db.insert(anonThreads).values({ ownerId, senderId, createdAt: nowDate() }).onConflictDoNothing().returning();
+  return created ?? await db.select().from(anonThreads).where(pair).get();
+}
+
+// Loads a message only for the member who received it.
+export async function getReceivedMessage(user, messageId) {
+  const message = await db.select().from(anonMessages).where(eq(anonMessages.id, Number(messageId))).get();
+  if (!message || message.senderId === user.id) return null;
+  const thread = await db.select().from(anonThreads).where(eq(anonThreads.id, message.threadId)).get();
+  return thread && (thread.ownerId === user.id || thread.senderId === user.id) ? message : null;
+}
+
+function headerFor(lang, kind, isReply, senderName) {
+  const name = escapeHtml(senderName);
+  if (kind === 'profile') return tr(lang, 'profile_message_from', { name });
+  if (kind === 'profile_reply') return tr(lang, 'profile_reply_from', { name });
+  if (kind === 'friend') return tr(lang, 'friend_message_from', { name });
+  return tr(lang, isReply ? 'anon_reply_new' : 'anon_new');
+}
+
+function keyboardFor(lang, kind, message) {
+  const reply = btn(tr(lang, 'btn_reply'), `anon_reply:${message.id}`);
+  const safety = [btn(tr(lang, 'btn_report'), `anon_report:${message.id}`), btn(tr(lang, 'btn_block'), `anon_block:${message.id}`)];
+  if (kind === 'anon') return inline([[reply], safety]);
+  const live = btn(tr(lang, 'btn_live_chat'), `live:${message.senderId}`);
+  if (kind === 'friend') return inline([[reply, live]]);
+  return inline([[reply, live], [btn(tr(lang, 'btn_view_profile'), `br:view:${message.senderId}`)], safety]);
+}
+
+export async function deliverAnonMessage(sender, recipient, msg, { charge = true, replyTo = null, kind: requestedKind = 'anon' } = {}) {
+  const isReply = Boolean(replyTo);
+  const kind = isReply ? REPLY_KIND[replyTo.kind] ?? 'anon' : requestedKind;
+  if (!recipient || recipient.status !== 'active' || recipient.botBlocked) return { ok: false, reason: 'RECIPIENT_UNAVAILABLE' };
+  if (sender.id === recipient.id) return { ok: false, reason: 'SELF' };
+  if (!isReply && kind === 'anon' && recipient.anonNotify === false) return { ok: false, reason: 'ANON_DISABLED' };
+  if (!isReply && kind === 'profile' && recipient.discoverStatus !== 'on') return { ok: false, reason: 'RECIPIENT_UNAVAILABLE' };
+  if (await isBlockedPair(sender.id, recipient.id)) return { ok: false, reason: 'BLOCKED' };
+  if (!(await allowAction('dm', sender.id, 20, 60))) return { ok: false, reason: 'RATE' };
 
   const media = extractMedia(msg);
   const textContent = msg.text ?? msg.caption ?? '';
-
-  const mediaRules = await getMediaRules();
-  const rule = mediaRules[media.msgType];
+  const rule = (await getMediaRules())[media.msgType];
   if (rule && !rule.enabled) return { ok: false, reason: 'MEDIA_DISABLED' };
   if (media.fileSize && rule && media.fileSize > rule.maxBytes) return { ok: false, reason: 'MEDIA_TOO_BIG' };
-
   if (textContent) {
-    const modCfg = await getSetting('moderation');
     const dict = await getModerationDictionary();
-    const res = moderateText(textContent, modCfg, dict.words, dict.allow);
+    const res = moderateText(textContent, await getSetting('moderation'), dict.words, dict.allow);
     if (!res.ok) return { ok: false, reason: res.reason };
   }
 
-  let charged = 0;
-  let ref = null;
-  if (charge) {
-    const econ = await getSetting('economy');
-    const cost = Math.max(0, Number(econ?.messageCost ?? 1));
-    if (cost > 0) {
-      ref = `anondm:${sender.id}:${recipient.id}:${msg.message_id ?? Date.now()}`;
-      const debit = await debitCoins(sender.id, cost, 'anon_dm', { reference: ref, applyFeePolicy: false });
-      if (!debit.ok) return { ok: false, reason: 'INSUFFICIENT_COINS' };
-      charged = debit.charged;
-    }
+  const thread = isReply
+    ? await db.select().from(anonThreads).where(eq(anonThreads.id, Number(replyTo.threadId))).get()
+    : await findThread(recipient.id, sender.id);
+  if (!thread) return { ok: false, reason: 'RECIPIENT_UNAVAILABLE' };
+  if (kind === 'profile') {
+    // One opening message per person; more only after they have answered.
+    const last = await db.select().from(anonMessages).where(eq(anonMessages.threadId, thread.id)).orderBy(desc(anonMessages.id)).get();
+    if (last?.kind === 'profile' && last.senderId === sender.id) return { ok: false, reason: 'WAIT_REPLY' };
   }
 
-  let thread;
-  if (replyThreadId) {
-    thread = await db.select().from(anonThreads).where(eq(anonThreads.id, Number(replyThreadId))).get();
-  }
-  if (!thread) {
-    const ownerId = isReply ? sender.id : recipient.id;
-    const sndId = isReply ? recipient.id : sender.id;
-    thread = await db.select().from(anonThreads)
-      .where(and(eq(anonThreads.ownerId, ownerId), eq(anonThreads.senderId, sndId))).get();
-    if (!thread) {
-      [thread] = await db.insert(anonThreads)
-        .values({ ownerId, senderId: sndId, createdAt: nowDate() })
-        .onConflictDoNothing()
-        .returning();
-      if (!thread) {
-        thread = await db.select().from(anonThreads)
-          .where(and(eq(anonThreads.ownerId, ownerId), eq(anonThreads.senderId, sndId))).get();
-      }
-    }
+  // Free: friends, answers to a profile message, and the daily allowance.
+  const free = !charge || kind === 'friend' || kind === 'profile_reply'
+    || (kind === 'profile' && await freeProfileMessagesLeft(sender.id) > 0);
+  const econ = free ? null : await getSetting('economy');
+  const cost = free ? 0 : Math.max(0, Number(econ?.messageCost ?? 1));
+  let charged = 0;
+  const ref = `anondm:${sender.id}:${recipient.id}:${msg.message_id ?? Date.now()}`;
+  if (cost > 0) {
+    const debit = await debitCoins(sender.id, cost, 'anon_dm', { reference: ref, applyFeePolicy: false });
+    if (!debit.ok) return { ok: false, reason: 'INSUFFICIENT_COINS' };
+    charged = debit.charged;
   }
 
   const [saved] = await db.insert(anonMessages).values({
@@ -80,79 +101,55 @@ export async function deliverAnonMessage(sender, recipient, msg, { charge = true
     ownerId: thread.ownerId,
     senderId: sender.id,
     direction: isReply ? 'reply' : 'to_owner',
+    kind,
     msgType: media.msgType,
     textContent: textContent || null,
     mediaFileId: media.fileId,
   }).returning();
 
-  const header = isReply
-    ? (recipient.language === 'en' ? '💌 Reply to your anonymous message:' : '💌 پاسخ به پیام ناشناس تو:')
-    : (recipient.language === 'en' ? '💌 New anonymous message:' : '💌 پیام ناشناس جدید داری:');
-
-  const kb = isReply
-    ? inline([[btn(recipient.language === 'en' ? '↩️ Reply again' : '↩️ پاسخ دوباره', `anon_send:${sender.id}`)]])
-    : inline([
-      [btn(recipient.language === 'en' ? '↩️ Reply' : '↩️ پاسخ', `anon_reply:${saved.id}`)],
-      [
-        btn(recipient.language === 'en' ? '🚩 Report' : '🚩 گزارش', `anon_report:${saved.id}`),
-        btn(recipient.language === 'en' ? '🚫 Block' : '🚫 بلاک', `anon_block:${saved.id}`),
-      ],
-    ]);
+  const lang = recipient.language;
+  const header = `<b>${headerFor(lang, kind, isReply, sender.displayName)}</b>`;
+  const extra = { parse_mode: 'HTML', reply_markup: keyboardFor(lang, kind, saved) };
+  const undo = async () => {
+    // An undelivered message must neither cost coins nor use up the allowance.
+    await db.delete(anonMessages).where(eq(anonMessages.id, saved.id)).run();
+    if (charged > 0) await creditCoins(sender.id, charged, 'anon_dm_refund', { reference: `refund:${ref}` });
+  };
 
   let delivered;
   try {
     if (media.msgType === 'text') {
-      delivered = await sendText(recipient.tgId, `<b>${header}</b>\n\n${escapeHtml(textContent)}`, {
-        parse_mode: 'HTML',
-        reply_markup: kb,
-      });
-    } else if (media.msgType === 'location' || media.msgType === 'contact') {
-      const { callApiSafe } = await import('./outbox.js');
-      await sendText(recipient.tgId, `<b>${header}</b>`, { parse_mode: 'HTML', reply_markup: kb });
-      if (media.msgType === 'location') {
-        delivered = await callApiSafe('sendLocation', {
-          chat_id: recipient.tgId,
-          latitude: media.location.latitude,
-          longitude: media.location.longitude,
-        }, { chatId: recipient.tgId });
+      delivered = await sendText(recipient.tgId, `${header}\n\n${escapeHtml(textContent)}`, extra);
+    } else if (['location', 'contact', 'sticker', 'video_note'].includes(media.msgType)) {
+      // These cannot carry a caption, so the sender line goes first.
+      delivered = await sendText(recipient.tgId, header, extra);
+      const to = { chat_id: recipient.tgId };
+      if (delivered?.blocked) { /* handled below */ } else if (media.msgType === 'location') {
+        await callApiSafe('sendLocation', { ...to, latitude: media.location.latitude, longitude: media.location.longitude }, { chatId: recipient.tgId });
+      } else if (media.msgType === 'contact') {
+        await callApiSafe('sendContact', { ...to, phone_number: media.contact.phone_number, first_name: media.contact.first_name }, { chatId: recipient.tgId });
       } else {
-        delivered = await callApiSafe('sendContact', {
-          chat_id: recipient.tgId,
-          phone_number: media.contact.phone_number,
-          first_name: media.contact.first_name,
-        }, { chatId: recipient.tgId });
+        await sendMedia(recipient.tgId, media.msgType, media.fileId);
       }
     } else {
-      const caption = textContent ? `${header}\n\n${textContent}` : header;
       delivered = await sendMedia(recipient.tgId, media.msgType, media.fileId, {
-        caption,
-        reply_markup: kb,
+        ...extra, caption: textContent ? `${header}\n\n${escapeHtml(textContent)}` : header,
       });
     }
-  } catch (e) {
-    if (charged > 0 && ref) {
-      await creditCoins(sender.id, charged, 'anon_dm_refund', { reference: `refund:${ref}` });
-    }
-    throw e;
+  } catch (error) {
+    await undo();
+    throw error;
   }
-
   if (delivered?.blocked) {
-    if (charged > 0 && ref) {
-      await creditCoins(sender.id, charged, 'anon_dm_refund', { reference: `refund:${ref}` });
-    }
+    await undo();
     return { ok: false, reason: 'RECIPIENT_BLOCKED' };
   }
-
   if (delivered?.message?.message_id) {
-    await db.update(anonMessages)
-      .set({ ownerMsgId: delivered.message.message_id })
-      .where(eq(anonMessages.id, saved.id))
-      .run();
+    await db.update(anonMessages).set({ ownerMsgId: delivered.message.message_id }).where(eq(anonMessages.id, saved.id)).run();
   }
-
-  return { ok: true, message: saved, charged };
+  return { ok: true, message: saved, charged, kind };
 }
 
-export async function getAnonOwnerByCode(code) {
-  return await db.select().from(users).where(eq(users.anonLinkCode, String(code))).get();
+export async function getMessageSender(message) {
+  return await db.select().from(users).where(eq(users.id, message.senderId)).get();
 }
