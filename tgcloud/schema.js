@@ -555,7 +555,7 @@ export const withdrawalRequests = table('withdrawal_requests', {
   destType: text('dest_type').notNull(),                    // card | iban
   destMasked: text('dest_masked').notNull(),
   destFull: text('dest_full').notNull(),                    // masked in list endpoints; full revealed on audited admin request
-  status: text('status').notNull().default('pending'),      // pending | paid | rejected
+  status: text('status').notNull().default('pending'),      // preparing | pending | paid | rejected
   trackingCode: text('tracking_code'),
   adminNote: text('admin_note'),
   handledById: integer('handled_by_id'),

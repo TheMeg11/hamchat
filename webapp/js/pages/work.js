@@ -183,7 +183,7 @@ definePage('payments', {
       { key: 'review', options: [['all', 'همه'], ['review', 'نیازمند بررسی دستی']], when: (st) => st.segment === 'refunds' },
     ],
     fetch: (q) => callEndpoint('getPayments', { tab: q.segment, page: q.page, q: q.q, status: q.segment === 'refunds' ? q.review : q.status }),
-    row: (p, i) => cell({ avatar: avatar(p.userId, p.userName), title: `${num(p.amount)} Stars`, sub: `${p.userName || `کاربر #${p.userId}`} · ${ago(p.refundRequestedAt ?? p.createdAt)}`, badge: needsReview(p) ? ['بررسی دستی', 'bad'] : p.refundId ? REFUND_STATUS[p.refundStatus] : PAYMENT_STATUS[p.status], act: 'payment', data: { i } }),
+    row: (p, i) => cell({ avatar: avatar(p.userId, p.userName), title: `${num(p.amount)} Stars`, sub: `${p.userName || `کاربر #${p.userId}`} · ${ago(p.refundRequestedAt ?? p.createdAt)}`, badge: needsReview(p) ? ['بررسی دستی', 'bad'] : p.refundId ? REFUND_STATUS[p.refundStatus] : p.status === 'succeeded' && p.deliveryStatus === 'failed' ? ['تحویل نشده', 'bad'] : PAYMENT_STATUS[p.status], act: 'payment', data: { i } }),
     blank: () => empty('star', 'پرداختی پیدا نشد'),
     actions: { payment: ({ i }) => paymentSheet(view.items[Number(i)], view.data.canRefund) },
   }),
@@ -289,7 +289,7 @@ definePage('spam', {
   render: (view) => listPage(view, {
     search: 'نام کاربر',
     fetch: (q) => callEndpoint('getModeration', { tab: 'spam', page: q.page, q: q.q }),
-    row: (x, i) => cell({ avatar: avatar(x.userId, x.userName), title: x.userName || `کاربر #${x.userId}`, sub: `${SPAM_RULES[x.rule] ?? x.rule} · ${num(x.score)} امتیاز · ${ago(x.createdAt)}`, badge: SPAM_LEVELS[x.level], act: 'spam', data: { i }, chevron: false }),
+    row: (x, i) => cell({ avatar: avatar(x.userId, x.userName), title: x.userName || `کاربر #${x.userId}`, sub: `${SPAM_RULES[x.rule] ?? x.rule} · ${num(x.score)} امتیاز · ${ago(x.createdAt)}`, badge: SPAM_LEVELS[x.level], act: 'spam', data: { i }, lines: 2, chevron: false }),
     blank: () => empty('checkCircle', 'مورد مشکوکی نیست'),
     actions: { spam: ({ i }) => {
       const x = view.items[Number(i)];

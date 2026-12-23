@@ -1,9 +1,9 @@
 // Spam guard, profile review, and recovery of older or cut-off money rows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apiCalls, db, kv, resetDb } from './mocks/sdk.js';
+import { apiCalls, cache, db, kv, resetDb } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { abuseStates, auditLogs, chatMessages, giftEvents, memberProfiles, memberGrants, outboundMessages, payments, profileMedia, refWalletTxns, shopQuotes, users, violationLogs, withdrawalRequests } from '../tgcloud/schema.js';
+import { abuseStates, appSettings, auditLogs, bans, chatMessages, giftEvents, memberProfiles, memberGrants, outboundMessages, payments, profileMedia, refWalletTxns, shopQuotes, users, withdrawalRequests } from '../tgcloud/schema.js';
 import { OWNER_IDS_KV_KEY, getSetting, seedDefaults, setSetting } from '../tgcloud/lib/config.js';
 import { addPoints, checkMessage, restriction } from '../tgcloud/lib/abuse.js';
 import { publicView } from '../tgcloud/lib/profile.js';
@@ -61,6 +61,29 @@ test('steps: reminder, slower, pause, list for administrators; never a ban; poin
   await db.update(abuseStates).set({ restrictedUntil: old, updatedAt: new Date(Date.now() - 24 * 3600_000) }).run();
   assert.equal(await restriction(user, { sending: true }), null);
   assert.equal(await addPoints(user, 'contact'), 0);
+});
+
+test('swearing never leads to a permanent ban by the bot, whatever an earlier version saved', async () => {
+  await db.insert(appSettings).values({ key: 'moderation', value: { profanityEscalationHours: [24, 0] } })
+    .onConflictDoUpdate({ target: appSettings.key, set: { value: { profanityEscalationHours: [24, 0] } } }).run();
+  await cache.delete('setting:moderation');
+  const user = await (await newMember(811, 'Sara')).row();
+  await db.update(users).set({ profanityCount: 9 }).where(eq(users.id, user.id)).run();
+  const mate = await (await newMember(812, 'Mina')).row();
+  await createChatAtomic(user.id, mate.id);
+  await relayChatMessage(await db.select().from(users).where(eq(users.id, user.id)).get(), { message_id: 1, text: 'کونی' });
+  const ban = await db.select().from(bans).get();
+  assert.ok(ban.expiresAt.getTime() - Date.now() < 25 * 3600_000);
+  await assert.rejects(() => updateSettings({ section: 'moderation', value: { profanityEscalationHours: [24, 0] } }, OWNER));
+});
+
+test('messages to new people have a limit per hour; the known partner has none', async () => {
+  const user = await (await newMember(813, 'Sara')).row();
+  await setSetting('antispam', { ...await getSetting('antispam'), strangersPerHour: 2 });
+  const results = [];
+  for (let i = 0; i < 3; i++) results.push(await checkMessage(user, `سلام ${i}`, { strangerId: 9000 + i }));
+  assert.deepEqual(results, [null, null, 'RATE']);
+  assert.equal(await checkMessage(user, 'سلام', {}), null);
 });
 
 test('two offences at the same moment both count; administrators are left out', async () => {
@@ -131,6 +154,8 @@ test('a withdrawal is never lost between the balance and the request', async () 
     await assert.rejects(() => requestWithdrawal(user.id, '6037991234567893')).finally(() => { db.insert = insert; });
     await db.update(withdrawalRequests).set({ createdAt: old }).run();
     await finishWithdrawals();
+    assert.equal((await db.select().from(withdrawalRequests).get()).status, 'preparing'); // one look is not enough
+    await finishWithdrawals();
   };
   await fund(1);
   await crashAt(refWalletTxns); // the balance was lowered, nothing else written
@@ -139,6 +164,7 @@ test('a withdrawal is never lost between the balance and the request', async () 
   assert.equal((await db.select().from(refWalletTxns).where(eq(refWalletTxns.reference, `wd:${req.id}`)).get()).amountToman, -200_000);
   await fund(2);
   await db.insert(withdrawalRequests).values({ userId: user.id, amountToman: 200_000, destType: 'card', destMasked: 'x', destFull: 'x', status: 'preparing', createdAt: old }).run();
+  await finishWithdrawals();
   await finishWithdrawals(); // crashed before the balance was lowered
   assert.equal(await db.$count(withdrawalRequests), 0);
   assert.equal((await db.select().from(users).where(eq(users.id, user.id)).get()).refBalance, 200_000);

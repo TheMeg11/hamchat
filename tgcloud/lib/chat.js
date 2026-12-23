@@ -59,14 +59,12 @@ async function applyViolation(user, chatId, reason, matched, snippet) {
   if (!isProfanity) await addPoints(user, 'contact');
 
   if (isProfanity && updated) {
-    const modCfg = await getSetting('moderation');
-    const ladder = Array.isArray(modCfg?.profanityEscalationHours) ? modCfg.profanityEscalationHours : [24, 168, 720, 0];
+    const { profanityEscalationHours: ladder } = await getSetting('moderation');
     const count = updated.profanityCount;
     // Imported here because sanctions.js itself needs endChat from this file.
     const { applyBan, sanctionBlock } = await import('./sanctions.js');
     if (count >= 3 && !(await sanctionBlock(user, null))) {
-      const idx = Math.min(ladder.length - 1, count - 3);
-      const hours = Number(ladder[idx] ?? 24);
+      const hours = ladder[Math.min(ladder.length - 1, count - 3)];
       return { reason: 'auto_profanity', ...await applyBan(user, { hours, reason: 'auto_profanity' }) };
     }
   }

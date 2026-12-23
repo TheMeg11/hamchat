@@ -166,6 +166,7 @@ function control(field, value) {
   const common = raw(`id="${id}" name="${esc(field.name)}"${field.required ? ' required' : ''}${field.dir ? ` dir="${field.dir}"` : ''}${field.max ? ` maxlength="${field.max}"` : ''}`);
   if (field.type === 'textarea') return html`<textarea ${common} rows="${field.rows ?? 4}" placeholder="${field.placeholder ?? ''}">${v}</textarea>`;
   if (field.type === 'select') return html`<select ${common}>${field.options.map(([key, label]) => html`<option value="${key}" ${String(key) === String(v) ? raw('selected') : ''}>${label}</option>`)}</select>`;
+  if (field.type === 'date') return html`<input ${common} type="date" value="${v}">`;
   if (field.type === 'datetime') return html`<input ${common} type="datetime-local" value="${v}">`;
   if (field.type === 'number') return html`<input ${common} type="text" inputmode="${field.signed ? 'text' : 'numeric'}" dir="ltr" value="${v}" placeholder="${field.placeholder ?? ''}">`;
   return html`<input ${common} type="text" value="${v}" placeholder="${field.placeholder ?? ''}">`;

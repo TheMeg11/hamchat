@@ -10,7 +10,7 @@ import { deliverAnonMessage } from '../anonDm.js';
 import { relayChatMessage } from '../chat.js';
 import { handleChatAction } from '../chatScreens.js';
 import { EMOJI_SETS } from '../commerce.js';
-import { getSetting, getModerationDictionary } from '../config.js';
+import { closedForRestore, getSetting, getModerationDictionary } from '../config.js';
 import { ANSWER_MAX, saveAnswer } from '../dailyQuestion.js';
 import { markViewed, nextProfile } from '../discover.js';
 import { settleStarPayment } from '../economy.js';
@@ -31,10 +31,11 @@ import {
   askAnonMessage, giveDailyBonus, mediaRows, openDeepLink, sellCoins, showAnonHub, showAnswers, showCoins,
   showDailyQuestion, showFriends, showGamesHub, showHelp, showHomeMenu, showInvite, showMore, showProfile, showSettings,
 } from '../screens.js';
+import { collectBackupFile } from '../restore.js';
 import { ensureBotSetup } from '../setup.js';
 import { enterPromo } from '../storeScreens.js';
 import { createSupportTicket, showSupportMenu } from '../support.js';
-import { ensureUser, getActiveBan, isRegistered, nextRegistrationStep, resolveUser, setState, stateStartedAt } from '../users.js';
+import { ensureUser, getActiveBan, isRegistered, languageOf, nextRegistrationStep, resolveUser, setState, stateStartedAt } from '../users.js';
 import { normalizeBio } from '../validators.js';
 import { parseIntStrict } from '../text.js';
 
@@ -201,7 +202,14 @@ async function submitSupport(user, text) {
 
 export async function routeMessage(msg) {
   if (!msg?.from || msg.from.is_bot || msg.chat?.type !== 'private') return;
+  if (await closedForRestore()) return await sendText(msg.from.id, tr(languageOf(msg.from), 'maintenance'));
   await ensureBotSetup();
+
+  // The owner sends the files of a backup back for a restore.
+  if (msg.document) {
+    const files = await collectBackupFile(msg.from.id, msg.document);
+    if (files) return await sendText(msg.from.id, `✅ فایل پشتیبان دریافت شد (${files} فایل).\nبعد از فرستادن همهٔ فایل‌ها، در پنل «پشتیبان‌گیری» و بعد «بازگردانی» را باز کنید.`);
+  }
 
   // Completed Telegram Stars payments come first and are idempotent.
   if (msg.successful_payment) {

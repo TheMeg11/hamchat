@@ -12,7 +12,7 @@ import {
   EMOJI_SETS, createEmojiSetOrder, getOwnedEmojiSets,
 } from '../commerce.js';
 import { getAdminRole } from '../adminCore.js';
-import { getSetting } from '../config.js';
+import { closedForRestore, getSetting } from '../config.js';
 import { reportAnswer } from '../dailyQuestion.js';
 import { blockMember, getVisibleProfile, reportProfile, requestOnlineAlert } from '../discover.js';
 import { answerFriendRequest, areFriends, removeMutualFriend, requestFriend } from '../friends.js';
@@ -36,11 +36,11 @@ import {
   showAnonHub, showAnswers, showBuyCoins, showCoins, showDailyQuestion, showFriends, showGamesHub, showHelp, showHomeMenu, showInvite,
   showMediaManager, showPartnerChoice, showProfile, showSettings, toggleSetting,
 } from '../screens.js';
-import { answerCompatQuestion, playTttMove, sendPromptGame, startCompatGame, startTttGame } from '../socialGames.js';
+import { answerCompatQuestion, answerWyr, playTttMove, sendPromptGame, startCompatGame, startTttGame, startWyrGame } from '../socialGames.js';
 import { gift, shop, theme } from '../storeScreens.js';
 import { beginSupportTicket, listSupportTickets, showSupportMenu } from '../support.js';
 import { escapeHtml, nowDate, truncate } from '../text.js';
-import { ensureUser, getActiveBan, isRegistered, nextRegistrationStep, setState } from '../users.js';
+import { ensureUser, getActiveBan, isRegistered, languageOf, nextRegistrationStep, setState } from '../users.js';
 
 const say = (user, key, vars, extra) => sendText(user.tgId, tr(user.language, key, vars), { parse_mode: 'HTML', ...extra });
 const buttons = (rows) => ({ reply_markup: inline(rows) });
@@ -273,6 +273,7 @@ async function inGame(user, [kind, chatId]) {
   if (!chat || chat.status !== 'active') return;
   if (kind === 'ttt') await startTttGame(chat, user.id, partnerIdOf(chat, user.id));
   else if (kind === 'compat') await startCompatGame(chat, user.id, partnerIdOf(chat, user.id));
+  else if (kind === 'wyr') await startWyrGame(chat, user.id, partnerIdOf(chat, user.id));
   else await sendPromptGame(chat, kind);
 }
 
@@ -324,6 +325,12 @@ const members = {
   async ttt(user, [game, version, cell]) {
     const result = await playTttMove(user, Number(game), Number(version), Number(cell));
     if (!result.ok) await say(user, { NOT_YOUR_TURN: 'not_your_turn', GAME_OVER: 'game_over' }[result.reason] ?? 'bad_move');
+  },
+  async wyr(user, [game, side], data, messageId) {
+    const result = await answerWyr(user, Number(game), side);
+    if (!result.ok) return await say(user, result.reason === 'ALREADY_ANSWERED' ? 'answers_saved' : 'game_over');
+    const text = tr(user.language, result.finished ? 'wyr_chosen' : 'wyr_waiting', { choice: result.choice });
+    if (!messageId || !(await editText(user.tgId, messageId, text))) await sendText(user.tgId, text);
   },
   async cmp(user, [game, index, option], data, messageId) {
     const result = await answerCompatQuestion(user, Number(game), Number(index), Number(option));
@@ -435,6 +442,7 @@ const own = (table, name) => (Object.hasOwn(table, name) ? table[name] : null);
 
 export async function routeCallback(cq) {
   if (!cq?.from || cq.from.is_bot) return;
+  if (await closedForRestore()) return await ackCallback(cq.id, tr(languageOf(cq.from), 'maintenance'), true);
   const data = String(cq.data ?? '');
   const { user } = await ensureUser(cq.from);
   if (!user || user.status === 'deleted') return await ackCallback(cq.id);

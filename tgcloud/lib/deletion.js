@@ -6,7 +6,7 @@
 // a negative number that belongs to the deletion and not to a person. Everything
 // else that identifies the member or was written by them is removed. Messages
 // that already are in other people's Telegram cannot be taken back.
-import { db, tasks } from 'sdk';
+import { db, kv, tasks } from 'sdk';
 import { eq, and, sql } from 'sdk/db';
 import { deletionRecords, users } from '../schema.js';
 import { expireBackupsBefore, lastBackupExpiry } from './backup.js';
@@ -117,10 +117,27 @@ export async function deletionPreview(user) {
 
 export const deletionPhrase = (user) => `حذف ${user.publicId ?? user.id}`;
 
+// A restored backup may be older than the deletion, so who was deleted is also
+// kept outside the database: number and sign-up time, 2000 people per key.
+const forgetKey = (userId) => `deleted:${Math.floor(userId / 2000)}`;
+
+async function rememberDeletion(user) {
+  const entry = `${user.id}:${Math.floor(user.registeredAt.getTime() / 1000)}`;
+  const known = (await kv.get(forgetKey(user.id))) ?? [];
+  if (!known.includes(entry)) await kv.set(forgetKey(user.id), [...known, entry]);
+}
+
+export async function rememberedDeletions(maxUserId) {
+  const all = new Set();
+  for (let i = 0; i <= Math.floor(maxUserId / 2000); i++) for (const entry of (await kv.get(`deleted:${i}`)) ?? []) all.add(entry);
+  return all;
+}
+
 export async function startDeletion(admin, user, { expireBackups = false } = {}) {
   const [record] = await db.insert(deletionRecords).values({ userId: user.id, requestedByTgId: admin.tgId, step: 'close' })
     .onConflictDoNothing({ target: deletionRecords.userId }).returning();
   const row = record ?? await db.select().from(deletionRecords).where(eq(deletionRecords.userId, user.id)).get();
+  await rememberDeletion(user);
   // From here on the routers and every search ignore the account.
   await db.update(users).set({ status: 'deleted', deletedAt: nowDate(), state: null }).where(eq(users.id, user.id)).run();
   const result = await runDeletion(row.id);
@@ -192,7 +209,7 @@ export async function resumeDeletions(limit = 2) {
 }
 
 // After a restore: the backup may be older than a deletion. `deletedIds` comes
-// from the recovery key of the source database.
+// from rememberedDeletions().
 export async function applyDeletions(deletedIds) {
   for (const userId of deletedIds) {
     await db.insert(deletionRecords).values({ userId, requestedByTgId: 0, step: 'restore' }).onConflictDoNothing({ target: deletionRecords.userId }).run();

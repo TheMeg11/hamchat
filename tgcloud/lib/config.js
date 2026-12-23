@@ -58,7 +58,7 @@ export const DEFAULT_SETTINGS = {
     autoBanReportThreshold: 3,
     autoBanWindowHours: 24,
     autoBanDurationHours: 24,
-    profanityEscalationHours: [24, 168, 720, 0], // 0 = permanent
+    profanityEscalationHours: [24, 168, 720], // the last one repeats; only a person bans for good
     reportMinChatSeconds: 20,
     reportMinPartnerMessages: 1,
     reportDailyLimit: 5,
@@ -279,7 +279,7 @@ export function validateSettingsSection(key, value) {
     if (!Array.isArray(value.profanityEscalationHours) || !value.profanityEscalationHours.length || value.profanityEscalationHours.length > 10) {
       throw new Error('INVALID_CONFIG:moderation.profanityEscalationHours');
     }
-    for (const hours of value.profanityEscalationHours) assertNonNegativeInt(hours, 'moderation.profanityEscalationHours');
+    for (const hours of value.profanityEscalationHours) assertNonNegativeInt(hours, 'moderation.profanityEscalationHours', { min: 1 });
   }
   if (key === 'antispam') {
     for (const [field, val] of Object.entries(value)) {
@@ -337,6 +337,11 @@ export async function getSetting(key) {
   const merged = row?.value
     ? (base && typeof base === 'object' && !Array.isArray(base) ? { ...clone(base), ...clone(row.value) } : clone(row.value))
     : (base ? clone(base) : null);
+  // Saved by earlier versions: 0 used to mean a permanent ban by the bot itself.
+  if (key === 'moderation') {
+    const steps = [].concat(merged.profanityEscalationHours).filter((hours) => hours > 0);
+    merged.profanityEscalationHours = steps.length ? steps : clone(base.profanityEscalationHours);
+  }
   if (merged !== null) {
     await cache.set(cacheKey, merged, { ttl: 30 });
   }
@@ -424,7 +429,13 @@ async function upgradeStoredDefaults() {
   await kv.set(UPGRADE_KV_KEY, true);
 }
 
+// Set by lib/restore.js from the backup before the load until its end. Nobody may
+// write a row in that time, or the result would not be the file.
+export const CLOSED_KEY = 'restore:closed';
+export const closedForRestore = async () => Boolean(await cache.get(CLOSED_KEY));
+
 export async function seedDefaults() {
+  if (await closedForRestore()) return;
   const seeded = await cache.get('cfg:seeded_v5');
   if (seeded) return;
   await db.insert(appSettings).values({ key: 'schema_version', value: SCHEMA_VERSION, updatedAt: new Date() })

@@ -1,10 +1,12 @@
 // Durable multiplayer chat games with stale-move version protection:
 // - Tic-tac-toe (ttt)
 // - Compatibility test (compat: 5 random questions, independent answers, % match)
-// - Icebreaker / Would-You-Rather / Truth-or-Dare / Co-op prompts
+// - Would You Rather (wyr: one question, both answer, then both see the answers)
+// - Icebreaker / Truth-or-Dare / Co-op prompts
 import { db } from 'sdk';
 import { eq, and, sql } from 'sdk/db';
-import { socialGames, users } from '../schema.js';
+import { WYR } from './banks/wyr.js';
+import { socialGames, users, wyrAnswers } from '../schema.js';
 import { pickRandomCompatQuestions, getCompatQuestion, pickIcebreaker, pickTruthDare, pickCoopPrompt } from './contentBanks.js';
 import { sendText, editText } from './outbox.js';
 import { inline, btn } from './keyboards.js';
@@ -243,4 +245,79 @@ export async function sendPromptGame(chat, kind) {
   for (const u of [uA, uB]) {
     if (u && !u.botBlocked) await sendText(u.tgId, `<b>${tr(u.language, title)}</b>\n${escapeHtml(shared ?? pick(u.language))}`, { parse_mode: 'HTML' });
   }
+}
+
+// ---- Would You Rather ----
+const LANG_INDEX = { fa: 0, en: 1, ru: 2 };
+const wyrOption = (questionId, side, lang) => WYR[questionId][side === 'a' ? 0 : 1][LANG_INDEX[lang] ?? 0];
+const playersOf = (game) => Promise.all([game.initiatorId, game.opponentId].map((id) => db.select().from(users).where(eq(users.id, id)).get()));
+
+// A question neither of them has answered; when they know them all, any one.
+async function pickWyrQuestion(a, b) {
+  const rows = await db.all('SELECT DISTINCT question_id AS id FROM wyr_answers WHERE user_id = :a OR user_id = :b', { ':a': a, ':b': b });
+  const known = new Set(rows.map((row) => Number(row.id)));
+  const fresh = WYR.map((_, i) => i).filter((i) => !known.has(i));
+  const pool = fresh.length ? fresh : WYR.map((_, i) => i);
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+export async function startWyrGame(chat, initiatorId, opponentId) {
+  // A new question closes the one still open, so there is never a pile of them.
+  await db.update(socialGames).set({ status: 'cancelled', updatedAt: nowDate() })
+    .where(and(eq(socialGames.chatId, chat.id), eq(socialGames.kind, 'wyr'), eq(socialGames.status, 'active'))).run();
+  const questionId = await pickWyrQuestion(Number(initiatorId), Number(opponentId));
+  const [game] = await db.insert(socialGames).values({
+    chatId: chat.id, kind: 'wyr', status: 'active', initiatorId: Number(initiatorId), opponentId: Number(opponentId), state: { questionId },
+  }).returning();
+  for (const user of await playersOf(game)) {
+    if (!user || user.botBlocked) continue;
+    const lang = user.language;
+    await sendText(user.tgId, `<b>${tr(lang, 'game_wyr')}</b>\n${tr(lang, 'wyr_ask')}`, { parse_mode: 'HTML', reply_markup: inline(
+      ['a', 'b'].map((side) => [btn(wyrOption(questionId, side, lang), `wyr:${game.id}:${side}`)]),
+    ) });
+  }
+  return game;
+}
+
+// The other person's answer is told only when both have chosen, and a choice
+// cannot be changed after that person's answer is known.
+export async function answerWyr(user, gameId, side) {
+  const game = await db.select().from(socialGames).where(eq(socialGames.id, Number(gameId))).get();
+  if (!game || game.kind !== 'wyr' || !['a', 'b'].includes(side)) return { ok: false, reason: 'GAME_OVER' };
+  if (game.initiatorId !== user.id && game.opponentId !== user.id) return { ok: false, reason: 'NOT_PARTICIPANT' };
+  const slot = game.initiatorId === user.id ? 'a' : 'b';
+  // One statement: both may tap in the same moment, and the last one finishes.
+  const [saved] = await db.all(sql`UPDATE social_games SET version = version + 1, updated_at = unixepoch(),
+      state = json_set(state, ${`$.${slot}`}, ${side}),
+      status = CASE WHEN json_extract(state, ${`$.${slot === 'a' ? 'b' : 'a'}`}) IS NULL THEN 'active' ELSE 'finished' END
+    WHERE id = ${game.id} AND status = 'active' AND json_extract(state, ${`$.${slot}`}) IS NULL RETURNING status, state`);
+  if (!saved) return { ok: false, reason: game.status === 'active' ? 'ALREADY_ANSWERED' : 'GAME_OVER' };
+  const { questionId } = game.state;
+  // The first answer to a question counts for the statistics.
+  await db.insert(wyrAnswers).values({ userId: user.id, questionId, choice: side }).onConflictDoNothing().run();
+  const choice = wyrOption(questionId, side, user.language);
+  if (saved.status !== 'finished') return { ok: true, finished: false, choice };
+
+  const answers = typeof saved.state === 'string' ? JSON.parse(saved.state) : saved.state;
+  const stats = await wyrShare(questionId);
+  const [first, second] = await playersOf(game);
+  for (const [person, mine, theirs] of [[first, answers.a, answers.b], [second, answers.b, answers.a]]) {
+    if (!person || person.botBlocked) continue;
+    const lang = person.language;
+    await sendText(person.tgId, [
+      `<b>${tr(lang, mine === theirs ? 'wyr_same' : 'wyr_different')}</b>`,
+      tr(lang, 'compat_line', { mine: escapeHtml(wyrOption(questionId, mine, lang)), theirs: escapeHtml(wyrOption(questionId, theirs, lang)) }),
+      stats ? tr(lang, 'wyr_share', { pct: digits(lang, stats[mine]) }) : '',
+    ].filter(Boolean).join('\n'), { parse_mode: 'HTML', reply_markup: inline([[btn(tr(lang, 'btn_wyr_next'), `cgame:wyr:${game.chatId}`)]]) });
+  }
+  return { ok: true, finished: true, choice };
+}
+
+// Percentages say something, and give nobody away, only with enough answers.
+const WYR_MIN_ANSWERS = 20;
+async function wyrShare(questionId) {
+  const row = await db.get('SELECT COUNT(*) AS n, SUM(choice = \'a\') AS a FROM wyr_answers WHERE question_id = :q', { ':q': questionId });
+  if (Number(row?.n ?? 0) < WYR_MIN_ANSWERS) return null;
+  const a = Math.round((Number(row.a) / Number(row.n)) * 100);
+  return { a, b: 100 - a };
 }

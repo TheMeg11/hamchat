@@ -1,4 +1,4 @@
-// Complete logical backup, encrypted export, and isolated-only restore validation.
+// Complete logical backup and encrypted export. Bringing one back: restore.js.
 // Telegram Serverless has no filesystem or raw SQLite dump API. Every schema
 // table is read with bounded keyset pages; sensitive content is encrypted before
 // InputFile. This is a logical, not transactionally consistent, SQLite snapshot.
@@ -223,11 +223,11 @@ export async function expireBackupsBefore(date, graceSec) {
 
 // When the last of today's backups becomes unreadable; null = there is none.
 export async function lastBackupExpiry() {
-  const row = await db.get('SELECT MAX(expires_at) AS last FROM backup_records WHERE key_destroyed_at IS NULL AND wrapped_key IS NOT NULL');
+  const row = await db.get('SELECT MAX(expires_at) AS last FROM backup_records WHERE key_destroyed_at IS NULL AND key_reference IS NOT NULL');
   return row?.last ? new Date(Number(row.last) * 1000) : null;
 }
 
-async function readTable(name) {
+export async function readTable(name) {
   const item = BACKUP_TABLE_INVENTORY.find((entry) => entry.name === name);
   const table = getBackupTable(name);
   const primary = table[item.primaryKey];
@@ -442,7 +442,7 @@ export async function decryptBackupDocument(input, { chunks = [], keyBytes: give
   }
 }
 
-function rowForInsert(table, row) {
+export function rowForInsert(table, row) {
   // SDK table objects expose their columns as properties. Keep this fallback
   // for SDK versions whose column metadata is not enumerable.
   const keys = Object.keys(row).filter((key) => {
@@ -455,7 +455,7 @@ function rowForInsert(table, row) {
   return out;
 }
 
-function validateSnapshotRows(snapshot) {
+export function validateSnapshotRows(snapshot) {
   const expected = new Set(BACKUP_TABLE_INVENTORY.map((item) => item.name));
   for (const name of Object.keys(snapshot.tables)) if (!expected.has(name)) return 'UNKNOWN_BACKUP_TABLE';
   for (const item of BACKUP_TABLE_INVENTORY) {
@@ -473,31 +473,6 @@ function validateSnapshotRows(snapshot) {
   return null;
 }
 
-export async function restoreBackup(input, { isolatedDatabase = false, allowRestore = false, chunks = [] } = {}) {
-  // Fail closed by default. There is deliberately no production restore
-  // endpoint; callers must explicitly name an isolated, empty test database.
-  if (!isolatedDatabase || !allowRestore) return { ok: false, reason: 'RESTORE_ISOLATED_ONLY' };
-  const decrypted = await decryptBackupDocument(input, { chunks });
-  if (!decrypted.ok) return decrypted;
-  const { snapshot } = decrypted;
-  const rowError = validateSnapshotRows(snapshot);
-  if (rowError) return { ok: false, reason: rowError };
-  for (const item of BACKUP_TABLE_INVENTORY) {
-    if (await db.$count(getBackupTable(item.name)) > 0) return { ok: false, reason: 'RESTORE_REQUIRES_EMPTY_DATABASE' };
-  }
-  const counts = {};
-  for (const item of BACKUP_TABLE_INVENTORY) {
-    const table = getBackupTable(item.name);
-    const rows = snapshot.tables[item.name];
-    for (const row of rows) {
-      const [inserted] = await db.insert(table).values(rowForInsert(table, row)).onConflictDoNothing().returning();
-      if (!inserted) return { ok: false, reason: 'DUPLICATE_RECORD', table: item.name };
-    }
-    counts[item.name] = rows.length;
-  }
-  return { ok: true, isolated: true, counts };
-}
-
 export async function runLogicalBackup({ targetTgId = null, triggeredBy = 'schedule' } = {}) {
   const owners = await getOwnerIds();
   const recipient = Number(targetTgId || owners[0] || 0);
@@ -509,7 +484,13 @@ export async function runLogicalBackup({ targetTgId = null, triggeredBy = 'sched
     const retentionDays = Math.max(1, Number((await getSetting('backup'))?.retentionDays ?? 90));
     const startedAt = nowDate();
     const snapshot = await createBackupSnapshot();
+    // The id is the time: a new database starts counting at 1 again and would
+    // overwrite the kv keys of the backups made before it.
+    const last = Number((await db.get('SELECT MAX(id) AS id FROM backup_records'))?.id ?? 0);
+    let id = Math.max(last + 1, Math.floor(startedAt.getTime() / 1000));
+    while (await kv.get(dataKeyName(id))) id++;
     [record] = await db.insert(schema.backupRecords).values({
+      id,
       kind: 'logical_json_encrypted', status: 'running', formatVersion: BACKUP_FORMAT_VERSION,
       schemaVersion: SCHEMA_VERSION, encrypted: true, checksumAlgorithm: 'SHA-256',
       parts: 1, triggeredBy, startedAt, createdAt: startedAt, expiresAt: addSeconds(startedAt, retentionDays * 86400),

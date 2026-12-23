@@ -46,11 +46,6 @@ export function pickIcebreaker(lang = 'fa') {
   return localizedEntry(e, lang);
 }
 
-export function pickWouldYouRather(lang = 'fa') {
-  const e = pickRandom(COMMON) ?? pickRandom(ASKQ);
-  return localizedEntry(e, lang);
-}
-
 export function pickTruthDare(lang = 'fa') {
   const e = pickRandom(TRUTHDARE);
   return localizedEntry(e, lang);

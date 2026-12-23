@@ -1,9 +1,10 @@
 // Referral lifetime commission wallet (Toman), convert-to-coins & withdrawals.
 // Strictly Telegram Stars valuation (stars * coinsPerStar * tomanPerCoin).
-import { db } from 'sdk';
+import { cache, db } from 'sdk';
 import { eq, and, gte, sql } from 'sdk/db';
 import { users, refWalletTxns, withdrawalRequests, coinTransactions } from '../schema.js';
 import { getSetting } from './config.js';
+import { recordError } from './health.js';
 import { parseDestination } from './validators.js';
 import { newToken, nowDate } from './text.js';
 
@@ -206,10 +207,20 @@ export async function finishWithdrawals() {
     const row = await db.get(sql`SELECT u.ref_balance AS balance, (SELECT COALESCE(SUM(t.amount_toman), 0) FROM ref_wallet_txns t WHERE t.user_id = u.id) AS ledger
       FROM users u WHERE u.id = ${req.userId}`);
     const missing = row ? Number(row.ledger) - Number(row.balance) : 0;
+    // A commission or a conversion at this very moment also makes the two differ,
+    // so the same picture has to be seen by two runs in a row.
+    const look = `wdlook:${req.id}`;
+    if (!booked && await cache.get(look) !== missing) {
+      await cache.set(look, missing, { ttl: 600 });
+      continue;
+    }
     if (booked || missing === req.amountToman) await openWithdrawal(req, Number(row?.balance ?? 0));
     else if (missing === 0) await db.delete(withdrawalRequests).where(and(eq(withdrawalRequests.id, req.id), eq(withdrawalRequests.status, 'preparing'))).run();
     // Anything else needs a person; the request stays visible in the panel.
-    else console.error('withdrawal needs a person:', req.id);
+    else if (await cache.incr(`wdtold:${req.id}`, 1, { ttl: 86400 }) === 1) {
+      console.error('withdrawal needs a person:', req.id);
+      await recordError('withdrawal', new Error('BALANCE_MISMATCH'));
+    }
   }
   return stuck.length;
 }

@@ -74,7 +74,7 @@ export async function awardAdGift(user) {
 // Numbers per campaign; `id` limits them to one.
 export async function campaignStats(id = null) {
   const params = { ':id': id };
-  const [clicks, people, purchases] = await Promise.all([
+  const [clicks, people, purchases, spending] = await Promise.all([
     db.all('SELECT campaign_id AS id, COUNT(*) AS people, SUM(opens) AS opens FROM ad_clicks WHERE :id IS NULL OR campaign_id = :id GROUP BY campaign_id', params),
     db.all(`SELECT ad_campaign_id AS id, COUNT(*) AS newUsers,
         SUM(registration_completed_at IS NOT NULL) AS registered,
@@ -87,12 +87,13 @@ export async function campaignStats(id = null) {
     db.all(`SELECT u.ad_campaign_id AS id, COUNT(DISTINCT p.user_id) AS buyers, SUM(p.amount) AS stars
       FROM payments p JOIN users u ON u.id = p.user_id
       WHERE p.status = 'succeeded' AND u.ad_campaign_id IS NOT NULL AND (:id IS NULL OR u.ad_campaign_id = :id) GROUP BY u.ad_campaign_id`, params),
+    db.all('SELECT campaign_id AS id, SUM(amount_toman) AS spent FROM ad_spend WHERE voided_at IS NULL AND (:id IS NULL OR campaign_id = :id) GROUP BY campaign_id', params),
   ]);
   const byId = new Map();
-  for (const row of [...clicks, ...people, ...purchases]) byId.set(row.id, { ...byId.get(row.id), ...row });
+  for (const row of [...clicks, ...people, ...purchases, ...spending]) byId.set(row.id, { ...byId.get(row.id), ...row });
   return (campaignId) => {
     const row = byId.get(campaignId) ?? {};
-    return Object.fromEntries(['people', 'opens', 'newUsers', 'registered', 'chatted', 'active7', 'male', 'female', 'blocked', 'buyers', 'stars']
+    return Object.fromEntries(['people', 'opens', 'newUsers', 'registered', 'chatted', 'active7', 'male', 'female', 'blocked', 'buyers', 'stars', 'spent']
       .map((key) => [key, Number(row[key] ?? 0)]));
   };
 }

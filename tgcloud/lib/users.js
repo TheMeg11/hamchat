@@ -9,6 +9,7 @@ import {
   bans,
   friendshipInvites,
 } from '../schema.js';
+import { recordActivityDay, utcDay } from './analytics.js';
 import { getSetting } from './config.js';
 import { creditCoins } from './economy.js';
 import { newPublicId, newToken, nowDate, nowUnixSec, toAsciiDigits } from './text.js';
@@ -44,6 +45,8 @@ export async function resolveUser(raw, { internalIds = true } = {}) {
   return await db.select().from(users).where(sql`lower(${users.username}) = ${uname}`).get();
 }
 
+export const languageOf = (tgFrom, other = 'fa') => ['en', 'ru'].find((lang) => tgFrom.language_code?.startsWith(lang)) ?? other;
+
 export async function ensureUser(tgFrom, { lang = 'fa' } = {}) {
   const tgId = Number(tgFrom.id);
   const existing = await getUserByTgId(tgId);
@@ -53,6 +56,7 @@ export async function ensureUser(tgFrom, { lang = 'fa' } = {}) {
     const lastMs = existing.lastSeenAt ? existing.lastSeenAt.getTime() : 0;
     const usernameChanged = (tgFrom.username ?? null) !== (existing.username ?? null);
     if (nowMs - lastMs > 60_000 || usernameChanged || existing.botBlocked) {
+      if (utcDay(new Date(lastMs)) !== utcDay()) await recordActivityDay(existing.id);
       await db.update(users)
         .set({
           lastSeenAt: nowDate(),
@@ -69,11 +73,7 @@ export async function ensureUser(tgFrom, { lang = 'fa' } = {}) {
   }
 
   const fallbackName = [tgFrom.first_name, tgFrom.last_name].filter(Boolean).join(' ').trim().slice(0, 40) || 'کاربر';
-  const safeLang = tgFrom.language_code?.startsWith('en')
-    ? 'en'
-    : tgFrom.language_code?.startsWith('ru')
-      ? 'ru'
-      : lang;
+  const safeLang = languageOf(tgFrom, lang);
 
   const now = nowDate();
   const [created] = await db.insert(users).values({
@@ -93,6 +93,7 @@ export async function ensureUser(tgFrom, { lang = 'fa' } = {}) {
     return { user: await getUserByTgId(tgId), isNew: false };
   }
   await db.insert(memberProfiles).values({ userId: created.id }).onConflictDoNothing({ target: memberProfiles.userId }).run();
+  await recordActivityDay(created.id);
   return { user: created, isNew: true };
 }
 

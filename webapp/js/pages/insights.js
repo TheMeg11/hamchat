@@ -10,18 +10,27 @@ definePage('analytics', {
   async render(view) {
     view.days ??= '30';
     const d = await callEndpoint('getAnalytics', { days: Number(view.days) });
-    const { acquisition: a, activity: v, matchmaking: m, economy: e, reliability: r } = d;
+    const { acquisition: a, activity: v, matchmaking: m, economy: e, reliability: r, funnel: f, advertising: ad } = d;
     const map = new Map(a.daily.map((x) => [x.day, x.registrations]));
     const days = Array.from({ length: Number(view.days) }, (_, i) => new Date(Date.now() - (Number(view.days) - 1 - i) * 86400000).toISOString().slice(0, 10));
     const series = days.map((day) => map.get(day) ?? 0);
     const label = (day) => new Intl.DateTimeFormat('fa-IR', { month: 'short', day: 'numeric' }).format(new Date(`${day}T12:00:00Z`));
     const mean = (key) => { const rows = d.retention.filter((x) => x[key] !== null); const n = rows.reduce((s, x) => s + x.cohort, 0); return n ? rows.reduce((s, x) => s + x[key] * x.cohort, 0) / n : null; };
+    const step = (title, n, of) => kv(title, of ? `${num(n)} (${percent(n / of)})` : num(n));
+    const toman = (x) => (x === null ? '—' : `${num(x)} تومان`);
     const secs = (x) => (x === null ? '—' : `${num(Math.round(x))} ثانیه`);
     const paint = () => view.set(html`
       ${chips(DAYS, view.days, 'days')}
       <div class="card pad"><div class="chart-head"><b>${num(view.day === undefined ? a.totalRegistrations : series[view.day])} <small>عضو جدید</small></b><span>${view.day === undefined ? `${percent(a.completionRate)} ثبت‌نام کامل` : label(days[view.day])}</span></div>${barChart(series, days.map(label))}</div>
       <div class="stats">${stat('فعال روزانه', compact(v.dau))}${stat('فعال هفتگی', compact(v.wau))}${stat('فعال ماهانه', compact(v.mau))}${stat('با دعوت آمده', num(a.referralRegistrations))}</div>
-      ${section('بازگشت کاربران', [kv('پس از ۱ روز', percent(mean('day1'))), kv('پس از ۷ روز', percent(mean('day7'))), kv('پس از ۳۰ روز', percent(mean('day30')))], { foot: 'سهم کاربرانی که پس از این مدت دوباره به ربات سر زده‌اند.' })}
+      ${section('بازگشت کاربران', [kv('پس از ۱ روز', percent(mean('day1'))), kv('پس از ۷ روز', percent(mean('day7'))), kv('پس از ۳۰ روز', percent(mean('day30')))], { foot: 'سهم کاربرانی که درست در روز اول، هفتم یا سی‌ام بعد از آمدن، دوباره از ربات استفاده کرده‌اند. «—» یعنی آن روز هنوز نرسیده یا ثبت نشده است.' })}
+      ${section('مسیر کاربران تازه', [
+        kv('ربات را باز کرد', num(f.started)), step('ثبت‌نام را کامل کرد', f.completed, f.started), step('همچت جستجو کرد', f.searched, f.completed), step('به همچت رسید', f.matched, f.searched),
+        step('با او گفتگو کرد', f.talked, f.matched), step('روز دیگری برگشت', f.returned, f.completed), step('خرید کرد', f.bought, f.completed),
+      ], { foot: 'فقط کسانی که در همین بازه برای اولین بار آمده‌اند. درصد هر سطر نسبت به مرحله قبل است؛ برگشت و خرید نسبت به ثبت‌نام کامل.' })}
+      ${ad.spentToman || ad.members ? section('تبلیغات', [
+        kv('هزینه', `${num(ad.spentToman)} تومان`), kv('عضو تازه از لینک‌های پولی', num(ad.members)), kv('هزینه هر عضو', toman(ad.costPerMember)), kv('هزینه هر خریدار', toman(ad.costPerBuyer)),
+      ]) : ''}
       ${section('جفت‌یابی', [kv('جستجو', num(m.searchesStarted)), kv('جفت موفق', `${num(m.successfulMatches)} (${percent(m.matchSuccessRate)})`), kv('لغو یا منقضی', num(m.cancelledSearches + m.expiredSearches)), kv('میانه انتظار', secs(m.medianWaitingSeconds)), kv('میانگین انتظار', secs(m.averageWaitingSeconds))])}
       ${section('اقتصاد', [kv('خرید موفق', num(e.successfulPurchases)), kv('درآمد خالص', `${num(e.netStars)} Stars`), kv('بازگشت', `${num(e.refundStars)} Stars در ${num(e.refundCount)} مورد`), kv('سکه توزیع‌شده', num(e.coinIssuance)), kv('سکه مصرف‌شده', num(e.coinConsumption))])}
       ${section('پایداری', [kv('وظیفه ناموفق', num(r.failedTasks)), kv('پخش ناموفق', num(r.broadcastFailures)), kv('پیام با نتیجه نامشخص', num(r.ambiguousOutboxRecords)), kv('خطای تلگرام یا پایگاه داده', num(r.telegramApiOrDatabaseErrors))])}`);
@@ -65,6 +74,7 @@ definePage('ledger', {
 
 const SCOPES = [['', 'همه'], ['users.', 'کاربران'], ['chats.', 'گفتگوها'], ['reports.', 'گزارش‌ها'], ['payments.', 'بازگشت'], ['withdrawals.', 'برداشت'], ['settings.', 'تنظیمات'], ['admins.', 'مدیران'], ['broadcast.', 'پخش'], ['ads.', 'تبلیغات'], ['store.', 'فروشگاه'], ['moderation.', 'نظارت'], ['system.', 'سیستم']];
 const SECURITY = { admin_added: 'افزودن مدیر', admin_removed: 'حذف مدیر', unauthorized_endpoint: 'تلاش ورود بدون مجوز', telegram_api_error: 'خطای تلگرام', database_error: 'خطای پایگاه داده', runtime_error: 'خطای برنامه' };
+const FAILURE = { temporary: 'خطای موقت', rate_limit: 'محدودیت سرعت', permanent: 'خطای قطعی' };
 const AREA = { telegram: 'تلگرام', database: 'پایگاه داده', network: 'شبکه', code: 'برنامه' };
 const ISSUE = { verification: 'پرداخت نامعتبر', duplicate: 'پرداخت تکراری', delivery: 'تحویل نشده', failed: 'پرداخت ناموفق', ambiguous: 'نتیجه نامشخص' };
 const shown = (value) => (value === undefined || value === null ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value));
@@ -119,7 +129,7 @@ definePage('system', {
         return cell({ icon: 'refresh', tone: run_?.status === 'failed' ? 'red' : run_ ? 'green' : 'gray', title, sub: run_ ? `${ago(run_.startedAt)} · ${duration(run_.durationMs)}${run_.error ? ` · ${clip(run_.error, 80)}` : ''}` : sub || 'هنوز اجرا نشده', badge: run_?.status === 'failed' ? ['ناموفق', 'bad'] : null, ...(canRun ? { act: 'task', data: { name } } : {}) });
       }), { foot: manage ? 'برای اجرای دستی روی سه مورد اول بزنید.' : null })}
       ${section('صف پیام‌ها', Object.keys(d.outbox).length ? Object.entries(d.outbox).map(([k, v]) => html`<div class="cell"><span class="cell-label">${badge(OUTBOX[k] ?? [k, 'mute'])}</span><span class="cell-value strong">${num(v)}</span></div>`) : html`<div class="cell">صف خالی است</div>`)}
-      ${group('پیام‌های مشکل‌دار', d.problems.map((p, i) => cell({ icon: 'mail', tone: 'red', title: `گیرنده ${p.chatId}`, sub: `${p.lastError ? clip(p.lastError, 90) : p.method} · ${ago(p.updatedAt)}`, badge: OUTBOX[p.status], lines: 2, ...(manage ? { act: 'problem', data: { i }, chevron: false } : {}) })))}
+      ${group('پیام‌های مشکل‌دار', d.problems.map((p, i) => cell({ icon: 'mail', tone: 'red', title: `گیرنده ${p.chatId}`, sub: `${FAILURE[p.failureKind] ? `${FAILURE[p.failureKind]} · ` : ''}${p.lastError ? clip(p.lastError, 90) : p.method} · ${ago(p.updatedAt)}`, badge: OUTBOX[p.status], lines: 2, ...(manage ? { act: 'problem', data: { i }, chevron: false } : {}) })))}
       ${group('خطاهای اخیر وظیفه‌ها', d.failedRuns.map((r) => cell({ icon: 'alert', tone: 'red', title: TASKS[r.taskName]?.[0] ?? r.taskName, sub: `${clip(r.error, 160)} · ${ago(r.startedAt)}`, lines: 2 })))}
       ${section('اطلاعات ربات', [d.info.botUsername && kv('ربات', `@${d.info.botUsername}`, { ltr: true }), d.info.webappUrl && kv('آدرس پنل', d.info.webappUrl, { ltr: true, copy: d.info.webappUrl }), kv('نسخه ربات', d.info.botVersion, { ltr: true }), kv('نسخه پایگاه داده', d.info.schemaVersion, { ltr: true })])}`);
     Object.assign(view.actions, {
