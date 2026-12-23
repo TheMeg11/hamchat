@@ -1,13 +1,13 @@
 import { db, EndpointError } from 'sdk';
 import { desc, eq } from 'sdk/db';
 import { adCampaigns, users } from '../schema.js';
-import { requireOwner } from '../lib/adminCore.js';
+import { can, requireEndpointAdmin } from '../lib/adminCore.js';
 import { campaignDaily, campaignStats } from '../lib/ads.js';
 import { startLink } from '../lib/links.js';
 
 // Without an id: every campaign with its numbers. With an id: one campaign in detail.
 export default async function (input, ctx) {
-  await requireOwner(ctx);
+  const admin = await requireEndpointAdmin(ctx, 'ads.manage');
   const view = async (campaign, stats) => ({ ...campaign, link: await startLink(campaign.code), stats: stats(campaign.id) });
   if (input?.id === undefined) {
     const [rows, stats] = await Promise.all([db.select().from(adCampaigns).orderBy(desc(adCampaigns.id)).limit(300).all(), campaignStats()]);
@@ -18,10 +18,10 @@ export default async function (input, ctx) {
   const [stats, daily, people] = await Promise.all([
     campaignStats(campaign.id),
     campaignDaily(campaign.id),
-    db.select({
+    can(admin, 'users.view') ? db.select({
       id: users.id, displayName: users.displayName, publicId: users.publicId, registeredAt: users.registeredAt,
       registrationCompletedAt: users.registrationCompletedAt, totalChats: users.totalChats,
-    }).from(users).where(eq(users.adCampaignId, campaign.id)).orderBy(desc(users.id)).limit(20).all(),
+    }).from(users).where(eq(users.adCampaignId, campaign.id)).orderBy(desc(users.id)).limit(20).all() : [],
   ]);
   return { campaign: await view(campaign, stats), daily, people };
 }

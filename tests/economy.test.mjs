@@ -7,7 +7,7 @@ import { seedDefaults, setSetting, OWNER_IDS_KV_KEY } from '../tgcloud/lib/confi
 import { ensureUser } from '../tgcloud/lib/users.js';
 import { creditCoins, debitCoins, createStarOrder, validateStarOrder, settleStarPayment, grantFreeCoins } from '../tgcloud/lib/economy.js';
 import { feeAmount, isSuperadminUser } from '../tgcloud/lib/feePolicy.js';
-import { validateGiftPrices, createQuote, confirmQuote, getOwnedEmojiSets, createEmojiSetOrder } from '../tgcloud/lib/commerce.js';
+import { createQuote, confirmQuote, getOwnedEmojiSets, createEmojiSetOrder } from '../tgcloud/lib/commerce.js';
 
 test.beforeEach(async () => {
   resetDb();
@@ -169,10 +169,7 @@ test('Stars settlement resumes fulfillment when only the payment row survived', 
   assert.equal((await db.select().from(users).where(eq(users.id, user.id)).get()).coinBalance, 40);
 });
 
-test('commerce: gift price invariants, immutable quotes, promo, and blocked auto-refund', async () => {
-  assert.throws(() => validateGiftPrices({ rose: 6, teddy: 50 }));
-  assert.throws(() => validateGiftPrices({ rose: 5, teddy: 40 }));
-  assert.throws(() => validateGiftPrices({ rose: 5, teddy: 50, heart: 50 }));
+test('commerce: immutable quotes, promo, and blocked auto-refund', async () => {
 
   const { user: sender } = await ensureUser({ id: 5001, first_name: 'Nima' });
   const { user: recipient } = await ensureUser({ id: 5002, first_name: 'Mina' });

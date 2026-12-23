@@ -3,7 +3,7 @@ import { eq } from 'sdk/db';
 import { mediaTypes } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
 import { DEFAULT_SETTINGS, MEDIA_KEYS, SETTINGS_PERMISSIONS, getSetting, setSetting, invalidateMediaRules } from '../lib/config.js';
-import { SHOP_PRODUCTS, validateGiftPrices } from '../lib/commerce.js';
+import { SHOP_PRODUCTS } from '../lib/commerce.js';
 
 export default async function (input, ctx) {
   if (input?.mediaType) {
@@ -41,11 +41,15 @@ export default async function (input, ctx) {
   const known = (key) => Object.hasOwn(DEFAULT_SETTINGS[section], key) || (section === 'monetization' && Object.hasOwn(SHOP_PRODUCTS, key));
   const changes = Object.fromEntries(Object.entries(value).filter(([key]) => known(key) && key !== 'updatedBy' && key !== 'updatedAt'));
   if (!Object.keys(changes).length) throw new EndpointError('Nothing to update', { code: 'INVALID_SETTINGS' });
+  // The panel lists the three message prices separately, so changing the chat
+  // price must not silently move the two that still follow it.
+  if (section === 'economy' && changes.messageCost !== undefined) {
+    for (const key of ['anonMessageCost', 'profileMessageCost']) changes[key] ??= current[key] ?? current.messageCost;
+  }
   const merged = { ...current, ...changes };
 
   let next;
   try {
-    if (section === 'monetization') validateGiftPrices(merged);
     next = await setSetting(section, { ...merged, updatedBy: String(admin.tgId) });
   } catch (e) {
     const code = String(e?.message ?? '');

@@ -7,7 +7,7 @@ import { getAdminRole } from './adminCore.js';
 import { getSetting } from './config.js';
 import { getTodaySummary, listAnswers } from './dailyQuestion.js';
 import { countNewLikes } from './discover.js';
-import { createStarOrder, customStarsPrice, grantFreeCoins, listActivePackages } from './economy.js';
+import { createStarOrder, customStarsPrice, getMessageCost, grantFreeCoins, listActivePackages } from './economy.js';
 import { countLikesReceived, befriend, getFriendInviteOwner, listFriends } from './friends.js';
 import { HUB_GAMES, acceptGameInvite, createGameInvite } from './gameHub.js';
 import { reasonMessage, tr } from './i18n.js';
@@ -53,7 +53,7 @@ export async function showHelp(user) {
   const lang = user.language;
   const econ = await getSetting('economy');
   await sendText(user.tgId, tr(lang, 'help_body', {
-    message: Number(econ?.messageCost ?? 1), gender: Number(econ?.genderFilterMatchCost ?? 5), free: Number(econ?.freeProfileMessages ?? 10),
+    message: await getMessageCost(), anon: await getMessageCost('anon'), gender: Number(econ?.genderFilterMatchCost ?? 5), free: Number(econ?.freeProfileMessages ?? 10),
   }), html([[btn(tr(lang, 'btn_support'), 'support:new'), btn(tr(lang, 'btn_rules'), 'rules_show')]]));
 }
 

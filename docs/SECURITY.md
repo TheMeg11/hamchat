@@ -4,7 +4,7 @@ This guide describes the current branch. It supersedes older password-session, P
 
 ## Access control
 
-Mini App endpoints authenticate the caller from platform-verified `ctx.initData.user` data and apply `requireEndpointAdmin(ctx, permission)`. Bot admin roles and permissions are stored separately; owner IDs are configured in `config:owner_ids`. Sensitive administration mutations use audit records where provided by the endpoint.
+Mini App endpoints authenticate the caller from platform-verified `ctx.initData.user` data and apply `requireEndpointAdmin(ctx, permission)`. Bot admin roles and permissions are stored separately; `bot_admins.permissions` holds one admin's own switches and overrides the role when set (null follows the role). Owner-only permissions are stripped from both; owner IDs are configured in `config:owner_ids`. Sensitive administration mutations use audit records where provided by the endpoint.
 
 There is no application password login, TOTP enrollment, Railway session cookie, or custom CSRF session system in this branch. Do not reintroduce those stale controls as if they were present.
 

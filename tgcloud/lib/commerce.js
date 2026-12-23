@@ -46,17 +46,6 @@ export const SHOP_PRODUCTS = {
   msg_pass7: { fa: '💬 پاس پیام رایگان (۷ روز)', en: '💬 Free message pass (7d)', ru: '💬 Безлимит сообщений (7д)', defaultPrice: 80 },
 };
 
-export function validateGiftPrices(cfg) {
-  if (Number(cfg.rose) !== 5) throw new Error('ROSE_MUST_BE_5');
-  const teddy = Number(cfg.teddy);
-  if (teddy !== 50) throw new Error('TEDDY_MUST_BE_50');
-  for (const sku of GIFT_ORDER) {
-    if (sku !== 'teddy' && Number(cfg[sku]) >= teddy) {
-      throw new Error('TEDDY_MUST_BE_MAX');
-    }
-  }
-}
-
 export async function getProductPrice(sku) {
   const mono = await getSetting('monetization');
   if (sku in VISUAL_GIFTS) return Number(mono?.[sku] ?? 5);
@@ -81,7 +70,7 @@ export async function createQuote(payerId, sku, { recipientId = null, chatId = n
         .where(and(eq(promoUses.code, code), eq(promoUses.userId, Number(payerId)))).get();
       if (notExpired && skuOk && !alreadyUsed && promo.kind === 'discount_pct') {
         const pct = Math.max(1, Math.min(90, promo.value));
-        finalPrice = Math.max(1, Math.ceil((basePrice * (100 - pct)) / 100));
+        finalPrice = Math.min(basePrice, Math.max(1, Math.ceil((basePrice * (100 - pct)) / 100)));
         appliedPromo = code;
       }
     }

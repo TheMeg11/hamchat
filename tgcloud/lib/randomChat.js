@@ -4,6 +4,7 @@ import { db } from 'sdk';
 import { eq } from 'sdk/db';
 import { queueEntries, users } from '../schema.js';
 import { getSetting } from './config.js';
+import { getMessageCost } from './economy.js';
 import {
   clearLiveInvites, countNewLikes, freeProfileMessagesLeft, getVisibleProfile, hasLiveInvite, haveTalked, likeProfile,
   markViewed, mayNotifyLike, nextLiker, nextProfile, saveLiveInvite, takeOnlineAlerts,
@@ -201,11 +202,11 @@ export async function skipFromCard(user, targetId, mode) {
 export async function askProfileMessage(user, targetId) {
   const target = await getVisibleProfile(user, targetId);
   if (!target) return await sendText(user.tgId, tr(user.language, 'profile_gone'));
-  const [left, econ] = await Promise.all([freeProfileMessagesLeft(user.id), getSetting('economy')]);
+  const [left, cost] = await Promise.all([freeProfileMessagesLeft(user.id), getMessageCost('profile')]);
   await setState(user.id, { step: 'prof_msg', targetUserId: target.id });
   await sendText(user.tgId, tr(user.language, 'ask_profile_message', {
     name: escapeHtml(target.displayName),
-    quota: left > 0 ? tr(user.language, 'quota_free', { left }) : tr(user.language, 'quota_paid', { cost: Number(econ?.messageCost ?? 1) }),
+    quota: left > 0 ? tr(user.language, 'quota_free', { left }) : tr(user.language, 'quota_paid', { cost }),
   }), { parse_mode: 'HTML', reply_markup: inline([[btn(tr(user.language, 'btn_cancel_plain'), 'cancel')]]) });
 }
 

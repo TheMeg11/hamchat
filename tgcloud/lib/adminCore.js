@@ -19,14 +19,25 @@ import {
 import { ROLE_DEFAULT_PERMISSIONS, OWNER_ONLY_PERMISSIONS, getOwnerIds } from './config.js';
 import { addSeconds, nowDate } from './text.js';
 
-export async function getAdminRole(tgId) {
+const grantable = (permissions) => permissions.filter((p) => p !== '*' && !OWNER_ONLY_PERMISSIONS.includes(p));
+
+// Role and effective permissions of an active admin; null for everybody else.
+export async function getAdminAccess(tgId) {
   const num = Number(tgId);
   if (!Number.isSafeInteger(num) || num <= 0) return null;
-  const owners = await getOwnerIds();
-  if (owners.includes(num)) return 'owner';
+  if ((await getOwnerIds()).includes(num)) return { role: 'owner', permissions: ['*'] };
   const row = await db.select().from(botAdmins)
     .where(and(eq(botAdmins.tgId, num), eq(botAdmins.active, true))).get();
-  return row?.role ?? null;
+  return row ? { role: row.role, permissions: await getAdminPermissions(row) } : null;
+}
+
+// The admin's own list when the owner customised it, otherwise the role's.
+export async function getAdminPermissions(row) {
+  return Array.isArray(row.permissions) ? grantable(row.permissions) : await getRolePermissions(row.role);
+}
+
+export async function getAdminRole(tgId) {
+  return (await getAdminAccess(tgId))?.role ?? null;
 }
 
 export async function getRolePermissions(role) {
@@ -34,14 +45,12 @@ export async function getRolePermissions(role) {
   if (role === 'owner') return ['*'];
   const row = await db.select().from(rolePermissions).where(eq(rolePermissions.role, role)).get();
   const permissions = Array.isArray(row?.permissions) ? row.permissions : (ROLE_DEFAULT_PERMISSIONS[role] ?? []);
-  return permissions.filter((p) => p !== '*' && !OWNER_ONLY_PERMISSIONS.includes(p));
+  return grantable(permissions);
 }
 
 export async function hasPermission(tgId, permission) {
-  const role = await getAdminRole(tgId);
-  if (!role) return false;
-  const perms = await getRolePermissions(role);
-  return perms.includes('*') || perms.includes(permission);
+  const access = await getAdminAccess(tgId);
+  return Boolean(access) && can(access, permission);
 }
 
 // Endpoint auth helper: relies strictly on Telegram's verified ctx.initData.user
@@ -50,15 +59,14 @@ export async function requireEndpointAdmin(ctx, permission = 'dashboard.view') {
   if (!tgUser?.id) {
     throw new EndpointError('Verified Telegram user required', { code: 'UNAUTHORIZED' });
   }
-  const role = await getAdminRole(tgUser.id);
-  if (!role) {
+  const access = await getAdminAccess(tgUser.id);
+  if (!access) {
     throw new EndpointError('Admin access required', { code: 'FORBIDDEN' });
   }
-  const perms = await getRolePermissions(role);
-  if (!perms.includes('*') && !perms.includes(permission)) {
+  if (!can(access, permission)) {
     throw new EndpointError('Missing required permission', { code: 'FORBIDDEN', permission });
   }
-  return { tgId: Number(tgUser.id), role, permissions: perms, user: tgUser };
+  return { tgId: Number(tgUser.id), ...access, user: tgUser };
 }
 
 // Owner-only operations: private conversations, Stars refunds, admin management.

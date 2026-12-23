@@ -28,6 +28,10 @@ export const DEFAULT_SETTINGS = {
     birthdayReward: 10,
     freeProfileMessages: 10,
     dailyQuestionReward: 3,
+    dailyStreakMax: 9, // most extra coins a claim streak can add
+    // null = same price as a chat message
+    anonMessageCost: null,
+    profileMessageCost: null,
     referralCommissionPercent: 20,
     referralMinWithdrawToman: 100000,
     updatedBy: 'system',
@@ -117,6 +121,7 @@ export const DEFAULT_SETTINGS = {
     bouquet: 25,
     teddy: 50,
     reconnectToman: 1000,
+    reconnectCoins: null, // null = reconnectToman converted with store.tomanPerCoin
     firstBaseCoins: 100,
     firstBonusPct: 50,
     emojiStars: 1,
@@ -150,17 +155,24 @@ export const ROLE_DEFAULT_PERMISSIONS = {
 // when an older role_permissions row still contains them.
 export const OWNER_ONLY_PERMISSIONS = ['payments.refund', 'chats.view_all', 'admins.manage'];
 
-// Permissions the owner can assign to a role from the Mini App.
+// Permissions the owner can assign to a role or a single admin from the Mini App.
 export const ASSIGNABLE_PERMISSIONS = [
   'dashboard.view', 'economy.view', 'monitoring.view', 'audit.view',
   'users.view', 'users.edit', 'users.ban', 'users.coins',
   'reports.view', 'reports.resolve', 'chats.view_reported', 'moderation.manage',
   'support.view', 'support.reply',
-  'broadcast.send',
+  'broadcast.send', 'ads.manage',
   'payments.view', 'withdrawals.manage', 'store.manage', 'economy.configure',
   'matching.configure', 'media.configure', 'settings.manage',
   'backups.view', 'backups.create', 'monitoring.manage',
 ];
+
+// An action is useless without the page it lives on, so they switch together.
+export const PERMISSION_NEEDS = {
+  'users.edit': 'users.view', 'users.ban': 'users.view', 'users.coins': 'users.view',
+  'reports.resolve': 'reports.view', 'chats.view_reported': 'reports.view',
+  'support.reply': 'support.view', 'backups.create': 'backups.view', 'monitoring.manage': 'monitoring.view',
+};
 
 export const ADMIN_ROLES = ['senior_admin', 'moderator', 'support'];
 
@@ -214,9 +226,10 @@ function assertNonNegativeInt(value, label, { min = 0, max = Number.MAX_SAFE_INT
 export function validateSettingsSection(key, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('INVALID_CONFIG_SECTION');
   if (key === 'economy') {
-    for (const field of ['initialReward', 'messageCost', 'dailyBonus', 'genderFilterMatchCost', 'referralRewardPerParty', 'nameChangeCost', 'ageChangeCost', 'birthdayReward', 'freeProfileMessages', 'dailyQuestionReward', 'referralMinWithdrawToman']) {
+    for (const field of ['initialReward', 'messageCost', 'dailyBonus', 'genderFilterMatchCost', 'referralRewardPerParty', 'nameChangeCost', 'ageChangeCost', 'birthdayReward', 'freeProfileMessages', 'dailyQuestionReward', 'anonMessageCost', 'profileMessageCost', 'referralMinWithdrawToman']) {
       assertNonNegativeInt(value[field], `economy.${field}`);
     }
+    assertNonNegativeInt(value.dailyStreakMax, 'economy.dailyStreakMax', { max: 9 });
     assertNonNegativeInt(value.referralCommissionPercent, 'economy.referralCommissionPercent', { max: 100 });
   }
   if (key === 'store') {

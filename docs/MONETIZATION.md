@@ -15,7 +15,7 @@ Default store configuration includes `coinsPerStar: 20` and `tomanPerCoin: 200`,
 | `pack_700` | 700 | 35 |
 | `pack_1500` | 1500 | 75 |
 
-Default wallet catalog prices include games 25, ocean/garden themes 15 each, VIP30 120, and a seven-day message pass 80 coins. Visual-gift defaults include rose 5, candy 6, heart 7, coffee 8, book 10, balloon 12, cake 15, bouquet 25, and teddy 50 coins. Admin configuration and immutable quotes are authoritative when operators change them.
+Default wallet catalog prices include games 25, ocean/garden themes 15 each, VIP30 120, and a seven-day message pass 80 coins. Visual-gift defaults include rose 5, candy 6, heart 7, coffee 8, book 10, balloon 12, cake 15, bouquet 25, and teddy 50 coins. Every price, including rose and teddy, is editable in the panel under «هزینه‌ها و قیمت‌ها»; 0 means free (emoji sets cost at least 1 Star). Anonymous and profile messages follow `economy.messageCost` until they get their own price, and reconnect follows `reconnectToman` until `reconnectCoins` is set. Admin configuration and immutable quotes are authoritative when operators change them.
 
 ## Orders and quotes
 

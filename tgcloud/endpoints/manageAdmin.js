@@ -1,8 +1,8 @@
 import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { botAdmins, rolePermissions } from '../schema.js';
-import { requireOwner, logAudit, logSecurityEvent } from '../lib/adminCore.js';
-import { ADMIN_ROLES, ASSIGNABLE_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, getOwnerIds, getWebAppUrl } from '../lib/config.js';
+import { getAdminPermissions, requireOwner, logAudit, logSecurityEvent } from '../lib/adminCore.js';
+import { ADMIN_ROLES, ASSIGNABLE_PERMISSIONS, PERMISSION_NEEDS, ROLE_DEFAULT_PERMISSIONS, getOwnerIds, getWebAppUrl } from '../lib/config.js';
 import { inline, webAppBtn } from '../lib/keyboards.js';
 import { sendText } from '../lib/outbox.js';
 import { resolveUser } from '../lib/users.js';
@@ -34,26 +34,57 @@ export default async function (input, ctx) {
     if (!tgId) throw new EndpointError('User not found', { code: 'USER_NOT_FOUND' });
     if ((await getOwnerIds()).includes(Number(tgId))) throw new EndpointError('Already an owner', { code: 'TARGET_IS_OWNER' });
     const note = String(input?.note ?? '').trim().slice(0, 120) || null;
-    const values = { role, note, active: true, addedById: admin.tgId };
-    await db.insert(botAdmins).values({ tgId: Number(tgId), ...values }).onConflictDoUpdate({ target: botAdmins.tgId, set: values }).run();
+    // Starts with the role's permissions; the owner then switches single ones.
+    const values = { role, permissions: null, note, active: true, addedById: admin.tgId };
+    const [saved] = await db.insert(botAdmins).values({ tgId: Number(tgId), ...values })
+      .onConflictDoUpdate({ target: botAdmins.tgId, set: values }).returning({ id: botAdmins.id });
     await logAudit(admin.tgId, admin.role, 'admins.added', 'admin', String(tgId), { role });
     await logSecurityEvent('admin_added', 'warn', admin.tgId, { tgId: Number(tgId), role });
     const url = await getWebAppUrl();
     const notified = await sendText(tgId, `🛡 شما به‌عنوان «${ROLE_FA[role]}» به تیم مدیریت هم‌چت اضافه شدید.\nبرای شروع دستور /admin را بفرستید.`,
       url.startsWith('https://') ? { reply_markup: inline([[webAppBtn('باز کردن پنل', url)]]) } : {})
       .then((r) => !r?.blocked).catch(() => false);
-    return { ok: true, tgId: Number(tgId), notified };
+    return { ok: true, id: saved.id, tgId: Number(tgId), notified };
   }
 
   if (action === 'update') {
     const row = await findAdmin(input?.id);
     const changes = {};
-    if (input.role !== undefined) changes.role = requireRole(input.role);
+    if (input.role !== undefined && requireRole(input.role) !== row.role) Object.assign(changes, { role: input.role, permissions: null });
     if (input.active !== undefined) changes.active = Boolean(input.active);
     if (input.note !== undefined) changes.note = String(input.note ?? '').trim().slice(0, 120) || null;
     if (!Object.keys(changes).length) throw new EndpointError('Nothing to update', { code: 'INVALID_INPUT' });
     await db.update(botAdmins).set(changes).where(eq(botAdmins.id, row.id)).run();
     await logAudit(admin.tgId, admin.role, 'admins.updated', 'admin', String(row.tgId), { changes, previous: { role: row.role, active: row.active } });
+    return { ok: true };
+  }
+
+  // One switch for one admin. The first change turns the role's list into their own.
+  if (action === 'set_permission') {
+    const row = await findAdmin(input?.id);
+    const permission = String(input?.permission ?? '');
+    if (!ASSIGNABLE_PERMISSIONS.includes(permission) || permission === 'dashboard.view') {
+      throw new EndpointError('Unknown permission', { code: 'INVALID_INPUT' });
+    }
+    const on = Boolean(input.on);
+    const next = new Set(['dashboard.view', ...(await getAdminPermissions(row)).filter((p) => ASSIGNABLE_PERMISSIONS.includes(p))]);
+    if (on) {
+      next.add(permission);
+      if (PERMISSION_NEEDS[permission]) next.add(PERMISSION_NEEDS[permission]);
+    } else {
+      next.delete(permission);
+      for (const [dependent, needed] of Object.entries(PERMISSION_NEEDS)) if (needed === permission) next.delete(dependent);
+    }
+    const permissions = [...next];
+    await db.update(botAdmins).set({ permissions }).where(eq(botAdmins.id, row.id)).run();
+    await logAudit(admin.tgId, admin.role, 'admins.access_changed', 'admin', String(row.tgId), { permission, on, permissions });
+    return { ok: true, permissions };
+  }
+
+  if (action === 'reset_permissions') {
+    const row = await findAdmin(input?.id);
+    await db.update(botAdmins).set({ permissions: null }).where(eq(botAdmins.id, row.id)).run();
+    await logAudit(admin.tgId, admin.role, 'admins.access_reset', 'admin', String(row.tgId), { role: row.role });
     return { ok: true };
   }
 

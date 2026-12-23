@@ -78,6 +78,13 @@ export async function creditCoins(userId, amount, txType, { reference = null, no
   return { ok: true, duplicate: false, balance: updated.coinBalance };
 }
 
+// Price of one message: 'chat', 'anon' or 'profile'.
+export async function getMessageCost(kind = 'chat') {
+  const econ = await getSetting('economy');
+  const own = { anon: econ?.anonMessageCost, profile: econ?.profileMessageCost }[kind];
+  return Math.max(0, Number(own ?? econ?.messageCost ?? 1));
+}
+
 export async function debitCoins(userId, amount, txType, { reference = null, note = null, applyFeePolicy = true } = {}) {
   const rawAmt = Math.trunc(Number(amount));
   if (!Number.isSafeInteger(rawAmt) || rawAmt < 0) {

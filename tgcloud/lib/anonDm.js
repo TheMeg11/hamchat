@@ -6,7 +6,7 @@ import { db } from 'sdk';
 import { eq, and, desc, sql } from 'sdk/db';
 import { anonThreads, anonMessages, users } from '../schema.js';
 import { getSetting, getMediaRules, getModerationDictionary } from './config.js';
-import { debitCoins, creditCoins } from './economy.js';
+import { debitCoins, creditCoins, getMessageCost } from './economy.js';
 import { moderateText } from './moderation.js';
 import { isBlockedPair } from './matching.js';
 import { extractMedia } from './chat.js';
@@ -89,8 +89,7 @@ export async function deliverAnonMessage(sender, recipient, msg, { charge = true
   // Free: friends, answers to a profile message, and the daily allowance.
   const free = !charge || kind === 'friend' || kind === 'profile_reply'
     || (kind === 'profile' && await freeProfileMessagesLeft(sender.id) > 0);
-  const econ = free ? null : await getSetting('economy');
-  const cost = free ? 0 : Math.max(0, Number(econ?.messageCost ?? 1));
+  const cost = free ? 0 : await getMessageCost(kind === 'profile' ? 'profile' : 'anon');
   let charged = 0;
   const ref = `anondm:${sender.id}:${recipient.id}:${msg.message_id ?? Date.now()}`;
   if (cost > 0) {

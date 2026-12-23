@@ -64,10 +64,11 @@ definePage('more', {
       ${group('ارتباط', [
         go('messages', 'blue', 'گفتگوها', 'chats', 'خواندن و پایان دادن به گفتگوها', isOwner()),
         go('megaphone', 'orange', 'پخش همگانی', 'broadcasts', 'ارسال پیام به گروهی از کاربران', can('broadcast.send')),
-        go('link', 'green', 'لینک‌های تبلیغاتی', 'ads', 'آمار جذب کاربر از هر تبلیغ', isOwner()),
+        go('link', 'green', 'لینک‌های تبلیغاتی', 'ads', 'آمار جذب کاربر از هر تبلیغ', can('ads.manage')),
       ])}
       ${group('مالی', [
-        go('store', 'green', 'فروشگاه و قیمت‌ها', 'store', 'بسته‌های سکه، کد تخفیف، هدیه‌ها', can('store.manage')),
+        go('wallet', 'violet', 'هزینه‌ها و قیمت‌ها', 'costs', 'پیام، فیلتر، VIP، قالب‌ها، هدیه‌ها', can('economy.configure') || can('store.manage')),
+        go('store', 'green', 'فروشگاه', 'store', 'بسته‌های سکه، کد تخفیف، نرخ سکه', can('store.manage')),
         go('star', 'orange', 'پرداخت‌ها', 'payments', 'پرداخت‌های Stars و بازگشت‌ها', can('payments.view')),
         go('book', 'teal', 'دفتر تراکنش‌ها', 'ledger', 'سکه، کیف پول دعوت، هدیه‌ها', can('economy.view')),
         go('coins', 'violet', 'سلامت اقتصاد', 'economy', 'سکه در گردش و جریان ۳۰ روزه', can('economy.view')),
@@ -75,14 +76,14 @@ definePage('more', {
       ])}
       ${group('تنظیمات ربات', [
         go('settings', 'gray', 'عمومی', 'settings', 'تعمیر، ثبت‌نام، قابلیت‌ها', can('settings.manage'), { section: 'general' }),
-        go('coins', 'orange', 'سکه و پاداش', 'settings', 'هزینه‌ها، پاداش‌ها، پورسانت', can('economy.configure'), { section: 'economy' }),
+        go('coins', 'orange', 'پاداش و پورسانت', 'settings', 'هدیه‌ها، پاداش روزانه، دعوت دوستان', can('economy.configure'), { section: 'economy' }),
         go('users', 'teal', 'جفت‌یابی', 'settings', 'صف، زمان جستجو، فاصله تکرار', can('matching.configure'), { section: 'matching' }),
         go('shield', 'red', 'نظارت خودکار', 'settings', 'فیلترها و مسدودی خودکار', can('moderation.manage'), { section: 'moderation' }),
         go('book', 'violet', 'کلمه‌های ممنوع', 'words', 'واژه‌نامه و آزمایش فیلتر', can('moderation.manage')),
         go('image', 'blue', 'انواع پیام', 'media', 'رسانه‌های مجاز و سقف حجم', can('media.configure')),
       ])}
       ${group('مدیریت و سیستم', [
-        go('lock', 'violet', 'مدیران و دسترسی‌ها', 'admins', 'افزودن مدیر و تعیین دسترسی نقش‌ها', isOwner()),
+        go('lock', 'violet', 'مدیران و دسترسی‌ها', 'admins', 'افزودن مدیر و دسترسی هر نفر', isOwner()),
         go('history', 'gray', 'گزارش عملیات', 'audit', 'چه کسی چه کاری انجام داده', can('audit.view')),
         go('activity', 'green', 'وضعیت سیستم', 'system', 'صف ارسال، وظیفه‌ها، اعلان‌ها', can('monitoring.view')),
         go('database', 'teal', 'پشتیبان‌گیری', 'backups', 'ساخت و فهرست پشتیبان‌ها', can('backups.view')),

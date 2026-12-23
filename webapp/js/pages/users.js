@@ -145,7 +145,7 @@ function overview(d) {
       kv('زبان و شهر', `${LANGS[u.language] ?? u.language ?? '—'}${u.city ? ` · ${u.city}` : ''}`),
       kv('عضویت', dateOnly(u.registeredAt)), kv('آخرین بازدید', ago(u.lastSeenAt)),
       kv('VIP', memberUntil(d.profile?.vipUntil)), kv('پاس پیام رایگان', memberUntil(d.profile?.messagePassUntil)),
-      d.adCampaign && cell({ icon: 'link', tone: 'green', title: d.adCampaign.code, sub: 'با این لینک تبلیغاتی آمده', ...(isOwner() ? { act: 'open', data: { page: 'ad', id: d.adCampaign.id } } : {}) }),
+      d.adCampaign && cell({ icon: 'link', tone: 'green', title: d.adCampaign.code, sub: 'با این لینک تبلیغاتی آمده', ...(can('ads.manage') ? { act: 'open', data: { page: 'ad', id: d.adCampaign.id } } : {}) }),
       d.referrer && cell({ icon: 'gift', tone: 'green', title: d.referrer.displayName || d.referrer.publicId, sub: 'معرف این کاربر', act: 'open', data: { page: 'user', id: d.referrer.id } }),
     ])}
     ${u.bio ? section('بیو', html`<div class="cell prewrap">${u.bio}</div>`) : ''}

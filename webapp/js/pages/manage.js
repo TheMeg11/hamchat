@@ -1,6 +1,6 @@
 // Configuration: settings, media rules, store, administrators, backups.
 import { ago, bytes, callEndpoint, can, dateOnly, dateTime, html, icon, MEDIA, num, PanelError, ROLES } from '../core.js';
-import { avatar, badge, cell, changed, confirmSheet, definePage, empty, fieldBlock, formSheet, group, kv, menu, plain, readForm, run, section, sheet, switchInput, toast } from '../ui.js';
+import { avatar, back, badge, cell, changed, confirmSheet, definePage, empty, fieldBlock, formSheet, group, kv, open, plain, readForm, run, section, sheet, switchInput, toast } from '../ui.js';
 
 const n = (section_, name, label, min = 0, maxValue = undefined, hint = '') => ({ section: section_, name, label, type: 'number', min, maxValue, hint, required: true });
 const t = (section_, name, label, hint = '') => ({ section: section_, name, label, type: 'toggle', hint });
@@ -12,9 +12,8 @@ const PAGES = {
     ['قابلیت‌ها', [t('app', 'enableReferralSystem', 'دعوت دوستان'), t('app', 'enableDailyRewards', 'پاداش روزانه'), t('app', 'enableGenderFilter', 'فیلتر جنسیت در جستجو'), t('app', 'paymentsTelegramEnabled', 'خرید با Stars')]],
     ['محدودیت‌ها', [n('app', 'maxMessageLength', 'حداکثر طول پیام', 100, 4096), n('growth', 'maxFriends', 'حداکثر تعداد دوست', 1), n('privacy', 'chatRetentionDays', 'نگهداری پیام‌ها (روز)', 7, 3650, 'پیام‌های قدیمی‌تر در نگهداری روزانه حذف می‌شوند.')]],
   ] },
-  economy: { title: 'سکه و پاداش', groups: [
-    ['هزینه‌ها (سکه)', [n('economy', 'messageCost', 'هر پیام'), n('economy', 'genderFilterMatchCost', 'جستجو با فیلتر جنسیت'), n('economy', 'freeProfileMessages', 'پیام رایگان به پروفایل‌ها (در روز)')]],
-    ['پاداش‌ها (سکه)', [n('economy', 'initialReward', 'هدیه ثبت‌نام'), n('economy', 'dailyBonus', 'پاداش روزانه'), n('economy', 'dailyQuestionReward', 'جواب سؤال روز'), n('economy', 'birthdayReward', 'هدیه تولد'), n('economy', 'referralRewardPerParty', 'دعوت، برای هر طرف')]],
+  economy: { title: 'پاداش و پورسانت', groups: [
+    ['پاداش‌ها (سکه)', [n('economy', 'initialReward', 'هدیه ثبت‌نام'), n('economy', 'dailyBonus', 'پاداش روزانه', 1), n('economy', 'dailyStreakMax', 'سقف پاداش اضافه روزهای پیاپی', 0, 9, 'هر ۳ روز پیاپی یک سکه بیشتر'), n('economy', 'dailyQuestionReward', 'جواب سؤال روز'), n('economy', 'birthdayReward', 'هدیه تولد'), n('economy', 'referralRewardPerParty', 'دعوت، برای هر طرف')]],
     ['پورسانت دعوت', [n('economy', 'referralCommissionPercent', 'درصد از خرید', 0, 100), n('economy', 'referralMinWithdrawToman', 'حداقل برداشت (تومان)')]],
   ] },
   matching: { title: 'جفت‌یابی', groups: [
@@ -36,9 +35,9 @@ function innerField(f, value) {
 const show = (field, v) => (field.type === 'toggle' ? (v ? 'روشن' : 'خاموش') : Array.isArray(v) ? v.map(num).join('، ') : typeof v === 'number' ? num(v) : String(v || '—'));
 
 // Shared editor: nothing is written until the list of changes is confirmed.
-function editor(view, groups, values, foot = null) {
+function editor(view, groups, values, foot = null, after = null) {
   const fields = groups.flatMap(([, list]) => list);
-  view.set(html`<form class="form" data-submit="save">${groups.map(([title, list]) => section(title, list.map((f) => inline(f, values[f.section]?.[f.name] ?? f.value))))}</form>${foot}<button class="btn" data-act="save">بررسی و ذخیره</button>`);
+  view.set(html`<form class="form" data-submit="save">${groups.map(([title, list]) => section(title, list.map((f) => inline(f, values[f.section]?.[f.name] ?? f.value))))}</form>${foot}<button class="btn" data-act="save">بررسی و ذخیره</button>${after}`);
   view.actions.save = () => {
     const input = readForm(view.el, fields);
     const changes = [];
@@ -100,7 +99,7 @@ definePage('media', {
 
 // ---------------------------------------------------------------- store ----
 definePage('store', {
-  title: 'فروشگاه و قیمت‌ها',
+  title: 'فروشگاه',
   async render(view) {
     const d = await callEndpoint('getCommerce');
     const packageForm = (p) => formSheet({
@@ -132,7 +131,7 @@ definePage('store', {
         cell({ icon: 'plus', tone: 'blue', title: 'کد تازه', act: 'promo-new', chevron: false }),
       ])}
       ${section('قیمت‌ها', [
-        cell({ icon: 'gift', tone: 'violet', title: 'محصول‌ها و هدیه‌ها', sub: 'VIP، پاس پیام، قالب‌ها، هدیه‌ها', act: 'open', data: { page: 'prices' } }),
+        cell({ icon: 'gift', tone: 'violet', title: 'هزینه‌ها و قیمت‌ها', sub: 'VIP، پاس پیام، قالب‌ها، هدیه‌ها', act: 'open', data: { page: 'costs' } }),
         cell({ icon: 'sliders', tone: 'teal', title: 'نرخ سکه', sub: `هر Star برابر ${num(d.store.coinsPerStar)} سکه`, act: 'open', data: { page: 'rates' } }),
       ])}`);
     Object.assign(view.actions, {
@@ -149,14 +148,37 @@ definePage('store', {
     });
   },
 });
-definePage('prices', {
-  title: 'قیمت محصول‌ها و هدیه‌ها',
+// Every price a member can be charged, each group only for those who may edit it.
+definePage('costs', {
+  title: 'هزینه‌ها و قیمت‌ها',
   async render(view) {
-    const { catalog, monetization } = await callEndpoint('getCommerce');
-    const product = Object.entries(catalog.products).map(([k, p]) => ({ ...n('monetization', k, plain(p.fa)), value: p.defaultPrice }));
-    const gift = Object.entries(catalog.visualGifts).filter(([k]) => k !== 'rose' && k !== 'teddy').map(([k, g]) => n('monetization', k, `${g.emoji} ${g.fa}`, 0, 49));
-    editor(view, [['محصول‌ها (سکه)', product], ['هدیه‌ها (سکه)', gift], ['موارد دیگر', [n('monetization', 'reconnectToman', 'اتصال دوباره (تومان)', 0, undefined, 'با نرخ تومان هر سکه به سکه تبدیل می‌شود.'), n('monetization', 'emojiStars', 'ست ایموجی (Stars)', 1)]]], { monetization },
-      html`<p class="group-foot">قیمت گل (${num(monetization.rose)} سکه) و عروسک خرسی (${num(monetization.teddy)} سکه) ثابت است و قیمت بقیه هدیه‌ها باید از عروسک خرسی کمتر باشد.</p>`);
+    const [settings, commerce] = await Promise.all([
+      can('economy.configure') ? callEndpoint('getSettings').then((r) => r.settings) : null,
+      can('store.manage') ? callEndpoint('getCommerce') : null,
+    ]);
+    const groups = [];
+    const values = {};
+    if (settings) {
+      values.economy = settings.economy;
+      groups.push(['گفتگو و پیام (سکه)', [
+        n('economy', 'messageCost', 'هر پیام در چت رندوم'), n('economy', 'anonMessageCost', 'هر پیام ناشناس'),
+        n('economy', 'profileMessageCost', 'پیام به پروفایل‌ها', 0, undefined, 'بعد از تمام شدن پیام‌های رایگان روز'), n('economy', 'freeProfileMessages', 'پیام رایگان به پروفایل‌ها (در روز)'),
+        n('economy', 'genderFilterMatchCost', 'جستجو با فیلتر جنسیت'),
+      ]]);
+    }
+    if (commerce) {
+      const { catalog } = commerce;
+      values.monetization = commerce.monetization;
+      groups.push(
+        ['محصول‌ها (سکه)', Object.entries(catalog.products).map(([k, p]) => ({ ...n('monetization', k, plain(p.fa)), value: p.defaultPrice }))],
+        ['هدیه‌ها (سکه)', Object.entries(catalog.visualGifts).map(([k, g]) => n('monetization', k, `${g.emoji} ${g.fa}`))],
+        ['موارد دیگر', [n('monetization', 'reconnectCoins', 'اتصال دوباره (سکه)'), n('monetization', 'emojiStars', 'ست ایموجی (Stars)', 1, 10000)]],
+      );
+    }
+    editor(view, groups, values, html`<p class="group-foot">عدد ۰ یعنی رایگان. قیمت تازه بعد از ذخیره برای همه کاربران اعمال می‌شود.</p>`, commerce ? section('خرید سکه', [
+        cell({ icon: 'package', tone: 'green', title: 'بسته‌های سکه و کد تخفیف', act: 'open', data: { page: 'store' } }),
+        cell({ icon: 'sliders', tone: 'teal', title: 'نرخ سکه', act: 'open', data: { page: 'rates' } }),
+      ]) : null);
   },
 });
 definePage('rates', {
@@ -171,11 +193,12 @@ definePage('rates', {
 const PERMISSIONS = [
   ['کاربران', { 'users.view': 'دیدن کاربران', 'users.edit': 'یادداشت، برچسب، پیام و پاک کردن پروفایل', 'users.ban': 'مسدود و رفع مسدودی', 'users.coins': 'تغییر سکه و اشتراک' }],
   ['رسیدگی', { 'reports.view': 'دیدن گزارش‌ها', 'reports.resolve': 'تصمیم درباره گزارش‌ها', 'chats.view_reported': 'خواندن گفتگوی گزارش‌شده', 'moderation.manage': 'کلمه‌های ممنوع و نظارت خودکار', 'support.view': 'دیدن تیکت‌ها', 'support.reply': 'پاسخ به تیکت‌ها' }],
-  ['مالی', { 'payments.view': 'دیدن پرداخت‌ها', 'withdrawals.manage': 'رسیدگی به برداشت‌ها', 'store.manage': 'فروشگاه و قیمت‌ها', 'economy.view': 'آمار مالی و تراکنش‌ها', 'economy.configure': 'تنظیم سکه و پاداش' }],
-  ['ربات', { 'broadcast.send': 'پخش همگانی', 'settings.manage': 'تنظیمات عمومی', 'matching.configure': 'تنظیم جفت‌یابی', 'media.configure': 'انواع پیام مجاز' }],
+  ['مالی', { 'payments.view': 'دیدن پرداخت‌ها', 'withdrawals.manage': 'رسیدگی به برداشت‌ها', 'store.manage': 'فروشگاه و قیمت محصول‌ها', 'economy.view': 'آمار مالی و تراکنش‌ها', 'economy.configure': 'هزینه پیام، پاداش و پورسانت' }],
+  ['ربات', { 'broadcast.send': 'پخش همگانی', 'ads.manage': 'لینک‌های تبلیغاتی', 'settings.manage': 'تنظیمات عمومی', 'matching.configure': 'تنظیم جفت‌یابی', 'media.configure': 'انواع پیام مجاز' }],
   ['سیستم', { 'audit.view': 'گزارش عملیات', 'monitoring.view': 'وضعیت سیستم', 'monitoring.manage': 'اجرای وظیفه و صف پیام', 'backups.view': 'دیدن پشتیبان‌ها', 'backups.create': 'ساخت پشتیبان' }],
 ];
 const ROLE_OPTIONS = ['senior_admin', 'moderator', 'support'].map((k) => [k, ROLES[k]]);
+const roleField = (value, hint) => ({ name: 'role', label: 'نقش', type: 'choice', options: ROLE_OPTIONS, value, hint });
 const adminCall = (action, input) => callEndpoint('manageAdmin', { action, ...input });
 
 definePage('admins', {
@@ -186,34 +209,76 @@ definePage('admins', {
     view.set(html`
       ${section('مالک', d.owners.map((o) => cell({ avatar: avatar(o.user?.id ?? o.tgId, name(o)), title: name(o), sub: String(o.tgId), badge: ['مالک', 'info'] })))}
       ${section('مدیران', [
-        ...d.admins.map((a, i) => cell({ avatar: avatar(a.user?.id ?? a.tgId, name(a)), title: name(a), sub: `${ROLES[a.role] ?? a.role}${a.note ? ` · ${a.note}` : ''}${a.user ? ` · ${ago(a.user.lastSeenAt)}` : ''}`, badge: a.active ? null : ['غیرفعال', 'mute'], act: 'admin', data: { i }, chevron: false })),
+        ...d.admins.map((a, i) => cell({ avatar: avatar(a.user?.id ?? a.tgId, name(a)), title: name(a), sub: `${ROLES[a.role] ?? a.role} · ${num(a.permissions.length - 1)} دسترسی${a.note ? ` · ${a.note}` : ''}`, badge: a.active ? null : ['غیرفعال', 'mute'], act: 'open', data: { page: 'access', id: a.id } })),
         cell({ icon: 'plus', tone: 'blue', title: 'افزودن مدیر', act: 'add', chevron: false }),
-      ])}
-      ${section('دسترسی نقش‌ها', ROLE_OPTIONS.map(([key, label]) => cell({ icon: 'shield', tone: 'violet', title: label, sub: `${num(d.roles[key].permissions.length)} از ${num(d.assignable.length)} دسترسی`, act: 'open', data: { page: 'role', role: key } })), { foot: 'بازگشت Stars، خواندن همه گفتگوها و مدیریت مدیران فقط در اختیار مالک است.' })}`);
-    const roleField = (value) => ({ name: 'role', label: 'نقش', type: 'choice', options: ROLE_OPTIONS, value });
-    Object.assign(view.actions, {
-      add: () => formSheet({
-        title: 'افزودن مدیر', submit: 'افزودن',
-        fields: [{ name: 'user', label: 'شناسه تلگرام، @آیدی یا شناسه عمومی', required: true, dir: 'ltr', hint: 'اگر هنوز ربات را شروع نکرده، شناسه عددی تلگرام لازم است.' }, roleField('support'), { name: 'note', label: 'توضیح (اختیاری)', max: 120 }],
-        onSubmit: async (v) => { const r = await adminCall('add', v); await changed(r.notified ? 'مدیر اضافه شد و پیام دعوت گرفت' : 'مدیر اضافه شد؛ پیام دعوت به او نرسید'); },
-      }),
-      admin: ({ i }) => {
-        const a = d.admins[Number(i)];
-        menu(name(a), [
-          { icon: 'edit', tone: 'blue', label: 'تغییر نقش و توضیح', run: () => formSheet({ title: name(a), fields: [roleField(a.role), { name: 'note', label: 'توضیح', max: 120, value: a.note }], onSubmit: async (v) => { await adminCall('update', { id: a.id, ...v }); await changed('ذخیره شد'); } }) },
-          { icon: a.active ? 'lock' : 'check', tone: 'orange', label: a.active ? 'غیرفعال کردن موقت' : 'فعال کردن', run: async () => { await adminCall('update', { id: a.id, active: !a.active }); await changed(a.active ? 'دسترسی مدیر قطع شد' : 'مدیر فعال شد'); } },
-          { icon: 'trash', tone: 'red', label: 'حذف مدیر', danger: true, run: () => confirmSheet({ title: 'حذف مدیر', message: `دسترسی ${name(a)} به پنل و دستورهای مدیریت قطع می‌شود.`, submit: 'حذف', danger: true, onConfirm: async () => { await adminCall('remove', { id: a.id }); await changed('مدیر حذف شد'); } }) },
-        ]);
+      ], { foot: 'برای روشن و خاموش کردن بخش‌های هر مدیر، روی نام او بزنید.' })}
+      ${section('دسترسی پیش‌فرض نقش‌ها', ROLE_OPTIONS.map(([key, label]) => cell({ icon: 'shield', tone: 'violet', title: label, sub: `${num(d.roles[key].permissions.length - 1)} از ${num(d.assignable.length - 1)} دسترسی`, act: 'open', data: { page: 'role', role: key } })), { foot: 'بازگشت Stars، خواندن همه گفتگوها و مدیریت مدیران فقط در اختیار مالک است.' })}`);
+    view.actions.add = () => formSheet({
+      title: 'افزودن مدیر', submit: 'افزودن و تعیین دسترسی',
+      fields: [{ name: 'user', label: 'شناسه تلگرام، @آیدی یا شناسه عمومی', required: true, dir: 'ltr', hint: 'اگر هنوز ربات را شروع نکرده، شناسه عددی تلگرام لازم است.' }, roleField('support', 'دسترسی‌های اولیه از نقش می‌آید و در صفحه بعد برای هر بخش قابل تغییر است.'), { name: 'note', label: 'توضیح (اختیاری)', max: 120 }],
+      onSubmit: async (v) => {
+        const r = await adminCall('add', v);
+        await changed(r.notified ? 'مدیر اضافه شد و پیام دعوت گرفت' : 'مدیر اضافه شد؛ پیام دعوت به او نرسید');
+        open('access', { id: r.id });
       },
     });
   },
 });
+
+// One administrator: every section has its own switch, saved as soon as it is tapped.
+definePage('access', {
+  title: 'دسترسی مدیر',
+  async render(view, { id }) {
+    const a = (await callEndpoint('getAdmins')).admins.find((x) => x.id === Number(id));
+    if (!a) { view.set(empty('lock', 'این مدیر حذف شده است')); return; }
+    const name = a.user?.displayName || String(a.tgId);
+    const own = new Set(a.permissions);
+    view.set(html`
+      ${section(null, [
+        cell({ avatar: avatar(a.user?.id ?? a.tgId, name), title: name, sub: `${a.tgId}${a.user ? ` · ${ago(a.user.lastSeenAt)}` : ''}` }),
+        fieldBlock({ name: 'active', label: 'مدیر فعال است', type: 'toggle', hint: 'خاموش باشد، هیچ بخشی برای او باز نمی‌شود.', value: a.active }),
+        cell({ icon: 'edit', tone: 'blue', title: 'نقش و توضیح', sub: a.note, value: ROLES[a.role] ?? a.role, act: 'edit' }),
+      ])}
+      ${PERMISSIONS.map(([title, list]) => section(title, Object.entries(list).map(([key, label]) => fieldBlock({ name: key, label, type: 'toggle', value: own.has(key) }))))}
+      <p class="group-foot">هر تغییر همان لحظه ذخیره می‌شود. بازگشت Stars، خواندن همه گفتگوها و مدیریت مدیران فقط در اختیار مالک است.</p>
+      ${section(null, [
+        a.custom && cell({ icon: 'undo', tone: 'orange', title: 'بازگشت به دسترسی نقش', act: 'reset', chevron: false }),
+        cell({ icon: 'trash', tone: 'red', title: 'حذف مدیر', act: 'remove', chevron: false, danger: true }),
+      ])}`);
+    const switches = () => [...view.el.querySelectorAll('input[type=checkbox]')];
+    view.onChange = async (el) => {
+      if (el.type !== 'checkbox') return;
+      const on = el.checked;
+      // One at a time: each answer carries the full list, including linked switches.
+      switches().forEach((x) => { x.disabled = true; });
+      try {
+        await (el.name === 'active' ? adminCall('update', { id: a.id, active: on }) : adminCall('set_permission', { id: a.id, permission: el.name, on }));
+        await changed(on ? 'روشن شد' : 'خاموش شد');
+      } catch (error) {
+        el.checked = !on;
+        switches().forEach((x) => { x.disabled = false; });
+        toast(error.message, 'bad');
+      }
+    };
+    Object.assign(view.actions, {
+      edit: () => formSheet({
+        title: name, fields: [roleField(a.role, 'با تغییر نقش، دسترسی‌ها به پیش‌فرض نقش تازه برمی‌گردد.'), { name: 'note', label: 'توضیح', max: 120, value: a.note }],
+        onSubmit: async (v) => { await adminCall('update', { id: a.id, ...v }); await changed('ذخیره شد'); },
+      }),
+      reset: () => confirmSheet({ title: 'بازگشت به دسترسی نقش', message: `دسترسی‌های ${name} مثل نقش «${ROLES[a.role]}» می‌شود.`, submit: 'بازگشت', onConfirm: async () => { await adminCall('reset_permissions', { id: a.id }); await changed('دسترسی‌ها به نقش برگشت'); } }),
+      remove: () => confirmSheet({
+        title: 'حذف مدیر', message: `دسترسی ${name} به پنل و دستورهای مدیریت قطع می‌شود.`, submit: 'حذف', danger: true,
+        onConfirm: async (_v, s) => { await adminCall('remove', { id: a.id }); s.busy = false; s.close(); back(); await changed('مدیر حذف شد'); },
+      }),
+    });
+  },
+});
 definePage('role', {
-  title: (p) => `دسترسی ${ROLES[p.role]}`,
+  title: (p) => `دسترسی پیش‌فرض ${ROLES[p.role]}`,
   async render(view, { role }) {
     const { roles } = await callEndpoint('getAdmins');
     const own = new Set(roles[role].permissions);
-    view.set(html`${PERMISSIONS.map(([title, list]) => section(title, Object.entries(list).map(([key, label]) => fieldBlock({ name: key, label, type: 'toggle', value: own.has(key) }))))}
+    view.set(html`<p class="lead">برای مدیرانی که دسترسی جداگانه ندارند.</p>${PERMISSIONS.map(([title, list]) => section(title, Object.entries(list).map(([key, label]) => fieldBlock({ name: key, label, type: 'toggle', value: own.has(key) }))))}
       <button class="btn" data-act="save">ذخیره دسترسی‌ها</button><button class="btn btn-soft" data-act="reset">بازگشت به پیش‌فرض</button>`);
     view.actions.save = (_d, button) => run(button, async () => {
       const permissions = [...view.el.querySelectorAll('input:checked')].map((x) => x.name);

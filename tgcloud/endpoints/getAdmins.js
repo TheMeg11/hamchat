@@ -1,7 +1,7 @@
 import { db } from 'sdk';
 import { desc, eq } from 'sdk/db';
 import { botAdmins, users } from '../schema.js';
-import { requireOwner, getRolePermissions } from '../lib/adminCore.js';
+import { requireOwner, getAdminPermissions, getRolePermissions } from '../lib/adminCore.js';
 import { ADMIN_ROLES, ASSIGNABLE_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, getOwnerIds } from '../lib/config.js';
 
 export default async function (_input, ctx) {
@@ -12,7 +12,10 @@ export default async function (_input, ctx) {
   for (const tgId of await getOwnerIds()) owners.push({ tgId, user: await profile(tgId) });
   const admins = [];
   for (const row of await db.select().from(botAdmins).orderBy(desc(botAdmins.id)).limit(100).all()) {
-    admins.push({ ...row, user: await profile(row.tgId) });
+    admins.push({
+      ...row, user: await profile(row.tgId), custom: Array.isArray(row.permissions),
+      permissions: (await getAdminPermissions(row)).filter((p) => ASSIGNABLE_PERMISSIONS.includes(p)),
+    });
   }
   const roles = {};
   for (const role of ADMIN_ROLES) {

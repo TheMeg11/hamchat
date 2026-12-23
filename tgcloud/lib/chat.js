@@ -14,7 +14,7 @@ import {
   memberProfiles,
 } from '../schema.js';
 import { getSetting, getMediaRules, getModerationDictionary } from './config.js';
-import { debitCoins, creditCoins } from './economy.js';
+import { debitCoins, creditCoins, getMessageCost } from './economy.js';
 import { moderateText, sanitizeSnippet } from './moderation.js';
 import { getActiveChat, partnerIdOf } from './matching.js';
 import { sendText, sendMedia, editText } from './outbox.js';
@@ -190,8 +190,7 @@ export async function relayChatMessage(sender, msg) {
       .from(memberProfiles).where(eq(memberProfiles.userId, sender.id)).get();
     const hasPass = Boolean(prof?.messagePassUntil && prof.messagePassUntil.getTime() > Date.now());
     if (!hasPass) {
-      const econ = await getSetting('economy');
-      const cost = Math.max(0, Number(econ?.messageCost ?? 1));
+      const cost = await getMessageCost();
       if (cost > 0) {
         chargeRef = `msg:${chat.id}:${msg.message_id ?? Date.now()}:${sender.id}`;
         const debit = await debitCoins(sender.id, cost, 'message_cost', {

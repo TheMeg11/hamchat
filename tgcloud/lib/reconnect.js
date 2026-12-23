@@ -12,6 +12,7 @@ import { addSeconds, nowDate } from './text.js';
 
 export async function reconnectCoinCost() {
   const mono = await getSetting('monetization');
+  if (mono?.reconnectCoins !== null && mono?.reconnectCoins !== undefined) return Math.max(0, Number(mono.reconnectCoins));
   const store = await getSetting('store');
   const toman = Math.max(0, Number(mono?.reconnectToman ?? 1000));
   const tomanPerCoin = Math.max(1, Number(store?.tomanPerCoin ?? 200));

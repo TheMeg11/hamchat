@@ -231,7 +231,7 @@ export async function claimDailyBonus(userId) {
 
   const econ = await getSetting('economy');
   const base = Math.max(1, Number(econ?.dailyBonus ?? 5));
-  const reward = base + Math.min(10, Math.floor((streak - 1) / 3));
+  const reward = base + Math.min(Math.max(0, Number(econ?.dailyStreakMax ?? 9)), Math.floor((streak - 1) / 3));
 
   const inserted = await db.insert(dailyClaims).values({
     userId: Number(userId),
