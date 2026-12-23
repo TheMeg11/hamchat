@@ -2,8 +2,9 @@
 import { cache } from 'sdk';
 import { ownChat } from './chatScreens.js';
 import {
-  GIFT_ORDER, SHOP_PRODUCTS, VISUAL_GIFTS, checkPromo, confirmQuote, createQuote, getMemberPerks, getOwnedThemes, getProductPrice, setTheme,
+  GIFT_ORDER, SHOP_PRODUCTS, VISUAL_GIFTS, checkPromo, confirmQuote, createQuote, findGiftTarget, getMemberPerks, getOwnedThemes, getProductPrice, setTheme,
 } from './commerce.js';
+import { listFriends } from './friends.js';
 import { reasonMessage, tr } from './i18n.js';
 import { btn, inline } from './keyboards.js';
 import { partnerIdOf } from './matching.js';
@@ -37,6 +38,7 @@ async function showShop(user, notice = '') {
     rows.push([btn(tr(lang, 'item_price', { name: SHOP_PRODUCTS[sku][lang], price: await getProductPrice(sku) }), `shop:quote:${sku}`)]);
   }
   rows.push([btn(tr(lang, 'btn_themes'), 'theme:menu'), btn(tr(lang, 'btn_name_emoji'), 'emoji:menu')]);
+  rows.push([btn(tr(lang, 'btn_gift_friend'), 'gift:friends')]);
   rows.push([promo ? btn(tr(lang, 'btn_promo_off'), 'shop:promo_off') : btn(tr(lang, 'btn_promo'), 'shop:promo')]);
   const status = [...perkLines(lang, vipUntil, passUntil), promo && promoLine(lang, promo)].filter(Boolean).join('\n');
   await send(user, [notice, tr(lang, 'shop_title'), status].filter(Boolean).join('\n\n'), rows);
@@ -46,13 +48,13 @@ const promoLine = (lang, promo) => tr(lang, promo.skuFilter && SHOP_PRODUCTS[pro
   code: promo.code, percent: promo.value, item: SHOP_PRODUCTS[promo.skuFilter]?.[lang] ?? '',
 });
 
-async function quoteProduct(user, sku) {
+async function quoteProduct(user, sku, { recipient = null, chatId = null } = {}) {
   const lang = user.language;
   if (!Object.hasOwn(SHOP_PRODUCTS, sku)) return;
   const promo = await getPromo(user);
   // A code for another product stays saved; this one is offered at its own price.
   const fits = promo && (!promo.skuFilter || promo.skuFilter === sku);
-  const result = await createQuote(user.id, sku, { promoCode: fits ? promo.code : null });
+  const result = await createQuote(user.id, sku, { promoCode: fits ? promo.code : null, recipientId: recipient?.id ?? null, chatId });
   if (!result.ok) return await sayReason(user, result.reason);
   const { quote } = result;
   const theme = sku.startsWith('theme_') ? sku.slice(6) : null;
@@ -62,8 +64,9 @@ async function quoteProduct(user, sku) {
   const ask = quote.finalPrice < quote.basePrice
     ? tr(lang, 'buy_confirm_promo', { name: SHOP_PRODUCTS[sku][lang], old: quote.basePrice, price: quote.finalPrice, percent: promo.value })
     : tr(lang, 'buy_confirm', { name: SHOP_PRODUCTS[sku][lang], price: quote.finalPrice });
-  await send(user, `${about}\n\n${ask}`, [[
-    btn(tr(lang, 'btn_buy'), `shop:confirm:${quote.id}`), btn(tr(lang, 'btn_cancel_plain'), theme ? 'theme:menu' : 'shop:menu'),
+  const to = recipient ? tr(lang, 'gift_to', { name: chatId ? tr(lang, 'your_partner') : escapeHtml(recipient.displayName) }) : '';
+  await send(user, [about, to, ask].filter(Boolean).join('\n\n'), [[
+    btn(tr(lang, 'btn_buy'), `shop:confirm:${quote.id}`), btn(tr(lang, 'btn_cancel_plain'), recipient ? 'cancel' : theme ? 'theme:menu' : 'shop:menu'),
   ]]);
 }
 
@@ -73,6 +76,7 @@ async function confirmPurchase(user, quoteId) {
   if (!result.ok) return await sayReason(user, result.reason);
   const { quote } = result;
   if (quote.promoCode) await cache.delete(promoKey(user.id));
+  if (quote.recipientId !== quote.payerId) return await send(user, tr(lang, 'gift_sent', { coins: Number(result.balance) }));
   const vip = quote.sku === 'vip30';
   const next = vip ? tr(lang, 'vip_welcome') : quote.sku.startsWith('theme_') ? tr(lang, 'theme_on') : '';
   await send(user, [tr(lang, 'buy_done', { coins: Number(result.balance) }), next].filter(Boolean).join('\n'),
@@ -122,10 +126,33 @@ export async function theme(user, [action, key = '']) {
 }
 
 // ---- gifts ----
+const BENEFITS = ['vip30', 'msg_pass7'];
+const benefitRows = async (lang, target) => await Promise.all(BENEFITS.map(async (key) => (
+  [btn(tr(lang, 'item_price', { name: SHOP_PRODUCTS[key][lang], price: await getProductPrice(key) }), `gift:${target}:${key}`)])));
+
+// VIP or the message pass for a friend: choose who, then what, then confirm.
+async function giftToFriend(user, [action, id, sku]) {
+  const lang = user.language;
+  if (action === 'friends') {
+    const list = await listFriends(user.id, 30);
+    if (!list.length) return await send(user, tr(lang, 'gift_no_friends'), [[btn(tr(lang, 'btn_friends'), 'friends')]]);
+    return await send(user, tr(lang, 'gift_who'), list.map((friend) => [btn(friend.displayName, `gift:to:${friend.id}`)]));
+  }
+  const friend = await findGiftTarget(user.id, id);
+  if (!friend) return await sayReason(user, 'RECIPIENT_UNAVAILABLE');
+  if (action === 'give' && BENEFITS.includes(sku)) return await quoteProduct(user, sku, { recipient: friend });
+  await send(user, tr(lang, 'gift_what', { name: escapeHtml(friend.displayName) }), await benefitRows(lang, `give:${friend.id}`));
+}
+
 export async function gift(user, [action, chatId, sku]) {
   const lang = user.language;
+  if (['friends', 'to', 'give'].includes(action)) return await giftToFriend(user, [action, chatId, sku]);
   const chat = await ownChat(user, chatId);
   if (!chat || chat.status !== 'active') return await send(user, tr(lang, 'gift_only_chat'));
+  if (action === 'benefit') {
+    const partner = BENEFITS.includes(sku) && await findGiftTarget(user.id, partnerIdOf(chat, user.id), chat.id);
+    return partner ? await quoteProduct(user, sku, { recipient: partner, chatId: chat.id }) : await sayReason(user, 'RECIPIENT_UNAVAILABLE');
+  }
   if (action === 'send') {
     if (!Object.hasOwn(VISUAL_GIFTS, sku ?? '')) return;
     const item = VISUAL_GIFTS[sku];
@@ -142,5 +169,6 @@ export async function gift(user, [action, chatId, sku]) {
   }
   const rows = [];
   for (let i = 0; i < cells.length; i += 2) rows.push(cells.slice(i, i + 2));
+  rows.push(...await benefitRows(lang, `benefit:${chat.id}`));
   await send(user, tr(lang, 'gift_title'), rows);
 }

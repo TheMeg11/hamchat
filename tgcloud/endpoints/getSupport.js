@@ -2,10 +2,11 @@ import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { users } from '../schema.js';
 import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { getSupportTicket, listSupportMessages } from '../lib/support.js';
 import { clampInt } from '../lib/validators.js';
 
-export default async function (input, ctx) {
+export default endpoint('getSupport', async (input, ctx) => {
   await requireEndpointAdmin(ctx, 'support.view');
   if (input?.ticketId) {
     const ticket = await getSupportTicket(input.ticketId);
@@ -46,4 +47,4 @@ export default async function (input, ctx) {
     ),
   ]);
   return { items, total: Number(count?.total ?? 0), page, pageSize };
-}
+});

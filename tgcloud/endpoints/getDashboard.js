@@ -2,9 +2,10 @@ import { db } from 'sdk';
 import { eq, sql } from 'sdk/db';
 import { adminNotifications, outboundMessages, refunds, supportTickets } from '../schema.js';
 import { requireEndpointAdmin, getDashboardStats, getDashboardTrends, can } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { getBotUsername, getSetting } from '../lib/config.js';
 
-export default async function (_input, ctx) {
+export default endpoint('getDashboard', async (_input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'dashboard.view');
   const [stats, trends, app, botUsername, openTickets, unreadAlerts, stuckOutbox, refundsToReview] = await Promise.all([
     getDashboardStats(),
@@ -42,4 +43,4 @@ export default async function (_input, ctx) {
     },
     botUsername,
   };
-}
+});

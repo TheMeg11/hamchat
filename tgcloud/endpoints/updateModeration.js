@@ -2,6 +2,7 @@ import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { allowlistPhrases, dictionaryWords } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { getModerationDictionary, getSetting, invalidateModerationDictionary } from '../lib/config.js';
 import { moderateText } from '../lib/moderation.js';
 
@@ -10,7 +11,7 @@ const LISTS = {
   phrases: { table: allowlistPhrases, column: 'phrase', audit: 'moderation.phrase' },
 };
 
-export default async function (input, ctx) {
+export default endpoint('updateModeration', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'moderation.manage');
   const action = String(input?.action ?? '');
 
@@ -48,4 +49,4 @@ export default async function (input, ctx) {
     return { ok: true };
   }
   throw new EndpointError('Unsupported action', { code: 'INVALID_ACTION' });
-}
+});

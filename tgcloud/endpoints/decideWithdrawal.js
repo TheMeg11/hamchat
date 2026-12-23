@@ -2,11 +2,12 @@ import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { withdrawalRequests, users } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { decideWithdrawal } from '../lib/refWallet.js';
 import { notifyUser, requireReason } from '../lib/adminOps.js';
 import { formatInt } from '../lib/text.js';
 
-export default async function (input, ctx) {
+export default endpoint('decideWithdrawal', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'withdrawals.manage');
   const requestId = Number(input?.requestId);
   const action = String(input?.action ?? '');
@@ -38,4 +39,4 @@ export default async function (input, ctx) {
   });
   const { destFull: _hidden, ...safe } = res.request;
   return { ok: true, request: safe, notice };
-}
+});

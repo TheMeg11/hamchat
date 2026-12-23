@@ -1,12 +1,12 @@
 // Shared administrator operations used by the Mini App endpoints and /admin.
 import { db, EndpointError } from 'sdk';
 import { eq, and } from 'sdk/db';
-import { users, bans, memberNotices, memberProfiles } from '../schema.js';
+import { users, bans, memberProfiles } from '../schema.js';
 import { audited, logAudit } from './adminCore.js';
 import { creditCoins, debitCoins } from './economy.js';
 import { grantPeriod } from './entitlements.js';
-import { liveTime, tr } from './i18n.js';
-import { enqueueOutbound, sendText } from './outbox.js';
+import { notifyChange } from './notices.js';
+import { sendText } from './outbox.js';
 import { applyBan, sanctionBlock } from './sanctions.js';
 import { addSeconds, newToken, nowDate } from './text.js';
 
@@ -37,50 +37,6 @@ const NOTICES = {
     ru: (p) => `⚠️ Вывод ${p.amount} туманов отклонён, сумма возвращена в кошелёк.\nПричина: ${p.reason}`,
   },
 };
-
-// What a member is told after an administrator changed something of theirs. No
-// reason, no name of the administrator, nothing internal.
-const CHANGE_TEXT = {
-  coins_added: 'change_coins_added', coins_removed: 'change_coins_removed',
-  vip_added: 'change_vip_added', vip_removed: 'change_vip_removed',
-  pass_added: 'change_pass_added', pass_removed: 'change_pass_removed',
-};
-
-// Sent only after the change succeeded, and once per operation: the row is the
-// claim, so a repeated confirmation finds it and reports the first delivery.
-export async function notifyChange(user, kind, opKey, params) {
-  try {
-    const [notice] = await db.insert(memberNotices).values({ opKey: `${kind}:${opKey}`, userId: user.id, kind })
-      .onConflictDoNothing({ target: memberNotices.opKey }).returning();
-    if (!notice) {
-      const earlier = await db.select().from(memberNotices).where(eq(memberNotices.opKey, `${kind}:${opKey}`)).get();
-      return { status: earlier?.status ?? 'pending' };
-    }
-    const status = await deliverChange(user, kind, params);
-    await db.update(memberNotices).set({ status, updatedAt: nowDate() }).where(eq(memberNotices.id, notice.id)).run();
-    return { status };
-  } catch (error) {
-    // The change itself stands; only the notice is missing.
-    console.warn('notifyChange failed:', kind, error?.message);
-    return { status: 'failed' };
-  }
-}
-
-async function deliverChange(user, kind, { until, ...params }) {
-  if (user.botBlocked) return 'blocked';
-  const text = tr(user.language, CHANGE_TEXT[kind], { ...params, ...(until ? { until: liveTime(user.language, until) } : {}) });
-  try {
-    const result = await sendText(user.tgId, text, { parse_mode: 'HTML' });
-    return result?.blocked ? 'blocked' : result?.queued ? 'queued' : 'sent';
-  } catch (error) {
-    // Telegram refused with a server error: nothing was delivered, the outbox tries again.
-    if (Number(error?.code) >= 500) {
-      await enqueueOutbound(user.tgId, 'sendMessage', { chat_id: user.tgId, text, parse_mode: 'HTML' }, { delaySec: 30, lastError: `http ${error.code}` });
-      return 'queued';
-    }
-    return 'failed';
-  }
-}
 
 // Best effort: a failed notice never undoes the operation it describes.
 export async function notifyUser(user, key, params = {}) {
@@ -121,7 +77,7 @@ export async function banUser(admin, target, { hours = 0, reason }) {
   if (blocked) return { ok: false, reason: blocked };
   const { chatsClosed } = await applyBan(target, { hours, reason, createdById: admin.tgId });
   const notice = await notifyUser(target, 'ban', { hours, reason });
-  await logAudit(admin.tgId, admin.role, 'users.banned', 'user', String(target.id), { hours, reason, chatsClosed });
+  await logAudit(admin.tgId, admin.role, 'users.banned', 'user', String(target.id), { hours, reason, chatsClosed }, { before: { status: target.status }, after: { status: 'banned' } });
   return { ok: true, status: 'banned', notice };
 }
 
@@ -130,7 +86,7 @@ export async function unbanUser(admin, target, { reason = null } = {}) {
     .where(and(eq(bans.userId, target.id), eq(bans.active, true))).run();
   await db.update(users).set({ status: 'active' }).where(and(eq(users.id, target.id), eq(users.status, 'banned'))).run();
   const notice = await notifyUser(target, 'unban');
-  await logAudit(admin.tgId, admin.role, 'users.unbanned', 'user', String(target.id), reason ? { reason } : null);
+  await logAudit(admin.tgId, admin.role, 'users.unbanned', 'user', String(target.id), reason ? { reason } : null, { before: { status: target.status }, after: { status: 'active' } });
   return { ok: true, status: 'active', notice };
 }
 

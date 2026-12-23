@@ -2,12 +2,13 @@ import { db, EndpointError } from 'sdk';
 import { eq, and, desc, lt } from 'sdk/db';
 import { anonMessages, anonThreads, chatMessages, chats } from '../schema.js';
 import { requireOwner, logAuditStrict } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { userBriefs } from '../lib/adminOps.js';
 import { clampInt } from '../lib/validators.js';
 
 // Owner-only conversation reader. The audit record is written before any
 // content is loaded, and a failed audit write aborts the request.
-export default async function (input, ctx) {
+export default endpoint('getChatMessages', async (input, ctx) => {
   const admin = await requireOwner(ctx);
   const anon = input?.kind === 'anon';
   const id = Number(input?.id);
@@ -44,4 +45,4 @@ export default async function (input, ctx) {
     })),
     hasMore,
   };
-}
+});

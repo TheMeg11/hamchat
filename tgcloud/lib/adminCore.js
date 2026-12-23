@@ -124,6 +124,7 @@ export async function audited(admin, action, { targetType = null, targetId = nul
   } catch (error) {
     // Codes only: messages of unexpected errors may contain values.
     await close({ result: 'failed' }, { code: String(error?.code ?? error?.parameters?.code ?? 'INTERNAL_ERROR').slice(0, 60) });
+    if (error && typeof error === 'object') error.audited = true;
     throw error;
   }
 }

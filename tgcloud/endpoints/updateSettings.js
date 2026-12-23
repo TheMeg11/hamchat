@@ -2,10 +2,11 @@ import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { mediaTypes } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { DEFAULT_SETTINGS, MEDIA_KEYS, SETTINGS_PERMISSIONS, getSetting, setSetting, invalidateMediaRules } from '../lib/config.js';
 import { SHOP_PRODUCTS } from '../lib/commerce.js';
 
-export default async function (input, ctx) {
+export default endpoint('updateSettings', async (input, ctx) => {
   if (input?.mediaType) {
     const admin = await requireEndpointAdmin(ctx, 'media.configure');
     const key = String(input.mediaType.key ?? '');
@@ -56,8 +57,8 @@ export default async function (input, ctx) {
     if (!/^[A-Z_]+(:[A-Za-z_.]+)?$/.test(code)) throw e;
     throw new EndpointError(code, { code });
   }
-  await logAudit(admin.tgId, admin.role, `settings.${section}_updated`, 'settings', section, {
-    changes, previous: Object.fromEntries(Object.keys(changes).map((key) => [key, current?.[key] ?? null])),
+  await logAudit(admin.tgId, admin.role, `settings.${section}_updated`, 'settings', section, null, {
+    before: Object.fromEntries(Object.keys(changes).map((key) => [key, current?.[key] ?? null])), after: changes,
   });
   return { ok: true, section, value: next };
-}
+});

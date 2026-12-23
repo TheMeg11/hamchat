@@ -1,5 +1,6 @@
 import { db } from 'sdk';
 import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { clampInt } from '../lib/validators.js';
 import { resolveUser } from '../lib/users.js';
 
@@ -9,7 +10,7 @@ const SOURCES = {
   gifts: { table: 'gift_events', columns: 't.paid_amount AS amount, t.sku AS txType, t.status AS note, t.sender_id AS userId, t.recipient_id AS recipientId', user: 'sender_id', type: 'sku' },
 };
 
-export default async function (input, ctx) {
+export default endpoint('getLedger', async (input, ctx) => {
   await requireEndpointAdmin(ctx, 'economy.view');
   const source = SOURCES[Object.hasOwn(SOURCES, String(input?.kind)) ? input.kind : 'coins'];
   const page = clampInt(input?.page, 1, 1000, 1);
@@ -38,4 +39,4 @@ export default async function (input, ctx) {
     ),
   ]);
   return { items, total: Number(count?.total ?? 0), page, pageSize };
-}
+});

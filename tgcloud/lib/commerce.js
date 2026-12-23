@@ -9,6 +9,7 @@ import {
   shopQuotes,
   promoCodes,
   promoUses,
+  coinTransactions,
   giftEvents,
   referrals,
 } from '../schema.js';
@@ -16,7 +17,9 @@ import { getSetting } from './config.js';
 import { debitCoins, creditCoins, createStarOrder } from './economy.js';
 import { grantPeriod, isPeriod } from './entitlements.js';
 import { isSuperadminUser } from './feePolicy.js';
-import { addSeconds, newToken, nowDate } from './text.js';
+import { areFriends } from './friends.js';
+import { notifyChange } from './notices.js';
+import { addSeconds, escapeHtml, newToken, nowDate } from './text.js';
 import { sendText } from './outbox.js';
 import { tr } from './i18n.js';
 import { btn, inline } from './keyboards.js';
@@ -107,11 +110,26 @@ async function releasePromo(quote) {
   }
 }
 
+// VIP and the message pass can be given to a friend or to the partner of the
+// running chat, never to somebody who left, was banned or is blocked.
+export async function findGiftTarget(payerId, recipientId, chatId = null) {
+  if (!recipientId || Number(recipientId) === Number(payerId)) return null;
+  const { getActiveChat, isBlockedPair, partnerIdOf } = await import('./matching.js');
+  const target = await db.select().from(users).where(eq(users.id, Number(recipientId))).get();
+  if (!target || target.status !== 'active' || target.botBlocked || !target.registrationCompletedAt) return null;
+  if (await isBlockedPair(payerId, target.id)) return null;
+  if (!chatId) return await areFriends(payerId, target.id) ? target : null;
+  const chat = await getActiveChat(payerId);
+  return chat && Number(chat.id) === Number(chatId) && Number(partnerIdOf(chat, payerId)) === target.id ? target : null;
+}
+
 export async function createQuote(payerId, sku, { recipientId = null, chatId = null, promoCode = null } = {}) {
   const basePrice = await getProductPrice(sku);
   if (basePrice === null || basePrice < 0) return { ok: false, reason: 'UNKNOWN_SKU' };
 
   if (await ownsTheme(payerId, sku)) return { ok: false, reason: 'ALREADY_OWNED' };
+  const giftTo = isPeriod(sku) && Number(recipientId ?? payerId) !== Number(payerId);
+  if (giftTo && !(await findGiftTarget(payerId, recipientId, chatId))) return { ok: false, reason: 'RECIPIENT_UNAVAILABLE' };
 
   let finalPrice = basePrice;
   let appliedPromo = null;
@@ -155,7 +173,10 @@ export async function confirmQuote(payerUser, quoteId) {
     .returning();
   if (!claimed.length) return { ok: false, reason: 'QUOTE_EXPIRED' };
 
-  const refused = await ownsTheme(quote.recipientId, quote.sku) ? 'ALREADY_OWNED' : await claimPromo(quote);
+  const benefitGift = isPeriod(quote.sku) && quote.recipientId !== quote.payerId;
+  const refused = await ownsTheme(quote.recipientId, quote.sku) ? 'ALREADY_OWNED'
+    : benefitGift && !(await findGiftTarget(quote.payerId, quote.recipientId, quote.chatId)) ? 'RECIPIENT_UNAVAILABLE'
+      : await claimPromo(quote);
   if (refused) {
     await db.update(shopQuotes).set({ status: 'expired' }).where(eq(shopQuotes.id, quote.id)).run();
     return { ok: false, reason: refused };
@@ -163,10 +184,10 @@ export async function confirmQuote(payerUser, quoteId) {
 
   const ref = `shop:${quote.id}`;
   const isGift = quote.sku in VISUAL_GIFTS;
-  const debit = await debitCoins(payerUser.id, quote.finalPrice, isGift ? 'gift_visual' : 'shop_purchase', {
+  const debit = await debitCoins(payerUser.id, quote.finalPrice, isGift ? 'gift_visual' : benefitGift ? 'gift_benefit' : 'shop_purchase', {
     reference: ref,
     note: quote.sku,
-    applyFeePolicy: !isGift, // visual gifts always charge (owner buys free coins instead)
+    applyFeePolicy: !isGift && !benefitGift, // gifts always charge (owner buys free coins instead)
   });
   if (!debit.ok) {
     await releasePromo(quote);
@@ -174,67 +195,92 @@ export async function confirmQuote(payerUser, quoteId) {
     return { ok: false, reason: 'INSUFFICIENT_COINS', required: quote.finalPrice };
   }
 
-  // Fulfill entitlement
-  if (isGift) {
-    const recipient = await db.select().from(users).where(eq(users.id, quote.recipientId)).get();
-    const g = VISUAL_GIFTS[quote.sku];
-    await db.insert(giftEvents).values({
-      senderId: payerUser.id,
-      recipientId: quote.recipientId,
-      chatId: quote.chatId,
-      kind: 'visual',
-      sku: quote.sku,
-      coins: quote.finalPrice,
-      paidAmount: quote.finalPrice,
-      status: 'pending',
-      idempotencyKey: `gift:visual:${quote.id}`,
-    }).onConflictDoNothing().run();
+  const delivery = await deliverQuote(quote, debit.charged);
+  if (!delivery.ok) return delivery;
+  return { ok: true, quote, charged: debit.charged, balance: debit.balance };
+}
 
-    let delivered = null;
-    if (recipient && !recipient.botBlocked) {
-      const label = recipient.language === 'en' ? g.en : recipient.language === 'ru' ? g.ru : g.fa;
-      delivered = await sendText(recipient.tgId, tr(recipient.language, 'gift_got', { emoji: g.emoji, name: label }), { queueOnThrottle: false, effect: 'heart' })
-        .catch((error) => { console.warn('gift failed:', error?.message); return null; });
-    }
-    if (delivered && !delivered.blocked) {
-      await db.update(giftEvents)
-        .set({ status: 'delivered' })
-        .where(eq(giftEvents.idempotencyKey, `gift:visual:${quote.id}`))
-        .run();
-    } else {
-      // Auto-refund failed gift delivery exactly once
-      await creditCoins(payerUser.id, debit.charged, 'shop_refund', { reference: `shop-refund:${quote.id}` });
+// Safe to repeat: every entitlement is unique per quote.
+async function deliverQuote(quote, charged) {
+  const ref = `shop:${quote.id}`;
+  if (quote.sku in VISUAL_GIFTS) {
+    if (!(await deliverVisualGift(quote))) {
+      // The coins of an undelivered gift go back, once.
+      if (charged > 0) await creditCoins(quote.payerId, charged, 'shop_refund', { reference: `shop-refund:${quote.id}` });
       await releasePromo(quote);
-      await db.update(giftEvents)
-        .set({ status: 'refunded' })
-        .where(eq(giftEvents.idempotencyKey, `gift:visual:${quote.id}`))
-        .run();
+      await db.update(giftEvents).set({ status: 'refunded' }).where(eq(giftEvents.idempotencyKey, `gift:visual:${quote.id}`)).run();
       await db.update(shopQuotes).set({ status: 'refunded' }).where(eq(shopQuotes.id, quote.id)).run();
       return { ok: false, reason: 'RECIPIENT_UNAVAILABLE', refunded: true };
     }
   } else if (isPeriod(quote.sku)) {
-    await grantPeriod(quote.recipientId, quote.sku, PERIOD_DAYS[quote.sku], ref);
-    if (quote.recipientId !== quote.payerId) await finishBenefitGift(quote);
+    const { until } = await grantPeriod(quote.recipientId, quote.sku, PERIOD_DAYS[quote.sku], ref);
+    if (quote.recipientId !== quote.payerId) await announceBenefitGift(quote, until);
   } else {
-    await db.insert(memberGrants).values({
-      userId: quote.recipientId,
-      sku: quote.sku,
-      purchaseId: ref,
-      expiresAt: null,
-    }).onConflictDoNothing().run();
+    await db.insert(memberGrants).values({ userId: quote.recipientId, sku: quote.sku, purchaseId: ref, expiresAt: null }).onConflictDoNothing().run();
     if (quote.sku.startsWith('theme_')) {
-      const theme = quote.sku.slice(6);
-      const prof = await db.select().from(memberProfiles).where(eq(memberProfiles.userId, quote.recipientId)).get();
-      if (!prof) {
-        await db.insert(memberProfiles).values({ userId: quote.recipientId, theme }).run();
-      } else {
-        await db.update(memberProfiles).set({ theme, updatedAt: nowDate() })
-          .where(eq(memberProfiles.userId, quote.recipientId)).run();
-      }
+      await db.insert(memberProfiles).values({ userId: quote.recipientId }).onConflictDoNothing({ target: memberProfiles.userId }).run();
+      await db.update(memberProfiles).set({ theme: quote.sku.slice(6), updatedAt: nowDate() }).where(eq(memberProfiles.userId, quote.recipientId)).run();
     }
   }
+  await db.update(shopQuotes).set({ deliveredAt: nowDate() }).where(eq(shopQuotes.id, quote.id)).run();
+  return { ok: true };
+}
 
-  return { ok: true, quote, charged: debit.charged, balance: debit.balance };
+// False when the partner cannot get it, or when an earlier attempt was cut off
+// and nobody knows whether it arrived: the coins go back then.
+async function deliverVisualGift(quote) {
+  const idempotencyKey = `gift:visual:${quote.id}`;
+  const [event] = await db.insert(giftEvents).values({
+    senderId: quote.payerId, recipientId: quote.recipientId, chatId: quote.chatId, kind: 'visual', sku: quote.sku,
+    coins: quote.finalPrice, paidAmount: quote.finalPrice, status: 'pending', idempotencyKey,
+  }).onConflictDoNothing({ target: giftEvents.idempotencyKey }).returning();
+  if (!event) {
+    return (await db.select().from(giftEvents).where(eq(giftEvents.idempotencyKey, idempotencyKey)).get())?.status === 'delivered';
+  }
+  const recipient = await db.select().from(users).where(eq(users.id, quote.recipientId)).get();
+  if (!recipient || recipient.botBlocked) return false;
+  const item = VISUAL_GIFTS[quote.sku];
+  const delivered = await sendText(recipient.tgId, tr(recipient.language, 'gift_got', { emoji: item.emoji, name: item[recipient.language] ?? item.fa }),
+    { queueOnThrottle: false, effect: 'heart' }).catch((error) => { console.warn('gift failed:', error?.message); return null; });
+  if (!delivered || delivered.blocked) return false;
+  await db.update(giftEvents).set({ status: 'delivered' }).where(eq(giftEvents.idempotencyKey, idempotencyKey)).run();
+  return true;
+}
+
+// The gift counts as given when the days are there; the message about it may
+// come later. A partner in a chat stays anonymous.
+async function announceBenefitGift(quote, until) {
+  await db.insert(giftEvents).values({
+    senderId: quote.payerId, recipientId: quote.recipientId, chatId: quote.chatId, kind: 'benefit', sku: quote.sku,
+    coins: quote.finalPrice, paidAmount: quote.finalPrice, status: 'delivered', idempotencyKey: `gift:benefit:${quote.id}`,
+  }).onConflictDoNothing({ target: giftEvents.idempotencyKey }).run();
+  const [payer, recipient] = await Promise.all([quote.payerId, quote.recipientId]
+    .map((id) => db.select().from(users).where(eq(users.id, id)).get()));
+  if (!recipient) return;
+  const lang = recipient.language;
+  await notifyChange(recipient, 'gift_got', quote.id, {
+    from: quote.chatId || !payer ? tr(lang, 'your_partner') : escapeHtml(payer.displayName),
+    item: SHOP_PRODUCTS[quote.sku][lang] ?? SHOP_PRODUCTS[quote.sku].fa, until,
+  });
+}
+
+// Paid more than two minutes ago and never finished: the worker is gone. Either
+// the coins were taken and the purchase is completed, or they were not and it is
+// closed without a trace.
+export async function finishQuotes(limit = 20) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const open = await db.select().from(shopQuotes).where(and(
+    eq(shopQuotes.status, 'paid'), sql`${shopQuotes.deliveredAt} IS NULL`, sql`${shopQuotes.createdAt} < ${nowSec - 17 * 60}`,
+  )).limit(limit).all();
+  for (const quote of open) {
+    const paid = await db.select().from(coinTransactions).where(eq(coinTransactions.reference, `shop:${quote.id}`)).get();
+    if (paid) await deliverQuote(quote, Math.abs(paid.amount));
+    else {
+      await releasePromo(quote);
+      await db.update(shopQuotes).set({ status: 'expired' }).where(eq(shopQuotes.id, quote.id)).run();
+    }
+  }
+  return open.length;
 }
 
 export async function getOwnedEmojiSets(userId) {

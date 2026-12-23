@@ -1,5 +1,6 @@
 import { db } from 'sdk';
 import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { clampInt } from '../lib/validators.js';
 import { escapeLike, normalizeQuery } from '../lib/search.js';
 
@@ -18,7 +19,7 @@ const LISTS = {
   },
 };
 
-export default async function (input, ctx) {
+export default endpoint('getModeration', async (input, ctx) => {
   const tab = Object.hasOwn(LISTS, String(input?.tab)) ? String(input.tab) : 'words';
   await requireEndpointAdmin(ctx, tab === 'bans' ? 'users.ban' : 'moderation.manage');
   const list = LISTS[tab];
@@ -37,4 +38,4 @@ export default async function (input, ctx) {
     db.all(`${list.select} ${list.from} ${where} ORDER BY ${list.order} LIMIT :lim OFFSET :off`, { ...params, ':lim': pageSize, ':off': (page - 1) * pageSize }),
   ]);
   return { items, total: Number(count?.total ?? 0), page, pageSize };
-}
+});

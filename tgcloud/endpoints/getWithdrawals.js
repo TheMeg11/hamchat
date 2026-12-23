@@ -2,9 +2,10 @@ import { db, EndpointError } from 'sdk';
 import { eq, desc } from 'sdk/db';
 import { withdrawalRequests, users } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { clampInt } from '../lib/validators.js';
 
-export default async function (input, ctx) {
+export default endpoint('getWithdrawals', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'withdrawals.manage');
 
   // Optional audited reveal of full card/IBAN destination for one request
@@ -32,4 +33,4 @@ export default async function (input, ctx) {
     items.push({ ...safe, user: u ?? null });
   }
   return { items, total, page, pageSize };
-}
+});

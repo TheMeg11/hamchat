@@ -2,11 +2,12 @@ import { db, tasks, EndpointError } from 'sdk';
 import { eq, and, sql } from 'sdk/db';
 import { adminNotifications, outboundMessages } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { nowDate } from '../lib/text.js';
 
 const RUNNABLE_TASKS = new Set(['maintenanceTick', 'drainOutbox', 'dailyMaintenance']);
 
-export default async function (input, ctx) {
+export default endpoint('manageSystem', async (input, ctx) => {
   const action = String(input?.action ?? '');
 
   if (action === 'mark_read') {
@@ -48,4 +49,4 @@ export default async function (input, ctx) {
     return { ok: true };
   }
   throw new EndpointError('Unsupported action', { code: 'INVALID_ACTION' });
-}
+});

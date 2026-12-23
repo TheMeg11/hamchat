@@ -196,6 +196,20 @@ for (const file of files) {
   }
 }
 
+// 7) The audit log is append-only. Only the removal of a deleted member's own
+// details may touch earlier rows.
+for (const file of files) {
+  if (path.basename(file) === 'deletion.js') continue;
+  if (/\.(update|delete)\(auditLogs\)|(UPDATE|DELETE FROM)\s+audit_logs/i.test(fs.readFileSync(file, 'utf8'))) {
+    errors.push(`${path.relative(ROOT, file)} changes or removes audit log rows`);
+  }
+}
+// 8) Every endpoint reports its failures.
+for (const file of files.filter((f) => path.basename(path.dirname(f)) === 'endpoints')) {
+  const name = path.basename(file, '.js');
+  if (!fs.readFileSync(file, 'utf8').includes(`export default endpoint('${name}',`)) errors.push(`endpoints/${name}.js is not wrapped in endpoint()`);
+}
+
 console.log(`Checked ${files.length} tgcloud modules (largest ${(maxBytes / 1024).toFixed(1)} KiB), ${webappFiles.length} webapp files.`);
 if (warnings.length) {
   console.warn('Warnings:\n' + warnings.map((w) => `  - ${w}`).join('\n'));

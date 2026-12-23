@@ -2,10 +2,11 @@ import { db, EndpointError } from 'sdk';
 import { eq, desc, and, lte } from 'sdk/db';
 import { reports, chatMessages, anonMessages, users } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { listProfileMedia } from '../lib/profile.js';
 import { addSeconds } from '../lib/text.js';
 
-export default async function (input, ctx) {
+export default endpoint('getReportConversation', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'chats.view_reported');
   const reportId = Number(input?.reportId);
   if (!Number.isSafeInteger(reportId) || reportId <= 0) {
@@ -51,4 +52,4 @@ export default async function (input, ctx) {
       createdAt: m.createdAt,
     })),
   };
-}
+});

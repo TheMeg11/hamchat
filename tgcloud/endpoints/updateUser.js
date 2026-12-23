@@ -2,6 +2,7 @@ import { db, EndpointError } from 'sdk';
 import { eq, and } from 'sdk/db';
 import { users, adminNotes, adminTags, userPins } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import {
   adjustCoins, applyGrant, banUser, grantPreview, loadTarget, notifyUser,
   operationKey, requireReason, unbanUser,
@@ -11,7 +12,7 @@ import { clearProfileMedia } from '../lib/profile.js';
 import { allowAction } from '../lib/rateGate.js';
 
 function unwrap(res) {
-  if (!res.ok) throw new EndpointError(res.reason, { code: res.reason });
+  if (!res.ok) throw Object.assign(new EndpointError(res.reason, { code: res.reason }), res.correlationId ? { audited: true } : {});
   return res;
 }
 
@@ -148,11 +149,11 @@ const ACTIONS = {
   },
 };
 
-export default async function (input, ctx) {
+export default endpoint('updateUser', async (input, ctx) => {
   const action = String(input?.action ?? '');
   if (!Object.hasOwn(ACTIONS, action)) {
     await requireEndpointAdmin(ctx, 'users.view');
     throw new EndpointError('Unsupported action', { code: 'INVALID_ACTION' });
   }
   return await ACTIONS[action](input, ctx);
-}
+});

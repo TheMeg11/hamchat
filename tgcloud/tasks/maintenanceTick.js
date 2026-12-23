@@ -6,6 +6,9 @@ import { bans, broadcastCampaigns, gameInvites, reconnectRequests } from '../sch
 import { enforceSearchTimeouts, recoverMatching, runMatchCycle } from '../lib/matching.js';
 import { enforceIdleChats } from '../lib/chat.js';
 import { expireBan } from '../lib/users.js';
+import { finishQuotes } from '../lib/commerce.js';
+import { finishPayments } from '../lib/economy.js';
+import { finishGrants } from '../lib/entitlements.js';
 import { expireReconnect } from '../lib/reconnect.js';
 import { matchHooks } from '../lib/randomChat.js';
 import { greetBirthdays } from '../lib/birthdayGifts.js';
@@ -30,6 +33,9 @@ async function tick() {
   await recoverMatching(matchHooks);
   await enforceSearchTimeouts(matchHooks);
   await runMatchCycle({ maxPairs: 60, ...matchHooks });
+  await finishPayments();
+  await finishQuotes();
+  await finishGrants();
   await greetBirthdays();
   await sendInactiveReminders();
   await enforceIdleChats();

@@ -2,6 +2,7 @@ import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { storePackages, promoCodes } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { normalizePromoCode, clampInt } from '../lib/validators.js';
 import { toDate } from '../lib/text.js';
 
@@ -11,7 +12,7 @@ function strictInt(value, min, max) {
   return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
 }
 
-export default async function (input, ctx) {
+export default endpoint('updateCommerce', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'store.manage');
   const action = String(input?.action ?? '');
 
@@ -32,9 +33,10 @@ export default async function (input, ctx) {
       sortOrder: clampInt(input?.sortOrder, 0, 999, 0),
       active: input?.active !== false,
     };
+    const before = await db.select().from(storePackages).where(eq(storePackages.id, id)).get();
     await db.insert(storePackages).values(row)
       .onConflictDoUpdate({ target: storePackages.id, set: row }).run();
-    await logAudit(admin.tgId, admin.role, 'store.package_upserted', 'package', id, row);
+    await logAudit(admin.tgId, admin.role, 'store.package_upserted', 'package', id, null, { before: before ?? null, after: row });
     return { ok: true, package: row };
   }
 
@@ -55,18 +57,19 @@ export default async function (input, ctx) {
     };
     const created = await db.insert(promoCodes).values(row).onConflictDoNothing({ target: promoCodes.code }).returning({ code: promoCodes.code });
     if (!created.length) throw new EndpointError('Promo code already exists', { code: 'PROMO_EXISTS' });
-    await logAudit(admin.tgId, admin.role, 'store.promo_created', 'promo', code, row);
+    await logAudit(admin.tgId, admin.role, 'store.promo_created', 'promo', code, null, { after: row });
     return { ok: true, promo: row };
   }
 
   if (action === 'toggle_promo') {
     const code = normalizePromoCode(input?.code ?? '');
     const active = Boolean(input?.active);
-    const updated = await db.update(promoCodes).set({ active }).where(eq(promoCodes.code, code)).returning({ code: promoCodes.code });
-    if (!updated.length) throw new EndpointError('Promo code not found', { code: 'NOT_FOUND' });
-    await logAudit(admin.tgId, admin.role, 'store.promo_toggled', 'promo', code, { active });
+    const before = await db.select().from(promoCodes).where(eq(promoCodes.code, code)).get();
+    if (!before) throw new EndpointError('Promo code not found', { code: 'NOT_FOUND' });
+    await db.update(promoCodes).set({ active }).where(eq(promoCodes.code, code)).run();
+    await logAudit(admin.tgId, admin.role, 'store.promo_toggled', 'promo', code, null, { before: { active: before.active }, after: { active } });
     return { ok: true, code, active };
   }
 
   throw new EndpointError('Unsupported action', { code: 'INVALID_ACTION' });
-}
+});

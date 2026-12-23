@@ -2,9 +2,10 @@ import { db } from 'sdk';
 import { desc } from 'sdk/db';
 import { adminNotifications } from '../schema.js';
 import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { BOT_SETUP_VERSION, SCHEMA_VERSION, getBotUsername, getWebAppUrl } from '../lib/config.js';
 
-export default async function (_input, ctx) {
+export default endpoint('getSystem', async (_input, ctx) => {
   await requireEndpointAdmin(ctx, 'monitoring.view');
   const [outbox, problems, lastRuns, failedRuns, notifications, botUsername, webappUrl] = await Promise.all([
     db.all('SELECT status, COUNT(*) AS count FROM outbound_messages GROUP BY status'),
@@ -23,4 +24,4 @@ export default async function (_input, ctx) {
     problems, lastRuns, failedRuns, notifications,
     info: { botUsername, webappUrl, schemaVersion: SCHEMA_VERSION, botVersion: BOT_SETUP_VERSION },
   };
-}
+});

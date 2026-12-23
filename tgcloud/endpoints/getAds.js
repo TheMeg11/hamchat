@@ -2,11 +2,12 @@ import { db, EndpointError } from 'sdk';
 import { desc, eq } from 'sdk/db';
 import { adCampaigns, users } from '../schema.js';
 import { can, requireEndpointAdmin } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { campaignDaily, campaignStats } from '../lib/ads.js';
 import { startLink } from '../lib/links.js';
 
 // Without an id: every campaign with its numbers. With an id: one campaign in detail.
-export default async function (input, ctx) {
+export default endpoint('getAds', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'ads.manage');
   const view = async (campaign, stats) => ({ ...campaign, link: await startLink(campaign.code), stats: stats(campaign.id) });
   if (input?.id === undefined) {
@@ -24,4 +25,4 @@ export default async function (input, ctx) {
     }).from(users).where(eq(users.adCampaignId, campaign.id)).orderBy(desc(users.id)).limit(20).all() : [],
   ]);
   return { campaign: await view(campaign, stats), daily, people };
-}
+});

@@ -474,10 +474,12 @@ export const shopQuotes = table('shop_quotes', {
   finalPrice: integer('final_price').notNull(),
   promoCode: text('promo_code'),
   status: text('status').notNull().default('quoted'),       // quoted | paid | refunded | expired
+  deliveredAt: integer('delivered_at', { mode: 'timestamp' }), // paid without it = the worker is gone; finishQuotes() goes on
   expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   payerIdx: index('ix_quotes_payer').on(t.payerId, t.createdAt),
+  statusIdx: index('ix_quotes_status').on(t.status, t.deliveredAt),
 }));
 
 export const promoCodes = table('promo_codes', {
@@ -507,7 +509,7 @@ export const giftEvents = table('gift_events', {
   senderId: integer('sender_id').notNull(),
   recipientId: integer('recipient_id').notNull(),
   chatId: integer('chat_id'),
-  kind: text('kind').notNull(),                             // visual | coins
+  kind: text('kind').notNull(),                             // visual | coins | benefit
   sku: text('sku').notNull(),
   coins: integer('coins').notNull().default(0),
   paidAmount: integer('paid_amount').notNull().default(0),

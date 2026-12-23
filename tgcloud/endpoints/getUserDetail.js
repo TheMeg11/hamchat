@@ -5,10 +5,11 @@ import {
   payments, refWalletTxns, userPins, violationLogs, withdrawalRequests,
 } from '../schema.js';
 import { requireEndpointAdmin, getAdminRole, can } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { loadTarget, userBriefs } from '../lib/adminOps.js';
 import { listProfileMedia } from '../lib/profile.js';
 
-export default async function (input, ctx) {
+export default endpoint('getUserDetail', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'users.view');
   const user = await loadTarget(input?.userId);
   const userId = user.id;
@@ -62,4 +63,4 @@ export default async function (input, ctx) {
     tags: tags.map((t) => t.tag),
     payments: userPayments,
   };
-}
+});

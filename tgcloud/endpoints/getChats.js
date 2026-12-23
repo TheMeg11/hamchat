@@ -1,11 +1,12 @@
 import { db } from 'sdk';
 import { requireOwner, logAuditStrict } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { clampInt } from '../lib/validators.js';
 import { resolveUser } from '../lib/users.js';
 
 // Owner-only index of conversations. Opening the index is audited as well as
 // each conversation read (see getChatMessages).
-export default async function (input, ctx) {
+export default endpoint('getChats', async (input, ctx) => {
   const admin = await requireOwner(ctx);
   const tab = ['chats', 'anon', 'queue'].includes(input?.tab) ? input.tab : 'chats';
   const page = clampInt(input?.page, 1, 1000, 1);
@@ -60,4 +61,4 @@ export default async function (input, ctx) {
     ),
   ]);
   return { items, total: Number(count?.total ?? 0), page, pageSize };
-}
+});

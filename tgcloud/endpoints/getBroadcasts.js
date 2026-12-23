@@ -2,10 +2,11 @@ import { db } from 'sdk';
 import { desc } from 'sdk/db';
 import { broadcastCampaigns } from '../schema.js';
 import { requireEndpointAdmin, countBroadcastAudience } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { AUDIENCE_LABELS } from '../lib/config.js';
 import { clampInt } from '../lib/validators.js';
 
-export default async function (input, ctx) {
+export default endpoint('getBroadcasts', async (input, ctx) => {
   await requireEndpointAdmin(ctx, 'broadcast.send');
   const page = clampInt(input?.page, 1, 500, 1);
   const pageSize = 15;
@@ -19,4 +20,4 @@ export default async function (input, ctx) {
     for (const key of Object.keys(AUDIENCE_LABELS)) audienceCounts[key] = await countBroadcastAudience(key);
   }
   return { items, total, page, pageSize, audiences: AUDIENCE_LABELS, audienceCounts };
-}
+});

@@ -1,5 +1,6 @@
 import { api, EndpointError, InputFile } from 'sdk';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { base64ToBytes } from '../lib/backup.js';
 import { cancelBroadcast } from '../lib/broadcasts.js';
 import { sendMedia, sendText } from '../lib/outbox.js';
@@ -8,7 +9,7 @@ import { looksLikeFileId } from '../lib/validators.js';
 
 const MAX_UPLOAD_CHARS = 2_800_000; // ~2 MB of image data after base64
 
-export default async function (input, ctx) {
+export default endpoint('manageBroadcast', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'broadcast.send');
   const action = String(input?.action ?? '');
 
@@ -54,4 +55,4 @@ export default async function (input, ctx) {
   }
 
   throw new EndpointError('Unsupported action', { code: 'INVALID_ACTION' });
-}
+});

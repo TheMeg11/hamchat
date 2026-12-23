@@ -2,6 +2,7 @@ import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { adCampaigns, adClicks } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { isMemberLink, normalizeAdCode } from '../lib/ads.js';
 
 function amount(value, max) {
@@ -16,7 +17,7 @@ const details = (input) => ({
   giftCoins: amount(input.giftCoins, 10_000),
 });
 
-export default async function (input, ctx) {
+export default endpoint('manageAd', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'ads.manage');
   const action = String(input?.action ?? '');
 
@@ -34,7 +35,8 @@ export default async function (input, ctx) {
   const campaign = await db.select().from(adCampaigns).where(eq(adCampaigns.id, Number(input?.id))).get();
   if (!campaign) throw new EndpointError('Campaign not found', { code: 'NOT_FOUND' });
   const target = eq(adCampaigns.id, campaign.id);
-  const audit = (name, detail = {}) => logAudit(admin.tgId, admin.role, `ads.${name}`, 'ad', String(campaign.id), { code: campaign.code, ...detail });
+  const audit = (name, after = null) => logAudit(admin.tgId, admin.role, `ads.${name}`, 'ad', String(campaign.id), { code: campaign.code },
+    after ? { before: Object.fromEntries(Object.keys(after).map((key) => [key, campaign[key] ?? null])), after } : {});
 
   if (action === 'update') {
     const values = details(input);
@@ -45,7 +47,7 @@ export default async function (input, ctx) {
   if (action === 'set_active') {
     const active = Boolean(input.active);
     await db.update(adCampaigns).set({ active }).where(target).run();
-    await audit(active ? 'resumed' : 'paused');
+    await audit(active ? 'resumed' : 'paused', { active });
     return { ok: true, active };
   }
   if (action === 'delete') {
@@ -56,4 +58,4 @@ export default async function (input, ctx) {
     return { ok: true };
   }
   throw new EndpointError('Unsupported action', { code: 'INVALID_ACTION' });
-}
+});
