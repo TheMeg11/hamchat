@@ -1,7 +1,7 @@
 import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { adCampaigns, adClicks } from '../schema.js';
-import { requireOwner, logAudit } from '../lib/adminCore.js';
+import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
 import { isMemberLink, normalizeAdCode } from '../lib/ads.js';
 
 function amount(value, max) {
@@ -17,7 +17,7 @@ const details = (input) => ({
 });
 
 export default async function (input, ctx) {
-  const admin = await requireOwner(ctx);
+  const admin = await requireEndpointAdmin(ctx, 'ads.manage');
   const action = String(input?.action ?? '');
 
   if (action === 'create') {

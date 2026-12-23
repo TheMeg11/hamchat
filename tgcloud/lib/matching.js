@@ -5,13 +5,14 @@ import { db } from 'sdk';
 import { eq, and, or, asc, gt, sql } from 'sdk/db';
 import { queueEntries, chats, chatParticipants, users, blocks, recentPairs, profileLikes } from '../schema.js';
 import { getSetting } from './config.js';
-import { debitCoins, creditCoins } from './economy.js';
+import { decorateName, getMemberPerks } from './commerce.js';
 import { isRegistered } from './users.js';
 import { tr, genderLabel } from './i18n.js';
 import { chatReplyKeyboard, matchCardKeyboard, inline, btn } from './keyboards.js';
 import { sendText, editText, deleteMsgSafe } from './outbox.js';
 import { escapeHtml, nowDate, addSeconds, newToken } from './text.js';
 import { recordAnalyticsEvent } from './analytics.js';
+import { applyTheme } from './themes.js';
 
 const CLAIM_LEASE_SEC = 90;
 
@@ -73,14 +74,9 @@ export async function enqueueSearch(user, genderFilter = 'everyone') {
   const active = await getActiveChat(user.id);
   if (active) return { ok: false, reason: 'ALREADY_IN_CHAT', chat: active };
 
-  const filter = genderFilter === 'male' || genderFilter === 'female' ? genderFilter : 'everyone';
-  if (filter !== 'everyone') {
-    const econ = await getSetting('economy');
-    const cost = Math.max(0, Number(econ?.genderFilterMatchCost ?? 5));
-    const app = await getSetting('app');
-    if (app?.enableGenderFilter === false) return { ok: false, reason: 'FILTER_DISABLED' };
-    if (cost > 0 && user.coinBalance < cost) return { ok: false, reason: 'INSUFFICIENT_COINS', required: cost };
-  }
+  // Switched off in the panel: old buttons search for everyone.
+  const allowed = (await getSetting('app'))?.enableGenderFilter !== false && ['male', 'female'].includes(genderFilter);
+  const filter = allowed ? genderFilter : 'everyone';
 
   const now = nowDate();
   const timeout = Math.max(60, Number(matching?.searchTimeoutSec ?? 300));
@@ -156,32 +152,15 @@ export async function dequeueSearch(userId) {
   return true;
 }
 
-export function formatPartnerCard(viewerLang, partner, { isFriendRoom = false, title = tr(viewerLang, isFriendRoom ? 'private_room_opened' : 'partner_found') } = {}) {
-  const bioLine = partner.bio ? `\n📝 ${escapeHtml(partner.bio)}` : '';
-  const cityLine = partner.city ? `\n📍 ${escapeHtml(partner.city)}` : '';
-  return `<b>${title}</b>\n\n👤 ${escapeHtml(partner.displayName)}\n🎂 ${tr(viewerLang, 'years_old', { age: Number(partner.age) || 0 })} | ${genderLabel(partner.gender, viewerLang)}${cityLine}${bioLine}`;
-}
-
-async function chargeGenderFilterIfNeeded(userId, filter, chatId) {
-  if (filter === 'everyone') return { ok: true, charged: 0 };
-  const econ = await getSetting('economy');
-  const cost = Math.max(0, Number(econ?.genderFilterMatchCost ?? 5));
-  if (cost <= 0) return { ok: true, charged: 0 };
-  return await debitCoins(userId, cost, 'gender_filter_cost', {
-    reference: `gfilter:${chatId}:${userId}`,
-    note: `filter=${filter}`,
-    applyFeePolicy: false,
-  });
-}
-
-async function refundGenderFees(chatId, fees) {
-  for (const [userId, fee] of fees) {
-    if (fee?.charged > 0) {
-      await creditCoins(userId, fee.charged, 'gender_filter_refund', {
-        reference: `gfref:${chatId}:${userId}`,
-      }).catch(() => {});
-    }
-  }
+export async function formatPartnerCard(viewerLang, partner, { isFriendRoom = false, title = tr(viewerLang, isFriendRoom ? 'private_room_opened' : 'partner_found') } = {}) {
+  const perks = await getMemberPerks(partner.id);
+  const card = [
+    `👤 <b>${escapeHtml(decorateName(partner.displayName, perks))}</b>`,
+    `🎂 ${tr(viewerLang, 'years_old', { age: Number(partner.age) || 0 })} · ${genderLabel(partner.gender, viewerLang)}`,
+    partner.city ? `📍 ${escapeHtml(partner.city)}` : '',
+    partner.bio ? `📝 ${escapeHtml(partner.bio)}` : '',
+  ].filter(Boolean).join('\n');
+  return `<b>${title}</b>\n\n${applyTheme(perks.theme, card)}`;
 }
 
 async function claimQueue(entry, now = nowDate()) {
@@ -330,7 +309,7 @@ async function cancelMatchedQueues(chatId) {
 }
 
 async function deliverMatch(pair) {
-  const { chat, aId, bId, feeA, feeB } = pair;
+  const { chat, aId, bId } = pair;
   const [uA, uB] = await Promise.all([freshUser(aId), freshUser(bId)]);
   if (!uA || !uB) return { ok: false, reason: 'USER_UNAVAILABLE' };
   const currentA = await getActiveChat(aId);
@@ -339,18 +318,16 @@ async function deliverMatch(pair) {
 
   let resA = null;
   let resB = null;
-  const { wrapDisplayName } = await import('./commerce.js');
   try {
-    const [nameA, nameB] = await Promise.all([wrapDisplayName(uA.id, uA.displayName), wrapDisplayName(uB.id, uB.displayName)]);
     const [likeA, likeB] = await Promise.all([
       db.select({ id: profileLikes.id }).from(profileLikes).where(and(eq(profileLikes.likerId, uA.id), eq(profileLikes.likedId, uB.id))).get(),
       db.select({ id: profileLikes.id }).from(profileLikes).where(and(eq(profileLikes.likerId, uB.id), eq(profileLikes.likedId, uA.id))).get(),
     ]);
-    resA = await sendText(uA.tgId, formatPartnerCard(uA.language, { ...uB, displayName: nameB }), {
+    resA = await sendText(uA.tgId, await formatPartnerCard(uA.language, uB), {
       parse_mode: 'HTML', reply_markup: matchCardKeyboard(uA.language, chat.id, { liked: Boolean(likeA) }),
     });
     await sendText(uA.tgId, tr(uA.language, 'chat_instructions'), { reply_markup: chatReplyKeyboard(uA.language) });
-    resB = await sendText(uB.tgId, formatPartnerCard(uB.language, { ...uA, displayName: nameA }), {
+    resB = await sendText(uB.tgId, await formatPartnerCard(uB.language, uA), {
       parse_mode: 'HTML', reply_markup: matchCardKeyboard(uB.language, chat.id, { liked: Boolean(likeB) }),
     });
     await sendText(uB.tgId, tr(uB.language, 'chat_instructions'), { reply_markup: chatReplyKeyboard(uB.language) });
@@ -365,19 +342,18 @@ async function deliverMatch(pair) {
   for (const row of matchedRows) {
     if (row.statusMsgId) await deleteMsgSafe(row.userId === aId ? uA.tgId : uB.tgId, row.statusMsgId);
   }
-  return { ok: true, resA, resB, feeA, feeB };
+  return { ok: true, resA, resB };
 }
 
 async function recoverFailedDelivery(pair, reason) {
   await abortChat(pair.chat.id, reason);
   await cancelMatchedQueues(pair.chat.id);
-  await refundGenderFees(pair.chat.id, [[pair.aId, pair.feeA], [pair.bId, pair.feeB]]);
   await recordAnalyticsEvent('match_rejected', { at: nowDate(), dedupeKey: `matchfailed:${pair.chat.id}:${reason}` });
   // Return eligible users to a fresh, persisted search instead of leaving them
   // stuck in a matched/cancelled row. Blocked users are not requeued.
   for (const userId of [pair.aId, pair.bId]) {
     const user = await freshUser(userId);
-    if (eligible(user) && !(await getActiveChat(userId))) await enqueueSearch(user).catch(() => {});
+    if (eligible(user) && !(await getActiveChat(userId))) await enqueueSearch(user, pair.filters[userId]).catch(() => {});
   }
 }
 
@@ -446,15 +422,6 @@ export async function runMatchCycle({ maxPairs = 6 } = {}) {
         continue;
       }
 
-      const feeA = await chargeGenderFilterIfNeeded(a.userId, a.genderFilter, chat.id);
-      const feeB = await chargeGenderFilterIfNeeded(b.userId, b.genderFilter, chat.id);
-      if (!feeA.ok || !feeB.ok) {
-        await abortChat(chat.id, 'filter_payment_failed');
-        await cancelMatchedQueues(chat.id);
-        await refundGenderFees(chat.id, [[a.userId, feeA], [b.userId, feeB]]);
-        used.add(a.userId); used.add(b.userId);
-        continue;
-      }
       for (const uid of [a.userId, b.userId]) {
         const u = await db.select({ state: users.state }).from(users).where(eq(users.id, uid)).get();
         if (u?.state?.step && !String(u.state.step).startsWith('adm_')) {
@@ -468,7 +435,7 @@ export async function runMatchCycle({ maxPairs = 6 } = {}) {
         at: nowDate(), value: Math.round((waitA + waitB) / 2), dedupeKey: `match:${chat.id}`,
       });
       used.add(a.userId); used.add(b.userId);
-      pairs.push({ chat, aId: a.userId, bId: b.userId, feeA, feeB });
+      pairs.push({ chat, aId: a.userId, bId: b.userId, filters: { [a.userId]: a.genderFilter, [b.userId]: b.genderFilter } });
       break;
     }
   }
@@ -525,7 +492,7 @@ export async function enforceSearchTimeouts() {
       await deleteMsgSafe(user.tgId, row.statusMsgId);
       await sendText(user.tgId, tr(user.language, 'search_timeout'), { reply_markup: inline([
         [btn(tr(user.language, 'btn_notify_me'), 'alert:on')],
-        [btn(tr(user.language, 'btn_browse'), 'br:start'), btn(tr(user.language, 'btn_search_again'), 'search')],
+        [btn(tr(user.language, 'btn_browse'), 'br:start'), btn(tr(user.language, 'btn_search_again'), row.genderFilter === 'everyone' ? 'search' : `search_f:${row.genderFilter}`)],
       ]) }).catch(() => {});
     }
   }

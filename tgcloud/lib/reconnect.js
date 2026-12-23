@@ -6,12 +6,13 @@ import { getSetting } from './config.js';
 import { debitCoins, creditCoins } from './economy.js';
 import { isBlockedPair, formatPartnerCard, getActiveChat, createChatAtomic } from './matching.js';
 import { sendText } from './outbox.js';
-import { tr } from './i18n.js';
+import { liveTime, tr } from './i18n.js';
 import { inline, btn, chatReplyKeyboard, matchCardKeyboard } from './keyboards.js';
 import { addSeconds, nowDate } from './text.js';
 
 export async function reconnectCoinCost() {
   const mono = await getSetting('monetization');
+  if (mono?.reconnectCoins !== null && mono?.reconnectCoins !== undefined) return Math.max(0, Number(mono.reconnectCoins));
   const store = await getSetting('store');
   const toman = Math.max(0, Number(mono?.reconnectToman ?? 1000));
   const tomanPerCoin = Math.max(1, Number(store?.tomanPerCoin ?? 200));
@@ -63,7 +64,8 @@ export async function requestReconnect(requester, chatId) {
     return { ok: false, reason: 'ALREADY_REQUESTED' };
   }
 
-  await sendText(target.tgId, tr(target.language, 'reconnect_ask'), {
+  await sendText(target.tgId, tr(target.language, 'reconnect_ask', { until: liveTime(target.language, req.expiresAt) }), {
+    parse_mode: 'HTML',
     reply_markup: inline([[
       btn(tr(target.language, 'btn_accept'), `recon:accept:${req.id}`),
       btn(tr(target.language, 'btn_decline'), `recon:decline:${req.id}`),
@@ -136,7 +138,7 @@ export async function respondReconnect(targetUser, reqId, accept) {
   const newChat = created.chat;
 
   if (requester && !requester.botBlocked) {
-    await sendText(requester.tgId, formatPartnerCard(requester.language, targetUser), {
+    await sendText(requester.tgId, await formatPartnerCard(requester.language, targetUser), {
       parse_mode: 'HTML',
       reply_markup: matchCardKeyboard(requester.language, newChat.id),
     });
@@ -144,7 +146,7 @@ export async function respondReconnect(targetUser, reqId, accept) {
       reply_markup: chatReplyKeyboard(requester.language),
     });
   }
-  await sendText(targetUser.tgId, formatPartnerCard(targetUser.language, requester ?? targetUser), {
+  await sendText(targetUser.tgId, await formatPartnerCard(targetUser.language, requester ?? targetUser), {
     parse_mode: 'HTML',
     reply_markup: matchCardKeyboard(targetUser.language, newChat.id),
   });

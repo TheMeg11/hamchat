@@ -44,8 +44,8 @@ test('Mini App endpoints enforce initData auth & RBAC', async () => {
   assert.ok(econ.note.includes('Stars'));
 
   await assert.rejects(
-    () => updateSettings({ section: 'monetization', value: { rose: 99, teddy: 50 } }, ownerCtx),
-    /ROSE_MUST_BE_5/,
+    () => updateSettings({ section: 'monetization', value: { rose: -1 } }, ownerCtx),
+    /INVALID_CONFIG:monetization.rose/,
   );
 
   const bk = await triggerBackup({}, ownerCtx);

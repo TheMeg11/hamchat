@@ -10,16 +10,15 @@ import {
   users,
   recentPairs,
   violationLogs,
-  bans,
   memberProfiles,
 } from '../schema.js';
 import { getSetting, getMediaRules, getModerationDictionary } from './config.js';
-import { debitCoins, creditCoins } from './economy.js';
+import { debitCoins, creditCoins, getMessageCost } from './economy.js';
 import { moderateText, sanitizeSnippet } from './moderation.js';
 import { getActiveChat, partnerIdOf } from './matching.js';
-import { sendText, sendMedia, editText } from './outbox.js';
+import { callApiSafe, sendText, sendMedia, editText } from './outbox.js';
 import { homeReplyKeyboard, btn, inline } from './keyboards.js';
-import { tr } from './i18n.js';
+import { reasonMessage, tr } from './i18n.js';
 import { maybeAwardFirstChatReferral } from './users.js';
 import { addSeconds, nowDate, formatInt } from './text.js';
 
@@ -59,24 +58,15 @@ async function applyViolation(user, chatId, reason, matched, snippet) {
     const modCfg = await getSetting('moderation');
     const ladder = Array.isArray(modCfg?.profanityEscalationHours) ? modCfg.profanityEscalationHours : [24, 168, 720, 0];
     const count = updated.profanityCount;
-    if (count >= 3) {
+    // Imported here because sanctions.js itself needs endChat from this file.
+    const { applyBan, sanctionBlock } = await import('./sanctions.js');
+    if (count >= 3 && !(await sanctionBlock(user, null))) {
       const idx = Math.min(ladder.length - 1, count - 3);
       const hours = Number(ladder[idx] ?? 24);
-      const expiresAt = hours > 0 ? addSeconds(nowDate(), hours * 3600) : null;
-      await db.insert(bans).values({
-        userId: user.id,
-        reason: `Automatic profanity escalation (#${count})`,
-        expiresAt,
-        active: true,
-      }).run();
-      await db.update(users)
-        .set({ status: 'banned', banCount: sql`${users.banCount} + 1` })
-        .where(eq(users.id, user.id))
-        .run();
-      return { banned: true, hours };
+      return { reason: 'auto_profanity', ...await applyBan(user, { hours, reason: 'auto_profanity' }) };
     }
   }
-  return { banned: false, hours: 0 };
+  return null;
 }
 
 async function updateLiveBalanceRow(chat, user) {
@@ -130,11 +120,7 @@ export async function relayChatMessage(sender, msg) {
   const mediaRules = await getMediaRules();
   const rule = mediaRules[media.msgType];
   if (rule && !rule.enabled) {
-    await sendText(sender.tgId, sender.language === 'en'
-      ? '🚫 This message type is currently disabled.'
-      : sender.language === 'ru'
-        ? '🚫 Этот тип сообщений отключён.'
-        : '🚫 ارسال این نوع پیام در حال حاضر غیرفعال است.');
+    await sendText(sender.tgId, reasonMessage(sender.language, 'MEDIA_DISABLED'));
     return { ok: false, reason: 'MEDIA_DISABLED' };
   }
   if (media.fileSize && rule && media.fileSize > rule.maxBytes) {
@@ -145,9 +131,7 @@ export async function relayChatMessage(sender, msg) {
   const appCfg = await getSetting('app');
   const maxLen = Math.max(100, Number(appCfg?.maxMessageLength ?? 4000));
   if (textContent.length > maxLen) {
-    await sendText(sender.tgId, sender.language === 'en'
-      ? `⚠️ Message too long (max ${maxLen} chars).`
-      : `⚠️ طول پیام بیش از حد مجاز است (حداکثر ${maxLen} کاراکتر).`);
+    await sendText(sender.tgId, tr(sender.language, 'msg_too_long', { max: maxLen }));
     return { ok: false, reason: 'TOO_LONG' };
   }
 
@@ -169,17 +153,21 @@ export async function relayChatMessage(sender, msg) {
         filterReason: res.reason,
         createdAt: nowDate(),
       }).run();
-      const viol = await applyViolation(sender, chat.id, res.reason, res.matched, textContent);
-      await sendText(sender.tgId, viol.banned
-        ? (sender.language === 'en' ? '🚫 Account temporarily suspended due to repeated violations.' : '🚫 حساب شما به دلیل تکرار تخلف مسدود شد.')
-        : (res.reason === 'profanity'
-          ? (sender.language === 'en' ? '⚠️ Your message was blocked due to inappropriate language.' : '⚠️ پیام شما به دلیل استفاده از کلمات نامناسب ارسال نشد.')
-          : (sender.language === 'en' ? '⚠️ Sharing links, phone numbers, or IDs is not allowed.' : '⚠️ ارسال لینک، شماره تماس یا آیدی مجاز نیست.')));
-      if (viol.banned) {
-        await endChat(chat.id, sender.id, 'moderation_ban');
+      const ban = await applyViolation(sender, chat.id, res.reason, res.matched, textContent);
+      if (ban) {
+        const { bannedText } = await import('./reportFlow.js');
+        await sendText(sender.tgId, bannedText(sender, ban), { parse_mode: 'HTML' });
+      } else {
+        await sendText(sender.tgId, reasonMessage(sender.language, res.reason));
       }
       return { ok: false, reason: res.reason };
     }
+  }
+
+  // Polls, dice and the like cannot be passed on.
+  if (media.msgType === 'text' && !textContent) {
+    await sendText(sender.tgId, reasonMessage(sender.language, 'MEDIA_DISABLED'));
+    return { ok: false, reason: 'MEDIA_DISABLED' };
   }
 
   // Economy: friend rooms are FREE; message pass holders are FREE; owners ARE charged (v2.22!)
@@ -190,8 +178,7 @@ export async function relayChatMessage(sender, msg) {
       .from(memberProfiles).where(eq(memberProfiles.userId, sender.id)).get();
     const hasPass = Boolean(prof?.messagePassUntil && prof.messagePassUntil.getTime() > Date.now());
     if (!hasPass) {
-      const econ = await getSetting('economy');
-      const cost = Math.max(0, Number(econ?.messageCost ?? 1));
+      const cost = await getMessageCost();
       if (cost > 0) {
         chargeRef = `msg:${chat.id}:${msg.message_id ?? Date.now()}:${sender.id}`;
         const debit = await debitCoins(sender.id, cost, 'message_cost', {
@@ -232,7 +219,6 @@ export async function relayChatMessage(sender, msg) {
     if (media.msgType === 'text') {
       delivered = await sendText(partner.tgId, textContent, { reply_parameters: replyParameters });
     } else if (media.msgType === 'location') {
-      const { callApiSafe } = await import('./outbox.js');
       delivered = await callApiSafe('sendLocation', {
         chat_id: partner.tgId,
         latitude: media.location.latitude,
@@ -240,7 +226,6 @@ export async function relayChatMessage(sender, msg) {
         ...(replyParameters ? { reply_parameters: replyParameters } : {}),
       }, { chatId: partner.tgId });
     } else if (media.msgType === 'contact') {
-      const { callApiSafe } = await import('./outbox.js');
       delivered = await callApiSafe('sendContact', {
         chat_id: partner.tgId,
         phone_number: media.contact.phone_number,
@@ -361,14 +346,15 @@ export async function endChat(chatId, actorUserId = null, reason = 'ended') {
 
   const cost = chat.kind === 'anon' ? await (await import('./reconnect.js')).reconnectCoinCost() : 0;
   for (const u of [uA, uB]) {
-    if (!u || u.botBlocked) continue;
+    // A banned member has already been told why.
+    if (!u || u.botBlocked || u.status === 'banned') continue;
     const key = reason === 'idle_timeout' ? 'chat_ended_idle'
       : Number(actorUserId) === u.id ? 'chat_ended_you' : 'chat_ended_partner';
     await sendText(u.tgId, tr(u.language, key), { reply_markup: homeReplyKeyboard(u.language) });
     // The one who pressed "next" is already being connected to somebody else.
     if (reason === 'next' && Number(actorUserId) === u.id) continue;
     const rows = [[btn(tr(u.language, 'btn_search'), 'search', { style: 'success' })]];
-    if (chat.kind === 'anon' && reason !== 'blocked') rows.push([btn(tr(u.language, 'btn_reconnect', { cost }), `m:recon:${chat.id}`)]);
+    if (chat.kind === 'anon' && !['blocked', 'banned'].includes(reason)) rows.push([btn(tr(u.language, 'btn_reconnect', { cost }), `m:recon:${chat.id}`)]);
     await sendText(u.tgId, tr(u.language, 'what_next'), { reply_markup: inline(rows) });
   }
   return chat;

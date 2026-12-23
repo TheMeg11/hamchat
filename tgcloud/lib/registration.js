@@ -10,7 +10,7 @@ import { getModerationDictionary, getSetting } from './config.js';
 import { awardAdGift } from './ads.js';
 import { genderLabel, tr } from './i18n.js';
 import { btn, inline, languageKeyboard } from './keyboards.js';
-import { checkDisplayName } from './moderation.js';
+import { checkProfanity } from './moderation.js';
 import { editText, sendText } from './outbox.js';
 import { MAX_PROFILE_MEDIA, addProfileMedia, addTelegramPhoto, listProfileMedia, sendProfile } from './profile.js';
 import { allowAction } from './rateGate.js';
@@ -40,7 +40,7 @@ async function ask(user, step, body, rows, messageId) {
 export async function validDisplayName(raw) {
   const name = normalizeDisplayName(raw);
   const dict = await getModerationDictionary();
-  return name.length >= 2 && checkDisplayName(name, dict.words, dict.allow).ok ? name : null;
+  return name.length >= 2 && checkProfanity(name, dict.words, dict.allow).ok ? name : null;
 }
 
 // Honors app.allowNewRegistrations; admins can always finish registering.

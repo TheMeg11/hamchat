@@ -3,6 +3,7 @@ import { asc, desc } from 'sdk/db';
 import { storePackages, promoCodes } from '../schema.js';
 import { requireEndpointAdmin } from '../lib/adminCore.js';
 import { getSetting } from '../lib/config.js';
+import { reconnectCoinCost } from '../lib/reconnect.js';
 import { SHOP_PRODUCTS, VISUAL_GIFTS, EMOJI_SETS } from '../lib/commerce.js';
 
 export default async function (_input, ctx) {
@@ -16,7 +17,7 @@ export default async function (_input, ctx) {
   return {
     packages,
     promos,
-    monetization,
+    monetization: { ...monetization, reconnectCoins: await reconnectCoinCost() },
     store,
     catalog: {
       products: SHOP_PRODUCTS,

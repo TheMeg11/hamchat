@@ -1,6 +1,7 @@
 // Trilingual UI helper (fa default, en, ru) — Telegram-only.
 import { STRINGS } from './i18nData.js';
 import { FLOW_STRINGS, reasonMessage } from './i18nFlows.js';
+import { gregorianToJalali, tehranDateTime } from './dates.js';
 import { digits, formatInt } from './text.js';
 
 export { reasonMessage };
@@ -50,6 +51,26 @@ export function tr(lang, key, vars = {}) {
     // Numbers are localized; anything that must stay verbatim is passed as text.
     return typeof vars[name] === 'number' ? digits(safeLang, formatInt(vars[name])) : String(vars[name]);
   });
+}
+
+// A date in the reader's calendar and language, in Tehran time.
+export function dateText(lang, date, { withTime = false } = {}) {
+  const [day, time] = tehranDateTime(date).split(/[ T]/);
+  const [gy, gm, gd] = day.split('-').map(Number);
+  const jalali = lang === 'en' || lang === 'ru' ? null : gregorianToJalali(gy, gm, gd);
+  const month = jalali ? JALALI_MONTHS.fa[jalali.jm - 1].replace(/^\S+ /, '') : monthName('gregorian', gm, lang);
+  const text = jalali ? `${jalali.jd} ${month} ${jalali.jy}` : `${gd} ${month} ${gy}`;
+  return digits(lang, withTime ? `${text}، ${time.slice(0, 5)}`.replace('،', jalali ? '،' : ',') : text);
+}
+
+const TIME_TAG_MAX_AHEAD = 1000 * 86400; // Telegram refuses dates further away than about three years
+
+// Telegram shows this as "3 days ago" or "in 5 hours" and keeps it running; apps
+// without support show the plain text inside.
+export function liveTime(lang, date, fallback = null) {
+  const unix = Math.floor(date.getTime() / 1000);
+  const text = fallback ?? dateText(lang, date, { withTime: date.getTime() > Date.now() });
+  return unix - Date.now() / 1000 > TIME_TAG_MAX_AHEAD ? text : `<tg-time unix="${unix}" format="r">${text}</tg-time>`;
 }
 
 export function genderLabel(gender, lang = 'fa') {

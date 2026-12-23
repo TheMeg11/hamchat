@@ -33,13 +33,14 @@ export async function getVisibleProfile(viewer, targetId) {
   return await load(await db.get(`SELECT u.id FROM users u WHERE u.id = :id AND ${LISTED}`, { ':me': viewer.id, ':id': id })) ?? null;
 }
 
-// People who already like the viewer first, then profiles with media, then the
+// People who already like the viewer first, then VIP, then profiles with media, then the
 // most recently online.
 export async function nextProfile(user) {
   const gender = user.browseFilter === 'male' || user.browseFilter === 'female' ? user.browseFilter : null;
   return await load(await db.get(
     `SELECT u.id FROM users u WHERE u.id != :me AND ${LISTED} AND ${NOT_ANSWERED} ${gender ? 'AND u.gender = :gender' : ''}
      ORDER BY ${LIKED_ME} DESC,
+       EXISTS (SELECT 1 FROM member_profiles mp WHERE mp.user_id = u.id AND mp.vip_until > :now) DESC,
        (EXISTS (SELECT 1 FROM profile_media p WHERE p.user_id = u.id) AND u.media_hidden = 0) DESC,
        u.last_seen_at DESC, u.id DESC LIMIT 1`,
     { ...params(user), ...(gender ? { ':gender': gender } : {}) },
@@ -72,8 +73,8 @@ export async function likeProfile(user, target) {
   await markViewed(user.id, target.id, 'like');
   const back = await db.select({ id: profileLikes.id }).from(profileLikes)
     .where(and(eq(profileLikes.likerId, target.id), eq(profileLikes.likedId, user.id))).get();
-  if (back) await addMutualFriend(user.id, target.id);
-  return { created: Boolean(created), mutual: Boolean(back) };
+  const friendship = back ? await addMutualFriend(user.id, target.id) : null;
+  return { created: Boolean(created), mutual: Boolean(back), friends: Boolean(friendship?.ok) };
 }
 
 // One like notice per hour is a reason to come back; more would be noise.

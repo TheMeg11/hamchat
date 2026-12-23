@@ -9,6 +9,7 @@ import { recordAdStart } from '../ads.js';
 import { deliverAnonMessage } from '../anonDm.js';
 import { relayChatMessage } from '../chat.js';
 import { handleChatAction } from '../chatScreens.js';
+import { EMOJI_SETS } from '../commerce.js';
 import { getSetting, getModerationDictionary } from '../config.js';
 import { ANSWER_MAX, saveAnswer } from '../dailyQuestion.js';
 import { markViewed } from '../discover.js';
@@ -20,6 +21,7 @@ import { getActiveChat } from '../matching.js';
 import { looksLikeFileId, sendFileLookup } from '../mediaInspect.js';
 import { moderateText } from '../moderation.js';
 import { sendText } from '../outbox.js';
+import { bannedText } from '../reportFlow.js';
 import { startBrowsing, startRandomChat, stopRandomChat } from '../randomChat.js';
 import { convertToCoins, requestWithdrawal } from '../refWallet.js';
 import {
@@ -30,16 +32,11 @@ import {
   showDailyQuestion, showFriends, showGamesHub, showHelp, showHomeMenu, showInvite, showMore, showProfile, showSettings,
 } from '../screens.js';
 import { ensureBotSetup } from '../setup.js';
+import { enterPromo } from '../storeScreens.js';
 import { createSupportTicket, showSupportMenu } from '../support.js';
 import { ensureUser, getActiveBan, isRegistered, nextRegistrationStep, resolveUser, setState, stateStartedAt } from '../users.js';
 import { normalizeBio } from '../validators.js';
 import { parseIntStrict } from '../text.js';
-
-export function bannedText(user, ban) {
-  return tr(user.language, 'banned_notice', {
-    reason: ban.reason, until: ban.expiresAt ? `\n⏳ ${ban.expiresAt.toISOString().slice(0, 16).replace('T', ' ')} UTC` : '',
-  });
-}
 
 // Every menu entry, by the name used for reply buttons and commands.
 const ACTIONS = {
@@ -48,7 +45,7 @@ const ACTIONS = {
   anon_hub: showAnonHub,
   profile: showProfile,
   games_hub: showGamesHub,
-  friends: showFriends,
+  friends: (user) => showFriends(user),
   coins: showCoins,
   home_more: showMore,
   settings: showSettings,
@@ -85,7 +82,7 @@ async function handleAction(user, action) {
 
 const step = {
   async anon_lookup(user, msg, text) {
-    const target = await resolveUser(text);
+    const target = await resolveUser(text, { internalIds: false });
     const key = !target || target.status !== 'active' || !isRegistered(target) ? 'anon_target_missing' : target.id === user.id ? 'anon_target_self' : null;
     if (key) return await sendText(user.tgId, tr(user.language, key), cancelKeyboard(user));
     return await askAnonMessage(user, target);
@@ -133,6 +130,9 @@ const step = {
     }
     await setState(user.id, null);
     return await sellCoins(user, coins, null, 'custom');
+  },
+  async promo_code(user, msg, text) {
+    if (await enterPromo(user, text)) await setState(user.id, null);
   },
   async rw_convert(user, msg, text) {
     await setState(user.id, null);
@@ -211,7 +211,9 @@ export async function routeMessage(msg) {
     const { user } = await ensureUser(msg.from);
     const lang = user?.language ?? 'fa';
     if (res.ok && !res.duplicate) {
-      await sendText(msg.from.id, tr(lang, 'payment_success', { coins: Number(res.order.coins) }));
+      const set = EMOJI_SETS[String(res.order.packageId ?? '').replace(/^emoji:/, '')];
+      await sendText(msg.from.id, set ? tr(lang, 'emoji_bought', { name: `${set.emoji} ${set[lang]}` })
+        : tr(lang, 'payment_success', { coins: Number(res.order.coins) }), { effect: 'party' });
     } else if (!res.ok) {
       console.error('Stars settlement rejected:', res.reason);
       await sendText(msg.from.id, tr(lang, res.reason === 'INVALID_PAYMENT' ? 'payment_invalid' : 'payment_review'));
@@ -238,6 +240,7 @@ export async function routeMessage(msg) {
     else if (user.state?.step === 'support_compose' && text && !isCommand) await submitSupport(user, text);
     else {
       await sendText(user.tgId, bannedText(user, ban), {
+        parse_mode: 'HTML',
         reply_markup: inline([[btn(tr(lang, 'btn_support'), 'support:new')]]),
       });
     }
@@ -275,8 +278,9 @@ export async function routeMessage(msg) {
   // Armed admin steps run before menu buttons and the chat relay.
   if (user.state?.step?.startsWith('adm_') && !isCommand && await handleAdminTextStep(user, msg)) return;
 
+  const writingToSupport = user.state?.step === 'support_compose' && text && !isCommand && !actionForLabel(text);
   const app = await getSetting('app');
-  if (app?.maintenanceMode && !(await getAdminRole(user.tgId))) {
+  if (app?.maintenanceMode && !writingToSupport && !(await getAdminRole(user.tgId))) {
     await sendText(user.tgId, app.maintenanceMessage || tr(lang, 'maintenance'));
     return;
   }
@@ -294,7 +298,7 @@ export async function routeMessage(msg) {
     return;
   }
 
-  if (user.state?.step === 'support_compose' && text && !isCommand && !actionForLabel(text)) return await submitSupport(user, text);
+  if (writingToSupport) return await submitSupport(user, text);
 
   if (!registered) {
     if (await registrationClosed(user)) return;

@@ -3,9 +3,9 @@
 // Bootstrap owner IDs once via:
 //   await kv.set('config:owner_ids', [123456789])
 import { db, kv, cache } from 'sdk';
-import { eq } from 'sdk/db';
+import { and, eq, inArray } from 'sdk/db';
 import { appSettings, mediaTypes, rolePermissions, dictionaryWords, allowlistPhrases, storePackages } from '../schema.js';
-import { DEFAULT_DICTIONARY, DEFAULT_ALLOWLIST } from './profanity.js';
+import { DEFAULT_DICTIONARY, DEFAULT_ALLOWLIST, RETIRED_WORDS } from './profanity.js';
 
 export const BOT_SETUP_VERSION = '5.0.0';
 export const SCHEMA_VERSION = '4.0.0';
@@ -21,22 +21,20 @@ export const DEFAULT_SETTINGS = {
     initialReward: 20,
     messageCost: 1,
     dailyBonus: 5,
-    genderFilterMatchCost: 5,
     referralRewardPerParty: 50,
-    nameChangeCost: 10,
-    ageChangeCost: 10,
     birthdayReward: 10,
     freeProfileMessages: 10,
     dailyQuestionReward: 3,
+    dailyStreakMax: 9, // most extra coins a claim streak can add
+    // null = same price as a chat message
+    anonMessageCost: null,
+    profileMessageCost: null,
     referralCommissionPercent: 20,
     referralMinWithdrawToman: 100000,
     updatedBy: 'system',
     updatedAt: null,
   },
   growth: {
-    rescueEnabled: true,
-    rescueMaxPerDay: 200,
-    reminderHours: [6, 24, 72],
     maxFriends: 50,
     updatedBy: 'system',
     updatedAt: null,
@@ -47,7 +45,6 @@ export const DEFAULT_SETTINGS = {
     searchTimeoutSec: 300,
     idleTimeoutSec: 900,
     repeatMatchCooldownMin: 30,
-    genderFilterEnabled: true,
   },
   moderation: {
     blockUrls: true,
@@ -68,31 +65,20 @@ export const DEFAULT_SETTINGS = {
   },
   app: {
     maintenanceMode: false,
-    maintenanceMessage: 'سیستم در حال به‌روزرسانی است.',
+    maintenanceMessage: '', // empty = the built-in text in the member's language
     allowNewRegistrations: true,
     enableReferralSystem: true,
     enableDailyRewards: true,
     enableGenderFilter: true,
-    enableSupportTickets: true,
-    defaultLanguage: 'fa',
     maxMessageLength: 4000,
-    // Support is handled by durable in-bot tickets; no unrelated bot handle.
-    supportBotHandle: '',
     paymentsTelegramEnabled: true,
   },
   privacy: {
     chatRetentionDays: 30,
-    accountDeletionGraceHours: 0,
-    deleteChatsOnAccountDeletion: true,
-    privacyPolicyFa: '',
-    rulesFa: '',
-    autoPurgeSchedule: 'daily',
   },
   backup: {
     autoBackupEnabled: true,
-    scheduleTimeUtc: '23:30', // 03:00 Tehran
     retentionDays: 90,
-    lastRunDate: '',
   },
   store: {
     tomanPerCoin: 200,
@@ -104,9 +90,11 @@ export const DEFAULT_SETTINGS = {
   },
   monetization: {
     enabled: true,
-    games: 25,
     theme_ocean: 15,
     theme_garden: 15,
+    theme_blossom: 20,
+    theme_fire: 30,
+    theme_galaxy: 40,
     rose: 5,
     candy: 6,
     heart: 7,
@@ -117,10 +105,8 @@ export const DEFAULT_SETTINGS = {
     bouquet: 25,
     teddy: 50,
     reconnectToman: 1000,
-    firstBaseCoins: 100,
-    firstBonusPct: 50,
+    reconnectCoins: null, // null = reconnectToman converted with store.tomanPerCoin
     emojiStars: 1,
-    emojiToman: 1000,
   },
 };
 
@@ -150,17 +136,24 @@ export const ROLE_DEFAULT_PERMISSIONS = {
 // when an older role_permissions row still contains them.
 export const OWNER_ONLY_PERMISSIONS = ['payments.refund', 'chats.view_all', 'admins.manage'];
 
-// Permissions the owner can assign to a role from the Mini App.
+// Permissions the owner can assign to a role or a single admin from the Mini App.
 export const ASSIGNABLE_PERMISSIONS = [
   'dashboard.view', 'economy.view', 'monitoring.view', 'audit.view',
   'users.view', 'users.edit', 'users.ban', 'users.coins',
   'reports.view', 'reports.resolve', 'chats.view_reported', 'moderation.manage',
   'support.view', 'support.reply',
-  'broadcast.send',
+  'broadcast.send', 'ads.manage',
   'payments.view', 'withdrawals.manage', 'store.manage', 'economy.configure',
   'matching.configure', 'media.configure', 'settings.manage',
   'backups.view', 'backups.create', 'monitoring.manage',
 ];
+
+// An action is useless without the page it lives on, so they switch together.
+export const PERMISSION_NEEDS = {
+  'users.edit': 'users.view', 'users.ban': 'users.view', 'users.coins': 'users.view',
+  'reports.resolve': 'reports.view', 'chats.view_reported': 'reports.view',
+  'support.reply': 'support.view', 'backups.create': 'backups.view', 'monitoring.manage': 'monitoring.view',
+};
 
 export const ADMIN_ROLES = ['senior_admin', 'moderator', 'support'];
 
@@ -181,11 +174,12 @@ export const MEDIA_KEYS = [
   'sticker', 'animation', 'location', 'contact', 'video_note', 'poll',
 ];
 
+// Bigger packs carry a bonus (7, 14 and 20 percent) over 20 coins per Star.
 export const DEFAULT_STORE_PACKAGES = [
   { id: 'pack_100', labelFa: '🪙 ۱۰۰ سکه', labelEn: '🪙 100 Coins', labelRu: '🪙 100 монет', coins: 100, starsPrice: 5, sortOrder: 1, active: true },
-  { id: 'pack_300', labelFa: '🪙 ۳۰۰ سکه', labelEn: '🪙 300 Coins', labelRu: '🪙 300 монет', coins: 300, starsPrice: 15, sortOrder: 2, active: true },
-  { id: 'pack_700', labelFa: '🪙 ۷۰۰ سکه', labelEn: '🪙 700 Coins', labelRu: '🪙 700 монет', coins: 700, starsPrice: 35, sortOrder: 3, active: true },
-  { id: 'pack_1500', labelFa: '💎 ۱۵۰۰ سکه', labelEn: '💎 1500 Coins', labelRu: '💎 1500 монет', coins: 1500, starsPrice: 75, sortOrder: 4, active: true },
+  { id: 'pack_300', labelFa: '🪙 ۳۲۰ سکه', labelEn: '🪙 320 Coins', labelRu: '🪙 320 монет', coins: 320, starsPrice: 15, sortOrder: 2, active: true },
+  { id: 'pack_700', labelFa: '🪙 ۸۰۰ سکه', labelEn: '🪙 800 Coins', labelRu: '🪙 800 монет', coins: 800, starsPrice: 35, sortOrder: 3, active: true },
+  { id: 'pack_1500', labelFa: '💎 ۱۸۰۰ سکه', labelEn: '💎 1800 Coins', labelRu: '💎 1800 монет', coins: 1800, starsPrice: 75, sortOrder: 4, active: true },
 ];
 
 export const AUDIENCE_LABELS = {
@@ -214,9 +208,10 @@ function assertNonNegativeInt(value, label, { min = 0, max = Number.MAX_SAFE_INT
 export function validateSettingsSection(key, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('INVALID_CONFIG_SECTION');
   if (key === 'economy') {
-    for (const field of ['initialReward', 'messageCost', 'dailyBonus', 'genderFilterMatchCost', 'referralRewardPerParty', 'nameChangeCost', 'ageChangeCost', 'birthdayReward', 'freeProfileMessages', 'dailyQuestionReward', 'referralMinWithdrawToman']) {
+    for (const field of ['initialReward', 'messageCost', 'dailyBonus', 'referralRewardPerParty', 'birthdayReward', 'freeProfileMessages', 'dailyQuestionReward', 'anonMessageCost', 'profileMessageCost', 'referralMinWithdrawToman']) {
       assertNonNegativeInt(value[field], `economy.${field}`);
     }
+    assertNonNegativeInt(value.dailyStreakMax, 'economy.dailyStreakMax', { max: 9 });
     assertNonNegativeInt(value.referralCommissionPercent, 'economy.referralCommissionPercent', { max: 100 });
   }
   if (key === 'store') {
@@ -240,7 +235,6 @@ export function validateSettingsSection(key, value) {
     assertNonNegativeInt(value.emojiStars, 'monetization.emojiStars', { min: 1 });
   }
   if (key === 'growth') {
-    assertNonNegativeInt(value.rescueMaxPerDay, 'growth.rescueMaxPerDay');
     assertNonNegativeInt(value.maxFriends, 'growth.maxFriends', { min: 1 });
   }
   if (key === 'backup') assertNonNegativeInt(value.retentionDays, 'backup.retentionDays', { min: 1 });
@@ -259,9 +253,6 @@ export function validateSettingsSection(key, value) {
   }
   if (key === 'privacy') assertNonNegativeInt(value.chatRetentionDays, 'privacy.chatRetentionDays', { min: 7, max: 3650 });
   if (key === 'app') assertNonNegativeInt(value.maxMessageLength, 'app.maxMessageLength', { min: 100, max: 4096 });
-  if (key === 'app' && value.defaultLanguage && !['fa', 'en', 'ru'].includes(value.defaultLanguage)) {
-    throw new Error('INVALID_CONFIG:app.defaultLanguage');
-  }
   return true;
 }
 
@@ -374,8 +365,29 @@ export async function invalidateModerationDictionary() {
   await cache.delete('cfg:mod_dict');
 }
 
+// Corrects data that earlier versions wrote. Runs once; anything the owner has
+// changed since (another price, a rewritten message) is left alone.
+const UPGRADE_KV_KEY = 'upgrade:2026-12-store-and-filter';
+const OLD_PACK_COINS = { pack_300: [300, 15], pack_700: [700, 35], pack_1500: [1500, 75] };
+
+async function upgradeStoredDefaults() {
+  if (await kv.get(UPGRADE_KV_KEY)) return;
+  for (const [id, [coins, starsPrice]] of Object.entries(OLD_PACK_COINS)) {
+    const { labelFa, labelEn, labelRu, coins: next } = DEFAULT_STORE_PACKAGES.find((pkg) => pkg.id === id);
+    await db.update(storePackages).set({ labelFa, labelEn, labelRu, coins: next })
+      .where(and(eq(storePackages.id, id), eq(storePackages.coins, coins), eq(storePackages.starsPrice, starsPrice))).run();
+  }
+  await db.delete(dictionaryWords).where(inArray(dictionaryWords.word, RETIRED_WORDS)).run();
+  await db.insert(dictionaryWords).values(DEFAULT_DICTIONARY.map(({ word, severity, action }) => ({ word, severity, action })))
+    .onConflictDoNothing({ target: dictionaryWords.word }).run();
+  await invalidateModerationDictionary();
+  const app = await getSetting('app');
+  if (app?.maintenanceMessage === 'سیستم در حال به‌روزرسانی است.') await setSetting('app', { ...app, maintenanceMessage: '' });
+  await kv.set(UPGRADE_KV_KEY, true);
+}
+
 export async function seedDefaults() {
-  const seeded = await cache.get('cfg:seeded_v4');
+  const seeded = await cache.get('cfg:seeded_v5');
   if (seeded) return;
   await db.insert(appSettings).values({ key: 'schema_version', value: SCHEMA_VERSION, updatedAt: new Date() })
     .onConflictDoUpdate({ target: appSettings.key, set: { value: SCHEMA_VERSION, updatedAt: new Date() } }).run();
@@ -423,5 +435,6 @@ export async function seedDefaults() {
       .onConflictDoNothing({ target: allowlistPhrases.phrase })
       .run();
   }
-  await cache.set('cfg:seeded_v4', true, { ttl: 3600 });
+  await upgradeStoredDefaults();
+  await cache.set('cfg:seeded_v5', true, { ttl: 3600 });
 }

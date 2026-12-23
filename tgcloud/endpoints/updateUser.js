@@ -3,9 +3,10 @@ import { eq, and } from 'sdk/db';
 import { users, adminNotes, adminTags, userPins } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
 import {
-  applyGrant, banUser, closeUserActivity, grantPreview, loadTarget, notifyUser,
-  operationKey, requireReason, sanctionBlock, unbanUser,
+  applyGrant, banUser, grantPreview, loadTarget, notifyUser,
+  operationKey, requireReason, unbanUser,
 } from '../lib/adminOps.js';
+import { closeUserActivity, sanctionBlock } from '../lib/sanctions.js';
 import { creditCoins, debitCoins } from '../lib/economy.js';
 import { clearProfileMedia } from '../lib/profile.js';
 import { allowAction } from '../lib/rateGate.js';

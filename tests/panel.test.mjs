@@ -5,8 +5,10 @@ import { resetDb, kv, db, apiCalls } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
 import { adClicks, auditLogs, bans, botAdmins, chatMessages, chats, payments, profileMedia, reports, rolePermissions, users, withdrawalRequests } from '../tgcloud/schema.js';
 import { getSetting, seedDefaults, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
+import { getProductPrice } from '../tgcloud/lib/commerce.js';
+import { reconnectCoinCost } from '../tgcloud/lib/reconnect.js';
 import { ensureUser, getActiveBan } from '../tgcloud/lib/users.js';
-import { createStarOrder, settleStarPayment } from '../tgcloud/lib/economy.js';
+import { createStarOrder, getMessageCost, settleStarPayment } from '../tgcloud/lib/economy.js';
 
 const endpoints = {};
 for (const file of fs.readdirSync(new URL('../tgcloud/endpoints/', import.meta.url))) {
@@ -37,7 +39,7 @@ test('owner-only operations stay closed to every role, even with a stale permiss
   await db.insert(botAdmins).values({ tgId: 6001, role: 'senior_admin', active: true, addedById: 100001 }).run();
   await db.insert(rolePermissions).values({ role: 'senior_admin', permissions: ['dashboard.view', 'payments.refund', 'chats.view_all', 'admins.manage'] })
     .onConflictDoUpdate({ target: rolePermissions.role, set: { permissions: ['dashboard.view', 'payments.refund', 'chats.view_all', 'admins.manage'] } }).run();
-  for (const name of ['getChats', 'getChatMessages', 'manageChat', 'getAdmins', 'manageAdmin', 'getAds', 'manageAd', 'refundPayment', 'exportUserMessages']) {
+  for (const name of ['getChats', 'getChatMessages', 'manageChat', 'getAdmins', 'manageAdmin', 'refundPayment', 'exportUserMessages']) {
     await assert.rejects(() => endpoints[name]({ id: 1, paymentId: 1, userId: 1 }, as(6001)), code('OWNER_ONLY'), name);
   }
   const dash = await endpoints.getDashboard({}, as(6001));
@@ -124,6 +126,68 @@ test('owner manages admins and role permissions; owner-only permissions cannot b
   await endpoints.manageAdmin({ action: 'update', id: admins[0].id, active: false }, OWNER);
   await assert.rejects(() => endpoints.getDashboard({}, as(6001)), code('FORBIDDEN'));
   await assert.rejects(() => endpoints.manageAdmin({ action: 'add', user: '100001', role: 'support' }, OWNER), code('TARGET_IS_OWNER'));
+});
+
+test('each admin has their own switches, independent of the role and of other admins', async () => {
+  await account(6001);
+  await account(6002);
+  const { id } = await endpoints.manageAdmin({ action: 'add', user: '6001', role: 'support' }, OWNER);
+  await endpoints.manageAdmin({ action: 'add', user: '6002', role: 'support' }, OWNER);
+  const flip = (permission, on) => endpoints.manageAdmin({ action: 'set_permission', id, permission, on }, OWNER);
+
+  await assert.rejects(() => endpoints.getAds({}, as(6001)), code('FORBIDDEN'));
+  await flip('ads.manage', true);
+  await endpoints.getAds({}, as(6001));
+  await assert.rejects(() => endpoints.getAds({}, as(6002)), code('FORBIDDEN'));
+
+  // A switch brings the page it needs, and closing the page closes its actions.
+  assert.ok((await flip('reports.resolve', true)).permissions.includes('reports.view'));
+  assert.equal((await flip('reports.view', false)).permissions.includes('reports.resolve'), false);
+  await flip('users.view', false);
+  await assert.rejects(() => endpoints.getUsers({}, as(6001)), code('FORBIDDEN'));
+  assert.equal((await endpoints.getDashboard({}, as(6001))).permissions.includes('users.view'), false);
+
+  for (const permission of ['payments.refund', 'chats.view_all', 'admins.manage', '*', 'dashboard.view']) {
+    await assert.rejects(() => flip(permission, true), code('INVALID_INPUT'), permission);
+  }
+  await assert.rejects(() => endpoints.manageAdmin({ action: 'set_permission', id, permission: 'users.view', on: true }, as(6001)), code('OWNER_ONLY'));
+
+  // The role's defaults no longer reach a customised admin until they are reset.
+  await endpoints.manageAdmin({ action: 'set_permissions', role: 'support', permissions: ['broadcast.send'] }, OWNER);
+  await assert.rejects(() => endpoints.getBroadcasts({}, as(6001)), code('FORBIDDEN'));
+  await endpoints.getBroadcasts({}, as(6002));
+  await endpoints.manageAdmin({ action: 'reset_permissions', id }, OWNER);
+  await endpoints.getBroadcasts({}, as(6001));
+
+  // Editing the note keeps the switches; a new role starts from its own defaults.
+  await flip('ads.manage', true);
+  await endpoints.manageAdmin({ action: 'update', id, role: 'support', note: 'شیفت شب' }, OWNER);
+  assert.equal((await row(botAdmins, id)).permissions.includes('ads.manage'), true);
+  await endpoints.manageAdmin({ action: 'update', id, role: 'moderator' }, OWNER);
+  assert.equal((await row(botAdmins, id)).permissions, null);
+});
+
+test('a stale owner-only permission on one admin never opens anything', async () => {
+  await db.insert(botAdmins).values({ tgId: 6001, role: 'support', permissions: ['*', 'chats.view_all', 'dashboard.view'], active: true, addedById: 100001 }).run();
+  assert.deepEqual((await endpoints.getDashboard({}, as(6001))).permissions, ['dashboard.view']);
+  await assert.rejects(() => endpoints.getChats({}, as(6001)), code('OWNER_ONLY'));
+});
+
+test('the owner sets every price, and one price never moves another', async () => {
+  const save = (section, value) => endpoints.updateSettings({ section, value }, OWNER);
+  await save('monetization', { rose: 9, teddy: 20, heart: 70, vip30: 0 });
+  assert.deepEqual(await Promise.all(['rose', 'teddy', 'heart', 'vip30'].map(getProductPrice)), [9, 20, 70, 0]);
+
+  assert.equal(await reconnectCoinCost(), (await endpoints.getCommerce({}, OWNER)).monetization.reconnectCoins);
+  await save('monetization', { reconnectCoins: 0 });
+  assert.equal(await reconnectCoinCost(), 0);
+
+  await save('economy', { messageCost: 3 });
+  assert.deepEqual(await Promise.all(['chat', 'anon', 'profile'].map(getMessageCost)), [3, 1, 1]);
+  await save('economy', { anonMessageCost: 4, profileMessageCost: 0 });
+  assert.deepEqual(await Promise.all(['chat', 'anon', 'profile'].map(getMessageCost)), [3, 4, 0]);
+  const { settings } = await endpoints.getSettings({}, OWNER);
+  assert.equal(settings.economy.anonMessageCost, 4);
 });
 
 test('limited admins cannot sanction another admin or the owner', async () => {

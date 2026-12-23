@@ -27,7 +27,17 @@ import { runLogicalBackup } from './backup.js';
 import { sendText } from './outbox.js';
 import { handleSupportAdminText } from './support.js';
 import { inline, btn, webAppBtn } from './keyboards.js';
-import { escapeHtml, formatInt, parseIntStrict } from './text.js';
+import { escapeHtml, formatInt, newToken, parseIntStrict } from './text.js';
+
+const FAILURES = {
+  TARGET_IS_OWNER: 'این کار روی مالک ربات انجام نمی‌شود.',
+  TARGET_IS_ADMIN: 'فقط مالک می‌تواند این کار را روی یک مدیر انجام دهد.',
+  NOT_FOUND: 'پیدا نشد.',
+  NOT_PENDING: 'قبلاً به آن رسیدگی شده است.',
+  INSUFFICIENT_COINS: 'سکهٔ کاربر برای این کم‌کردن کافی نیست.',
+};
+const failure = (reason) => `⚠️ ${FAILURES[reason] ?? `انجام نشد (${reason}).`}`;
+const BAN_HOURS = [[24, '۲۴ ساعت'], [168, '۷ روز'], [0, 'برای همیشه']];
 
 export async function showAdminHome(adminUser) {
   const role = await getAdminRole(adminUser.tgId);
@@ -141,7 +151,7 @@ export async function handleAdminCallback(adminUser, data) {
       }
       const res = await decideReport(Number(repId), action, adminUser.tgId, 'bot admin action');
       await logAudit(adminUser.tgId, role, `reports.${action}`, 'report', repId, res);
-      await sendText(adminUser.tgId, res.ok ? `✅ گزارش #${repId} با تصمیم «${action}» بسته شد.` : `⚠️ خطا: ${res.reason}`);
+      await sendText(adminUser.tgId, res.ok ? `✅ گزارش #${repId} با تصمیم «${action}» بسته شد.` : failure(res.reason));
       return true;
     }
     if (data === 'adm:bc_new') {
@@ -226,16 +236,23 @@ export async function handleAdminCallback(adminUser, data) {
       return await handleSupportAdminCallback(adminUser, data);
     }
     if (data.startsWith('adm:ban:')) {
-      const uid = Number(data.slice('adm:ban:'.length));
+      const [uid, hours] = data.slice('adm:ban:'.length).split(':').map(Number);
       if (!(await hasPermission(adminUser.tgId, 'users.ban'))) {
         await sendText(adminUser.tgId, '⛔ دسترسی مسدودسازی کاربر ندارید.');
         return true;
       }
       const target = await getUserById(uid);
+      // The first tap only asks for how long; choosing a duration confirms the ban.
+      if (target && !BAN_HOURS.some(([h]) => h === hours)) {
+        await sendText(adminUser.tgId, `🚫 «${target.displayName}» (#${uid}) برای چه مدت مسدود شود؟`, { reply_markup: inline([
+          BAN_HOURS.map(([h, label]) => btn(label, `adm:ban:${uid}:${h}`, { style: 'danger' })), [btn('❌ لغو', 'adm:home')],
+        ]) });
+        return true;
+      }
       const res = target
-        ? await banUser({ tgId: adminUser.tgId, role }, target, { hours: 0, reason: 'تصمیم مدیریت' })
+        ? await banUser({ tgId: adminUser.tgId, role }, target, { hours, reason: 'تصمیم مدیریت' })
         : { ok: false, reason: 'NOT_FOUND' };
-      await sendText(adminUser.tgId, res.ok ? `🚫 کاربر #${uid} مسدود شد.` : `⚠️ خطا: ${res.reason}`);
+      await sendText(adminUser.tgId, res.ok ? `🚫 کاربر #${uid} مسدود شد.` : failure(res.reason));
       return true;
     }
     if (data.startsWith('adm:unban:')) {
@@ -246,7 +263,28 @@ export async function handleAdminCallback(adminUser, data) {
       }
       const target = await getUserById(uid);
       const res = target ? await unbanUser({ tgId: adminUser.tgId, role }, target) : { ok: false, reason: 'NOT_FOUND' };
-      await sendText(adminUser.tgId, res.ok ? `✅ کاربر #${uid} رفع مسدودیت شد.` : `⚠️ خطا: ${res.reason}`);
+      await sendText(adminUser.tgId, res.ok ? `✅ کاربر #${uid} رفع مسدودیت شد.` : failure(res.reason));
+      return true;
+    }
+    if (data === 'adm:coins_confirm') {
+      const st = adminUser.state;
+      if (st?.step !== 'adm_coins_confirm') {
+        await sendText(adminUser.tgId, '⚠️ این تغییر منقضی شده است.');
+        return true;
+      }
+      await setState(adminUser.id, null);
+      if (!(await hasPermission(adminUser.tgId, 'users.coins'))) {
+        await sendText(adminUser.tgId, '⛔ دسترسی تغییر سکه ندارید.');
+        return true;
+      }
+      const { targetUserId, delta, reason, opId } = st;
+      const options = { note: `${adminUser.tgId}: ${reason}`.slice(0, 200), reference: `admadj:${opId}` };
+      const res = delta > 0
+        ? await creditCoins(targetUserId, delta, 'admin_adjust', options)
+        : await debitCoins(targetUserId, -delta, 'admin_adjust', { ...options, applyFeePolicy: false });
+      await logAudit(adminUser.tgId, role, 'users.coins_adjusted', 'user', String(targetUserId), { delta, reason, ok: res.ok });
+      await sendText(adminUser.tgId, res.ok
+        ? `✅ موجودی جدید کاربر #${targetUserId}: <b>${formatInt(res.balance)}</b> سکه` : failure(res.reason), { parse_mode: 'HTML' });
       return true;
     }
     if (data.startsWith('adm:coins:')) {
@@ -256,7 +294,7 @@ export async function handleAdminCallback(adminUser, data) {
         return true;
       }
       await setState(adminUser.id, { step: 'adm_adjust_coins', targetUserId: uid });
-      await sendText(adminUser.tgId, '🪙 مقدار تغییر سکه را بفرستید (مثلاً +50 یا -20):');
+      await sendText(adminUser.tgId, '🪙 مقدار و دلیل را در یک پیام بفرستید. مثلاً:\n+50 جبران خطای ربات');
       return true;
     }
     if (data.startsWith('adm:export:')) {
@@ -327,23 +365,22 @@ export async function handleAdminTextStep(adminUser, msg) {
     }
 
     if (st.step === 'adm_adjust_coins') {
-      const delta = parseIntStrict(msg.text ?? '');
-      await setState(adminUser.id, null);
       if (!(await hasPermission(adminUser.tgId, 'users.coins'))) {
+        await setState(adminUser.id, null);
         await sendText(adminUser.tgId, '⛔ دسترسی تغییر سکه ندارید.');
         return true;
       }
-      if (delta === null || delta === 0 || Math.abs(delta) > 1000000) {
-        await sendText(adminUser.tgId, '⚠️ عدد نامعتبر است. مثلاً +50 یا -20.');
+      const [amount, ...words] = String(msg.text ?? '').trim().split(/\s+/);
+      const delta = parseIntStrict(amount.replace(/^\+/, ''));
+      const reason = words.join(' ').slice(0, 300);
+      if (!delta || Math.abs(delta) > 1000000 || reason.length < 3) {
+        await sendText(adminUser.tgId, '⚠️ عدد و دلیل را با هم بفرستید. مثلاً: +50 جبران خطای ربات (یا /cancel)');
         return true;
       }
-      const res = delta > 0
-        ? await creditCoins(st.targetUserId, delta, 'admin_adjust', { note: `by ${adminUser.tgId}` })
-        : await debitCoins(st.targetUserId, -delta, 'admin_adjust', { note: `by ${adminUser.tgId}`, applyFeePolicy: false });
-      await logAudit(adminUser.tgId, role, 'users.coins_adjusted', 'user', String(st.targetUserId), { delta, res });
-      await sendText(adminUser.tgId, res.ok
-        ? `✅ موجودی جدید کاربر #${st.targetUserId}: <b>${formatInt(res.balance)}</b> سکه`
-        : `⚠️ عملیات ناموفق: ${res.reason}`, { parse_mode: 'HTML' });
+      await setState(adminUser.id, { step: 'adm_coins_confirm', targetUserId: st.targetUserId, delta, reason, opId: newToken(10) });
+      await sendText(adminUser.tgId,
+        `🪙 کاربر #${st.targetUserId}\n${delta > 0 ? 'افزودن' : 'کم کردن'} <b>${formatInt(Math.abs(delta))}</b> سکه\nدلیل: ${escapeHtml(reason)}\n\nانجام شود؟`,
+        { parse_mode: 'HTML', reply_markup: inline([[btn('✅ تأیید', 'adm:coins_confirm'), btn('❌ لغو', 'adm:home')]]) });
       return true;
     }
 

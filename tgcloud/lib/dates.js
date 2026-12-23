@@ -205,11 +205,8 @@ export function tehranDayStart(now = new Date()) {
   return Math.floor((sec + 12600) / 86400) * 86400 - 12600;
 }
 
-export function isBirthdayToday(birthMonth, birthDay, now = new Date()) {
-  if (!birthMonth || !birthDay) return false;
-  const today = tehranMonthDay(now);
-  return today.month === birthMonth && today.day === birthDay;
-}
+// When the Tehran day ends: the next daily bonus and question of the day.
+export const nextTehranMidnight = (now = new Date()) => new Date((tehranDayStart(now) + 86400) * 1000);
 
 export function currentTehranJalaliYear(now = new Date()) {
   const today = tehranMonthDay(now);

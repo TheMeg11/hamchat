@@ -76,11 +76,11 @@ function coinSheet(user) {
   });
 }
 function grantSheet(user) {
-  const label = { vip: 'اشتراک VIP', pass: 'پاس پیام رایگان' };
+  const label = { vip: 'اشتراک VIP', pass: 'پیام بی‌نهایت' };
   moneySheet({
-    title: 'اشتراک و پاس پیام',
+    title: 'VIP و پیام بی‌نهایت',
     fields: [
-      { name: 'kind', label: 'نوع', type: 'choice', options: [['vip', 'VIP'], ['pass', 'پاس پیام رایگان']] },
+      { name: 'kind', label: 'نوع', type: 'choice', options: [['vip', 'VIP'], ['pass', 'پیام بی‌نهایت']] },
       { name: 'days', label: 'تعداد روز', type: 'number', required: true, min: 0, maxValue: 3650, value: 30, hint: 'به زمان باقی‌مانده اضافه می‌شود. عدد ۰ اشتراک را لغو می‌کند.' },
     ],
     call: (v, extra) => update(user.id, 'grant', { ...v, ...extra }),
@@ -144,8 +144,8 @@ function overview(d) {
       kv('سن و جنسیت', `${u.age ? `${num(u.age)} ساله` : 'سن نامشخص'} · ${GENDER[u.gender] ?? 'نامشخص'}`),
       kv('زبان و شهر', `${LANGS[u.language] ?? u.language ?? '—'}${u.city ? ` · ${u.city}` : ''}`),
       kv('عضویت', dateOnly(u.registeredAt)), kv('آخرین بازدید', ago(u.lastSeenAt)),
-      kv('VIP', memberUntil(d.profile?.vipUntil)), kv('پاس پیام رایگان', memberUntil(d.profile?.messagePassUntil)),
-      d.adCampaign && cell({ icon: 'link', tone: 'green', title: d.adCampaign.code, sub: 'با این لینک تبلیغاتی آمده', ...(isOwner() ? { act: 'open', data: { page: 'ad', id: d.adCampaign.id } } : {}) }),
+      kv('VIP', memberUntil(d.profile?.vipUntil)), kv('پیام بی‌نهایت', memberUntil(d.profile?.messagePassUntil)),
+      d.adCampaign && cell({ icon: 'link', tone: 'green', title: d.adCampaign.code, sub: 'با این لینک تبلیغاتی آمده', ...(can('ads.manage') ? { act: 'open', data: { page: 'ad', id: d.adCampaign.id } } : {}) }),
       d.referrer && cell({ icon: 'gift', tone: 'green', title: d.referrer.displayName || d.referrer.publicId, sub: 'معرف این کاربر', act: 'open', data: { page: 'user', id: d.referrer.id } }),
     ])}
     ${u.bio ? section('بیو', html`<div class="cell prewrap">${u.bio}</div>`) : ''}

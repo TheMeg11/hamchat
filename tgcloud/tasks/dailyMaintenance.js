@@ -1,12 +1,8 @@
-// Daily bounded retention, birthday rewards, and operational cleanup.
+// Daily bounded retention and operational cleanup.
 import { db } from 'sdk';
-import { eq, and, sql } from 'sdk/db';
-import { chatMessages, outboundMessages, users, invoiceOrders, shopQuotes, recentPairs } from '../schema.js';
+import { and, sql } from 'sdk/db';
+import { chatMessages, outboundMessages, invoiceOrders, shopQuotes, recentPairs } from '../schema.js';
 import { getSetting } from '../lib/config.js';
-import { maybeAwardBirthday } from '../lib/users.js';
-import { sendText } from '../lib/outbox.js';
-import { tehranMonthDay } from '../lib/dates.js';
-import { tr } from '../lib/i18n.js';
 import { withTaskObservability } from '../lib/taskObservability.js';
 
 async function daily() {
@@ -28,17 +24,6 @@ async function daily() {
   const cutoffSec = nowSec - retentionDays * 86400;
   await db.run(sql`DELETE FROM chat_messages WHERE id IN (SELECT id FROM chat_messages WHERE created_at < ${cutoffSec} LIMIT 5000)`);
 
-  const today = tehranMonthDay();
-  const bdayUsers = await db.select().from(users).where(and(
-    eq(users.status, 'active'), eq(users.botBlocked, false), eq(users.birthdayRewarded, false),
-    eq(users.birthMonth, today.month), eq(users.birthDay, today.day),
-  )).limit(15).all();
-  for (const user of bdayUsers) {
-    const result = await maybeAwardBirthday(user);
-    if (result && result.coins > 0) {
-      await sendText(user.tgId, tr(user.language, 'birthday_greet', { name: user.displayName, coins: result.coins }));
-    }
-  }
   return { ok: true };
 }
 

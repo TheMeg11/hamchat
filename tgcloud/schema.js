@@ -663,6 +663,7 @@ export const botAdmins = table('bot_admins', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   tgId: integer('tg_id').notNull().unique(),
   role: text('role').notNull().default('moderator'),        // owner | senior_admin | moderator | support
+  permissions: json('permissions'),                         // null = whatever the role allows; else this admin's own list
   note: text('note'),
   active: boolean('active').notNull().default(true),
   addedById: integer('added_by_id'),

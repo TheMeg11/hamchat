@@ -4,7 +4,7 @@ This guide describes the current branch. It supersedes older password-session, P
 
 ## Access control
 
-Mini App endpoints authenticate the caller from platform-verified `ctx.initData.user` data and apply `requireEndpointAdmin(ctx, permission)`. Bot admin roles and permissions are stored separately; owner IDs are configured in `config:owner_ids`. Sensitive administration mutations use audit records where provided by the endpoint.
+Mini App endpoints authenticate the caller from platform-verified `ctx.initData.user` data and apply `requireEndpointAdmin(ctx, permission)`. Bot admin roles and permissions are stored separately; `bot_admins.permissions` holds one admin's own switches and overrides the role when set (null follows the role). Owner-only permissions are stripped from both; owner IDs are configured in `config:owner_ids`. Sensitive administration mutations use audit records where provided by the endpoint.
 
 There is no application password login, TOTP enrollment, Railway session cookie, or custom CSRF session system in this branch. Do not reintroduce those stale controls as if they were present.
 
@@ -16,6 +16,10 @@ Payment refunds require `payments.refund`; withdrawal decisions use the `withdra
 - Owner IDs and the backup encryption key use serverless KV. The backup key must also have an offline, access-controlled recovery copy outside the repository and encrypted archive.
 - `.tgcloud/` credentials and any local CLI state must remain ignored and never be published.
 - Support composition rejects banking credentials and does not intentionally copy private chat transcripts into tickets. Analytics metadata filters private text fields.
+
+## Bans and in-bot administration
+
+Every ban (panel, `/admin`, reports, word filter) goes through `lib/sanctions.js`: it ends the running chat and search, tells the member why and until when, and automatic bans never hit administrators. In `/admin`, a ban needs a chosen duration, and a coin change needs a reason and a confirmation, as in the panel. The word filter compares whole words, so ordinary words that merely contain an offensive one pass.
 
 ## Financial and data integrity
 
