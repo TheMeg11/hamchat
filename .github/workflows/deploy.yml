@@ -45,6 +45,7 @@ jobs:
       # The code above already uses the new tables and columns, so a skipped one
       # would break the bot while the run stays green.
       - name: Verify that no new table or column is missing
+        shell: bash # adds pipefail
         run: |
           npx tgcloud migrate --dry-run --no-pager | tee /tmp/migration.txt
           if grep -E '^@@ .*: new (table|column) @@' /tmp/migration.txt; then
