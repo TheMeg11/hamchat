@@ -4,11 +4,12 @@ import { api, db } from 'sdk';
 import { eq, and, asc, sql } from 'sdk/db';
 import { profileMedia, users } from '../schema.js';
 import { extractMedia } from './chat.js';
-import { wrapDisplayName } from './commerce.js';
+import { decorateName, getMemberPerks } from './commerce.js';
 import { countLikesReceived } from './friends.js';
-import { genderLabel, tr } from './i18n.js';
+import { genderLabel, liveTime, tr } from './i18n.js';
 import { callApiSafe, sendMedia, sendText } from './outbox.js';
 import { escapeHtml } from './text.js';
+import { applyTheme } from './themes.js';
 
 export const MAX_PROFILE_MEDIA = 5;
 const KINDS = new Set(['photo', 'video', 'animation']);
@@ -67,14 +68,16 @@ function lastSeenLabel(lang, user) {
 }
 
 export async function profileText(user, lang, { own = false } = {}) {
-  const [name, likes] = await Promise.all([wrapDisplayName(user.id, user.displayName), countLikesReceived(user.id)]);
-  return [
-    `👤 <b>${escapeHtml(name)}</b>`,
+  const [perks, likes] = await Promise.all([getMemberPerks(user.id), countLikesReceived(user.id)]);
+  return applyTheme(perks.theme, [
+    `👤 <b>${escapeHtml(decorateName(user.displayName, perks))}</b>`,
     `🎂 ${tr(lang, 'years_old', { age: Number(user.age) || 0 })} · ${genderLabel(user.gender, lang)}`,
     own ? '' : lastSeenLabel(lang, user),
     user.bio ? `📝 ${escapeHtml(user.bio)}` : own ? tr(lang, 'no_bio') : '',
     !own && likes > 0 ? tr(lang, 'likes_count', { count: likes }) : '',
-  ].filter(Boolean).join('\n');
+    // Not known yet on the review screen of the sign-up.
+    user.registrationCompletedAt ? tr(lang, 'member_since', { since: liveTime(lang, user.registrationCompletedAt) }) : '',
+  ].filter(Boolean).join('\n'));
 }
 
 // Shows a profile in `viewer`'s chat. One item carries the text as its caption;

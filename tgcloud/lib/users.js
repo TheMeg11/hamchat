@@ -12,7 +12,7 @@ import {
 import { getSetting } from './config.js';
 import { creditCoins } from './economy.js';
 import { newPublicId, newToken, nowDate, nowUnixSec, toAsciiDigits } from './text.js';
-import { MIN_AGE, tehranDay, previousTehranDay, isBirthdayToday, parseCanonicalDate } from './dates.js';
+import { MIN_AGE, tehranDay, previousTehranDay, parseCanonicalDate } from './dates.js';
 
 export async function getUserByTgId(tgId) {
   return await db.select().from(users).where(eq(users.tgId, Number(tgId))).get();
@@ -22,7 +22,9 @@ export async function getUserById(userId) {
   return await db.select().from(users).where(eq(users.id, Number(userId))).get();
 }
 
-export async function resolveUser(raw) {
+// `internalIds` lets admins type the short member number; members must not be
+// able to reach strangers by guessing it.
+export async function resolveUser(raw, { internalIds = true } = {}) {
   const s = toAsciiDigits(raw).trim();
   if (!s) return null;
   if (s.startsWith('@')) {
@@ -36,7 +38,7 @@ export async function resolveUser(raw) {
     const num = Number(s);
     const byTg = await getUserByTgId(num);
     if (byTg) return byTg;
-    return await getUserById(num);
+    return internalIds ? await getUserById(num) : null;
   }
   const uname = s.toLowerCase();
   return await db.select().from(users).where(sql`lower(${users.username}) = ${uname}`).get();
@@ -231,7 +233,8 @@ export async function claimDailyBonus(userId) {
 
   const econ = await getSetting('economy');
   const base = Math.max(1, Number(econ?.dailyBonus ?? 5));
-  const reward = base + Math.min(Math.max(0, Number(econ?.dailyStreakMax ?? 9)), Math.floor((streak - 1) / 3));
+  const { vipUntil } = await (await import('./commerce.js')).getMemberPerks(userId);
+  const reward = (base + Math.min(Math.max(0, Number(econ?.dailyStreakMax ?? 9)), Math.floor((streak - 1) / 3))) * (vipUntil ? 2 : 1);
 
   const inserted = await db.insert(dailyClaims).values({
     userId: Number(userId),
@@ -245,26 +248,7 @@ export async function claimDailyBonus(userId) {
     reference: `daily:${userId}:${today}`,
     note: `streak=${streak}`,
   });
-  return { ok: true, reward, streak, balance: credit.balance };
-}
-
-export async function maybeAwardBirthday(user) {
-  if (!user || user.birthdayRewarded) return false;
-  if (!isBirthdayToday(user.birthMonth, user.birthDay)) return false;
-  const claimed = await db.update(users)
-    .set({ birthdayRewarded: true })
-    .where(and(eq(users.id, user.id), eq(users.birthdayRewarded, false)))
-    .returning({ id: users.id });
-  if (!claimed.length) return false;
-
-  const econ = await getSetting('economy');
-  const coins = Math.max(0, Number(econ?.birthdayReward ?? 10));
-  if (coins > 0) {
-    await creditCoins(user.id, coins, 'birthday_reward', {
-      reference: `bday:${user.id}:${tehranDay().slice(0, 4)}`,
-    });
-  }
-  return { coins };
+  return { ok: true, reward, streak, vip: Boolean(vipUntil), balance: credit.balance };
 }
 
 // Closes one expired ban and reactivates the user unless another ban is still in force.
@@ -283,13 +267,4 @@ export async function getActiveBan(userId) {
     else current ??= row;
   }
   return current;
-}
-
-export async function getProfileSummary(userId) {
-  const u = await getUserById(userId);
-  if (!u) return null;
-  const p = await db.select().from(memberProfiles).where(eq(memberProfiles.userId, u.id)).get();
-  const isVip = Boolean(p?.vipUntil && p.vipUntil.getTime() > Date.now());
-  const hasMsgPass = Boolean(p?.messagePassUntil && p.messagePassUntil.getTime() > Date.now());
-  return { user: u, profile: p, isVip, hasMsgPass };
 }

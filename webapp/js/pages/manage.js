@@ -8,7 +8,7 @@ const t = (section_, name, label, hint = '') => ({ section: section_, name, labe
 // Only fields the bot actually reads are listed here.
 const PAGES = {
   general: { title: 'تنظیمات عمومی', groups: [
-    ['دسترسی', [t('app', 'maintenanceMode', 'حالت تعمیر', 'ربات فقط به مدیران پاسخ می‌دهد'), { section: 'app', name: 'maintenanceMessage', label: 'پیام حالت تعمیر', type: 'textarea', rows: 2, max: 500 }, t('app', 'allowNewRegistrations', 'ثبت‌نام کاربران جدید')]],
+    ['دسترسی', [t('app', 'maintenanceMode', 'حالت تعمیر', 'ربات فقط به مدیران پاسخ می‌دهد'), { section: 'app', name: 'maintenanceMessage', label: 'پیام حالت تعمیر', type: 'textarea', rows: 2, max: 500, hint: 'خالی باشد، متن آماده به زبان هر کاربر نشان داده می‌شود.' }, t('app', 'allowNewRegistrations', 'ثبت‌نام کاربران جدید')]],
     ['قابلیت‌ها', [t('app', 'enableReferralSystem', 'دعوت دوستان'), t('app', 'enableDailyRewards', 'پاداش روزانه'), t('app', 'enableGenderFilter', 'فیلتر جنسیت در جستجو'), t('app', 'paymentsTelegramEnabled', 'خرید با Stars')]],
     ['محدودیت‌ها', [n('app', 'maxMessageLength', 'حداکثر طول پیام', 100, 4096), n('growth', 'maxFriends', 'حداکثر تعداد دوست', 1), n('privacy', 'chatRetentionDays', 'نگهداری پیام‌ها (روز)', 7, 3650, 'پیام‌های قدیمی‌تر در نگهداری روزانه حذف می‌شوند.')]],
   ] },
@@ -120,6 +120,8 @@ definePage('store', {
         await changed('بسته ذخیره شد');
       },
     });
+    const names = Object.fromEntries([...Object.entries(d.catalog.products), ...Object.entries(d.catalog.visualGifts)].map(([k, item]) => [k, plain(item.fa)]));
+    const products = Object.keys(d.catalog.products).map((k) => [k, names[k]]);
     const live = (p) => p.active && !(p.expiresAt && new Date(p.expiresAt) < new Date()) && p.usedCount < p.maxUses;
     view.set(html`
       ${section('بسته‌های سکه', [
@@ -127,11 +129,11 @@ definePage('store', {
         cell({ icon: 'plus', tone: 'blue', title: 'بسته تازه', act: 'package', data: { i: -1 }, chevron: false }),
       ])}
       ${section('کدهای تخفیف', [
-        ...d.promos.map((p, i) => cell({ icon: 'ticket', tone: live(p) ? 'orange' : 'gray', title: html`<span dir="ltr">${p.code}</span>`, sub: `${num(p.usedCount)} از ${num(p.maxUses)} استفاده${p.expiresAt ? ` · تا ${dateOnly(p.expiresAt)}` : ''}`, value: `${num(p.value)}٪`, badge: live(p) ? null : ['غیرفعال', 'mute'], act: 'promo', data: { i }, chevron: false })),
+        ...d.promos.map((p, i) => cell({ icon: 'ticket', tone: live(p) ? 'orange' : 'gray', title: html`<span dir="ltr">${p.code}</span>`, sub: `${p.skuFilter ? `${names[p.skuFilter] ?? p.skuFilter} · ` : ''}${num(p.usedCount)} از ${num(p.maxUses)} استفاده${p.expiresAt ? ` · تا ${dateOnly(p.expiresAt)}` : ''}`, value: `${num(p.value)}٪`, badge: live(p) ? null : ['غیرفعال', 'mute'], act: 'promo', data: { i }, chevron: false })),
         cell({ icon: 'plus', tone: 'blue', title: 'کد تازه', act: 'promo-new', chevron: false }),
       ])}
       ${section('قیمت‌ها', [
-        cell({ icon: 'gift', tone: 'violet', title: 'هزینه‌ها و قیمت‌ها', sub: 'VIP، پاس پیام، قالب‌ها، هدیه‌ها', act: 'open', data: { page: 'costs' } }),
+        cell({ icon: 'gift', tone: 'violet', title: 'هزینه‌ها و قیمت‌ها', sub: 'VIP، پیام بی‌نهایت، قالب‌ها، هدیه‌ها', act: 'open', data: { page: 'costs' } }),
         cell({ icon: 'sliders', tone: 'teal', title: 'نرخ سکه', sub: `هر Star برابر ${num(d.store.coinsPerStar)} سکه`, act: 'open', data: { page: 'rates' } }),
       ])}`);
     Object.assign(view.actions, {
@@ -142,7 +144,7 @@ definePage('store', {
       },
       'promo-new': () => formSheet({
         title: 'کد تخفیف تازه', submit: 'ساخت کد',
-        fields: [{ name: 'code', label: 'کد', required: true, max: 32, dir: 'ltr', placeholder: 'NOWRUZ' }, { name: 'value', label: 'درصد تخفیف', type: 'number', required: true, min: 1, maxValue: 90 }, { name: 'maxUses', label: 'سقف استفاده', type: 'number', required: true, min: 1, maxValue: 100000, value: 100 }, { name: 'expiresAt', label: 'پایان اعتبار (اختیاری)', type: 'datetime' }],
+        fields: [{ name: 'code', label: 'کد', required: true, max: 32, dir: 'ltr', placeholder: 'NOWRUZ' }, { name: 'value', label: 'درصد تخفیف', type: 'number', required: true, min: 1, maxValue: 90 }, { name: 'maxUses', label: 'سقف استفاده', type: 'number', required: true, min: 1, maxValue: 100000, value: 100 }, { name: 'skuFilter', label: 'برای کدام خرید؟', type: 'select', options: [['', 'همهٔ محصول‌های فروشگاه'], ...products] }, { name: 'expiresAt', label: 'پایان اعتبار (اختیاری)', type: 'datetime' }],
         onSubmit: async (v) => { await callEndpoint('updateCommerce', { action: 'create_promo', ...v, expiresAt: v.expiresAt ? new Date(v.expiresAt).toISOString() : null }); await changed('کد ساخته شد'); },
       }),
     });
@@ -163,7 +165,6 @@ definePage('costs', {
       groups.push(['گفتگو و پیام (سکه)', [
         n('economy', 'messageCost', 'هر پیام در چت رندوم'), n('economy', 'anonMessageCost', 'هر پیام ناشناس'),
         n('economy', 'profileMessageCost', 'پیام به پروفایل‌ها', 0, undefined, 'بعد از تمام شدن پیام‌های رایگان روز'), n('economy', 'freeProfileMessages', 'پیام رایگان به پروفایل‌ها (در روز)'),
-        n('economy', 'genderFilterMatchCost', 'جستجو با فیلتر جنسیت'),
       ]]);
     }
     if (commerce) {

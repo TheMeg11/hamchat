@@ -3,6 +3,7 @@
 import { validateStarOrder } from '../lib/economy.js';
 import { ackPreCheckout } from '../lib/outbox.js';
 import { tr } from '../lib/i18n.js';
+import { getUserByTgId } from '../lib/users.js';
 
 export default async function (query) {
   const fromId = query?.from?.id;
@@ -14,8 +15,8 @@ export default async function (query) {
     { checkExpiry: true },
   );
   if (!check.ok) {
-    const lang = query?.from?.language_code?.startsWith('en') ? 'en' : query?.from?.language_code?.startsWith('ru') ? 'ru' : 'fa';
-    await ackPreCheckout(query.id, false, tr(lang, 'payment_invalid'));
+    const user = await getUserByTgId(fromId);
+    await ackPreCheckout(query.id, false, tr(user?.language ?? 'fa', 'payment_invalid'));
     return;
   }
   await ackPreCheckout(query.id, true);

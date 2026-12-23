@@ -4,7 +4,7 @@ import { toAsciiDigits, escapeHtml, parseIntStrict, sha256Hex } from '../tgcloud
 import { normalizeDisplayName, normalizeBio, validateIranIban, luhnCheck, parseDestination, clampInt, normalizePromoCode } from '../tgcloud/lib/validators.js';
 import { isValidJalaliDate, jalaliToGregorian, computeAge, tehranDay } from '../tgcloud/lib/dates.js';
 import { normalizeQuery, escapeLike } from '../tgcloud/lib/search.js';
-import { moderateText, checkProfanity, checkContact, checkDisplayName } from '../tgcloud/lib/moderation.js';
+import { moderateText, checkProfanity, checkContact } from '../tgcloud/lib/moderation.js';
 import { tr } from '../tgcloud/lib/i18n.js';
 import { STRINGS as BASE_STRINGS } from '../tgcloud/lib/i18nData.js';
 import { FLOW_STRINGS } from '../tgcloud/lib/i18nFlows.js';
@@ -62,8 +62,8 @@ test('moderation: profanity, homoglyphs, obfuscation, contact leaks, allowlist',
   assert.equal(checkContact('insta: cool_user').ok, false);
   assert.equal(checkContact('test@example.com').ok, false);
   assert.equal(moderateText('سلام خوبی؟').ok, true);
-  assert.equal(checkDisplayName('کیر').ok, false);
-  assert.equal(checkDisplayName('آرش').ok, true);
+  assert.equal(checkProfanity('کیر').ok, false);
+  assert.equal(checkProfanity('آرش').ok, true);
 });
 
 const STRINGS = { ...BASE_STRINGS, ...FLOW_STRINGS };

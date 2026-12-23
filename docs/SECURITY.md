@@ -17,6 +17,10 @@ Payment refunds require `payments.refund`; withdrawal decisions use the `withdra
 - `.tgcloud/` credentials and any local CLI state must remain ignored and never be published.
 - Support composition rejects banking credentials and does not intentionally copy private chat transcripts into tickets. Analytics metadata filters private text fields.
 
+## Bans and in-bot administration
+
+Every ban (panel, `/admin`, reports, word filter) goes through `lib/sanctions.js`: it ends the running chat and search, tells the member why and until when, and automatic bans never hit administrators. In `/admin`, a ban needs a chosen duration, and a coin change needs a reason and a confirmation, as in the panel. The word filter compares whole words, so ordinary words that merely contain an offensive one pass.
+
 ## Financial and data integrity
 
 Wallet updates use guarded balance statements and unique idempotency references. Stars orders bind immutable payer/recipient/currency/amount data and charge IDs. Refund and withdrawal records retain explicit review states when a ledger adjustment cannot be completed safely.

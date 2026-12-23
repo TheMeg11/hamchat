@@ -8,6 +8,7 @@ import { enforceIdleChats } from '../lib/chat.js';
 import { expireBan } from '../lib/users.js';
 import { expireReconnect } from '../lib/reconnect.js';
 import { refreshAllSearchStatuses } from '../lib/randomChat.js';
+import { greetBirthdays } from '../lib/birthdayGifts.js';
 import { sendInactiveReminders } from '../lib/reminders.js';
 import { nowDate } from '../lib/text.js';
 import { withTaskObservability, recoverStaleTaskRuns } from '../lib/taskObservability.js';
@@ -29,6 +30,7 @@ async function tick() {
   await enforceSearchTimeouts();
   await runMatchCycle({ maxPairs: 6 });
   await refreshAllSearchStatuses();
+  await greetBirthdays();
   await sendInactiveReminders();
   await enforceIdleChats();
   await recoverStaleTaskRuns();

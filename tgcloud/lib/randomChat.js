@@ -9,8 +9,8 @@ import {
   clearLiveInvites, countNewLikes, freeProfileMessagesLeft, getVisibleProfile, hasLiveInvite, haveTalked, likeProfile,
   markViewed, mayNotifyLike, nextLiker, nextProfile, saveLiveInvite, takeOnlineAlerts,
 } from './discover.js';
-import { areFriends } from './friends.js';
-import { reasonMessage, tr } from './i18n.js';
+import { areFriends, toggleProfileLike } from './friends.js';
+import { liveTime, reasonMessage, tr } from './i18n.js';
 import { btn, chatReplyKeyboard, inline, matchCardKeyboard, urlBtn } from './keyboards.js';
 import { getLinkSuffix, shareUrl, startLink } from './links.js';
 import {
@@ -33,44 +33,34 @@ export async function tellInChat(user, chat) {
 }
 
 // ---- live search status ----
-function renderSearchStatus(user, entry, cost) {
+function renderSearchStatus(user, entry, canFilter) {
   const lang = user.language;
-  const started = Math.floor(entry.createdAt.getTime() / 1000);
-  const minutes = Math.floor((Date.now() / 1000 - started) / 60);
-  const fallback = minutes < 1 ? tr(lang, 'elapsed_now') : tr(lang, 'elapsed_minutes', { minutes });
-  // Telegram shows <tg-time> as a running "x minutes ago"; older apps show the
-  // text inside, which the minute task keeps up to date.
+  const minutes = Math.floor((Date.now() - entry.createdAt.getTime()) / 60_000);
+  // Apps that do not run the time themselves show this text, which the minute
+  // task keeps up to date.
+  const elapsed = minutes < 1 ? tr(lang, 'elapsed_now') : tr(lang, 'elapsed_minutes', { minutes });
   const text = tr(lang, 'search_status', {
-    started: `<tg-time unix="${started}" format="r">${fallback}</tg-time>`,
-    filter: tr(lang, `filter_${safeFilter(entry.genderFilter)}`),
+    started: liveTime(lang, entry.createdAt, elapsed), filter: tr(lang, `filter_${safeFilter(entry.genderFilter)}`),
   });
-  const choices = [
-    entry.genderFilter !== 'female' && btn(tr(lang, 'btn_only_female', { cost }), 'search_f:female'),
-    entry.genderFilter !== 'male' && btn(tr(lang, 'btn_only_male', { cost }), 'search_f:male'),
-    entry.genderFilter !== 'everyone' && btn(tr(lang, 'btn_everyone_free'), 'search_f:everyone'),
-  ].filter(Boolean);
+  const choices = canFilter ? [['female', 'btn_only_female'], ['male', 'btn_only_male'], ['everyone', 'btn_everyone']]
+    .filter(([key]) => key !== entry.genderFilter).map(([key, label]) => btn(tr(lang, label), `search_f:${key}`)) : [];
   return { text, extra: { parse_mode: 'HTML', reply_markup: inline([choices, [btn(tr(lang, 'btn_stop_search'), 'stop_search')]]) } };
 }
 
-async function filterCost() {
-  const [econ, app] = await Promise.all([getSetting('economy'), getSetting('app')]);
-  return app?.enableGenderFilter === false ? 0 : Math.max(0, Number(econ?.genderFilterMatchCost ?? 5));
-}
+const filterAllowed = async () => (await getSetting('app'))?.enableGenderFilter !== false;
 
 async function sendSearchStatus(user) {
   const entry = await getQueueEntry(user.id);
   if (entry?.status !== 'waiting') return;
   await deleteMsgSafe(user.tgId, entry.statusMsgId);
-  const { text, extra } = renderSearchStatus(user, entry, await filterCost());
-  // The search must start even if this Telegram version rejects the time tag.
-  const sent = await sendText(user.tgId, text, extra)
-    .catch(() => sendText(user.tgId, text.replace(/<\/?tg-time[^>]*>/g, ''), extra));
+  const { text, extra } = renderSearchStatus(user, entry, await filterAllowed());
+  const sent = await sendText(user.tgId, text, extra);
   await db.update(queueEntries).set({ statusMsgId: sent?.message?.message_id ?? null }).where(eq(queueEntries.id, entry.id)).run();
 }
 
 export async function refreshAllSearchStatuses() {
-  const cost = await filterCost();
-  return await refreshSearchStatuses((user, entry) => renderSearchStatus(user, entry, cost));
+  const canFilter = await filterAllowed();
+  return await refreshSearchStatuses((user, entry) => renderSearchStatus(user, entry, canFilter));
 }
 
 export async function startRandomChat(user, { filter = 'everyone', browse = true } = {}) {
@@ -79,9 +69,8 @@ export async function startRandomChat(user, { filter = 'everyone', browse = true
   await introduceBrowsing(user);
   const result = await enqueueSearch(user, safeFilter(filter));
   if (!result.ok) {
-    await sendText(user.tgId, reasonMessage(user.language, result.reason), result.reason === 'INSUFFICIENT_COINS'
-      ? { reply_markup: inline([[btn(tr(user.language, 'btn_get_coins'), 'wallet')]]) } : {});
-    if (browse && result.reason !== 'INSUFFICIENT_COINS') await showNextProfile(user);
+    await sendText(user.tgId, reasonMessage(user.language, result.reason));
+    if (browse) await showNextProfile(user);
     return;
   }
   await sendSearchStatus(user);
@@ -171,15 +160,30 @@ export async function notifyLike(target) {
     ? { reply_markup: inline([[btn(tr(target.language, 'btn_see_who'), 'likes:show')]]) } : {}).catch(() => {});
 }
 
+// Without a free place in a friends list, the like is mutual but nothing more.
+function mutualText(me, other, friends) {
+  return tr(me.language, friends ? 'mutual_like' : 'mutual_like_full', { name: escapeHtml(other.displayName) });
+}
+
+// The ❤️ button inside a running or finished chat.
+export async function likeFromChat(user, targetId, chatId) {
+  const { liked, mutual, friends } = await toggleProfileLike(user.id, targetId, chatId);
+  const target = mutual ? await db.select().from(users).where(eq(users.id, Number(targetId))).get() : null;
+  if (!target) return await sendText(user.tgId, tr(user.language, liked ? 'like_on' : 'like_off'));
+  for (const [me, other] of [[user, target], [target, user]]) {
+    await sendText(me.tgId, mutualText(me, other, friends), { parse_mode: 'HTML', effect: 'heart' }).catch(() => {});
+  }
+}
+
 export async function likeFromCard(user, targetId, mode) {
   const target = await getVisibleProfile(user, targetId);
   if (!target) await sendText(user.tgId, tr(user.language, 'profile_gone'));
   else {
-    const { created, mutual } = await likeProfile(user, target);
+    const { created, mutual, friends } = await likeProfile(user, target);
     if (mutual && created) {
       for (const [me, other] of [[user, target], [target, user]]) {
-        await sendText(me.tgId, tr(me.language, 'mutual_like', { name: escapeHtml(other.displayName) }), {
-          parse_mode: 'HTML',
+        await sendText(me.tgId, mutualText(me, other, friends), {
+          parse_mode: 'HTML', effect: 'heart',
           reply_markup: inline([
             [btn(tr(me.language, 'btn_live_chat'), `live:${other.id}`, { style: 'success' }), btn(tr(me.language, 'btn_message'), `frdm:${other.id}`)],
             ...(me === user ? [[btn(tr(me.language, 'btn_keep_browsing'), mode === 'l' ? 'likes:show' : 'br:start')]] : []),
@@ -227,7 +231,7 @@ async function openLiveChat(a, b) {
     // A half-written step must not swallow the first chat message.
     if (me.state?.step && !String(me.state.step).startsWith('adm_')) await setState(me.id, null);
     const title = tr(me.language, 'live_opened', { name: escapeHtml(other.displayName) });
-    await sendText(me.tgId, formatPartnerCard(me.language, other, { title }), {
+    await sendText(me.tgId, await formatPartnerCard(me.language, other, { title }), {
       parse_mode: 'HTML', reply_markup: matchCardKeyboard(me.language, created.chat.id, { isFriendRoom: true }),
     });
     await sendText(me.tgId, tr(me.language, 'live_free'), { reply_markup: chatReplyKeyboard(me.language, { isFriendRoom: true }) });

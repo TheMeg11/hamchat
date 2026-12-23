@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resetDb, cache, kv, db, apiCalls, setApiHandler } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { adCampaigns, anonMessages, chats, friends, profileLikes, profileMedia, queueEntries, socialGames, supportTickets, users } from '../tgcloud/schema.js';
+import { adCampaigns, anonMessages, bans, chats, coinTransactions, friends, memberProfiles, profileLikes, promoCodes, promoUses, profileMedia, queueEntries, socialGames, supportTickets, users } from '../tgcloud/schema.js';
 import { seedDefaults, setSetting, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
 import { DAILY_QUESTIONS } from '../tgcloud/lib/banks/dailyQuestions.js';
 import { questionForDay } from '../tgcloud/lib/dailyQuestion.js';
@@ -17,6 +17,10 @@ import { MENU_COMMANDS } from '../tgcloud/lib/setup.js';
 import { routeCallback } from '../tgcloud/lib/routers/callbackRouter.js';
 import { routeMessage } from '../tgcloud/lib/routers/messageRouter.js';
 import { sendInactiveReminders } from '../tgcloud/lib/reminders.js';
+import { greetBirthdays } from '../tgcloud/lib/birthdayGifts.js';
+import { claimDailyBonus } from '../tgcloud/lib/users.js';
+import { nextProfile } from '../tgcloud/lib/discover.js';
+import { banUser } from '../tgcloud/lib/adminOps.js';
 import maintenanceTick from '../tgcloud/tasks/maintenanceTick.js';
 
 const OWNER = 100001;
@@ -354,6 +358,175 @@ test('browsing works offline: like, message with a like back, mutual like, live 
   await girl.tap(/^live_ok:/);
   const chat = await getActiveChat((await boy.row()).id);
   assert.equal(chat.kind, 'friend');
+});
+
+const setCoins = (m, coins) => db.update(users).set({ coinBalance: coins }).where(eq(users.tgId, m.tgId)).run();
+const setVip = async (m, days = 30) => db.insert(memberProfiles).values({ userId: (await m.row()).id, vipUntil: new Date(Date.now() + days * 86400_000) })
+  .onConflictDoUpdate({ target: memberProfiles.userId, set: { vipUntil: new Date(Date.now() + days * 86400_000) } }).run();
+
+test('a promo code is typed in the shop, lowers one purchase and works once per person', async () => {
+  const m = await newMember(701, 'Buyer');
+  await setCoins(m, 500);
+  await db.insert(promoCodes).values({ code: 'NOWRUZ', kind: 'discount_pct', value: 50, maxUses: 10, active: true }).run();
+  await m.say('/shop');
+  if (!m.buttons().some((b) => b.callback_data === 'shop:promo')) await m.tapData('shop:menu');
+  await m.tap(/^shop:promo$/);
+  await m.say('nope');
+  assert.match(m.text(), /درست نیست/);
+  await m.say(' nowruz ');
+  assert.match(m.text(), /۵۰٪|50٪/);
+  await m.tap(/^shop:quote:vip30/);
+  assert.match(m.text(), /<s>(120|۱۲۰)<\/s> <b>(60|۶۰)<\/b>/);
+  const sent = m.buttons().find((b) => /^shop:confirm/.test(b.callback_data)).callback_data;
+  await m.tapData(sent);
+  assert.equal((await m.row()).coinBalance, 440);
+  await m.tapData(sent);
+  assert.equal((await m.row()).coinBalance, 440, 'a second tap buys nothing');
+  assert.equal(await db.$count(promoUses), 1);
+  assert.equal((await db.select().from(promoCodes).get()).usedCount, 1);
+  await m.tapData('shop:promo');
+  await m.say('NOWRUZ');
+  assert.match(m.text(), /قبلاً یک بار/);
+});
+
+test('a promo code for one product leaves the others at full price; expired and used-up codes are refused', async () => {
+  const m = await newMember(702, 'Buyer');
+  await setCoins(m, 500);
+  await db.insert(promoCodes).values([
+    { code: 'OCEAN', kind: 'discount_pct', value: 20, maxUses: 10, skuFilter: 'theme_ocean', active: true },
+    { code: 'OLD', kind: 'discount_pct', value: 20, maxUses: 10, expiresAt: new Date(Date.now() - 1000), active: true },
+    { code: 'FULL', kind: 'discount_pct', value: 20, maxUses: 1, usedCount: 1, active: true },
+  ]).run();
+  await m.tapData('shop:promo');
+  await m.say('OLD');
+  assert.match(m.text(), /مهلت/);
+  await m.say('FULL');
+  assert.match(m.text(), /ظرفیت/);
+  await m.say('OCEAN');
+  assert.match(m.text(), /اقیانوس/);
+  await m.tapData('shop:quote:theme_garden');
+  assert.doesNotMatch(m.text(), /<s>/);
+  await m.tapData('shop:quote:theme_ocean');
+  assert.match(m.text(), /<s>/);
+  await m.tap(/^shop:confirm/);
+  assert.equal((await m.row()).coinBalance, 488);
+});
+
+test('themes: bought once and kept, royal only with VIP, all of them open during VIP', async () => {
+  const m = await newMember(703, 'Theo');
+  await setCoins(m, 100);
+  await m.tapData('theme:menu');
+  assert.ok(m.buttons().some((b) => /سلطنتی/.test(b.text) && b.callback_data === 'shop:quote:vip30'));
+  await m.tapData('theme:set:royal');
+  assert.equal((await db.select().from(memberProfiles).get())?.theme ?? 'default', 'default', 'royal is not free to take');
+  await m.tapData('shop:quote:theme_ocean');
+  await m.tap(/^shop:confirm/);
+  assert.equal((await m.row()).coinBalance, 85);
+  await m.say('/profile');
+  assert.match(m.text(), /🌊[\s\S]*Theo[\s\S]*🌊/);
+  await m.tapData('shop:quote:theme_ocean');
+  assert.match(m.text(), /قبلاً خریدی/);
+
+  await setVip(m);
+  await m.tapData('theme:set:royal');
+  await m.say('/profile');
+  assert.match(m.text(), /👑[\s\S]*Theo ⭐/);
+  assert.match(m.text(), /پایان VIP: <tg-time/);
+  await setVip(m, -1);
+  await m.say('/profile');
+  assert.doesNotMatch(m.text(), /👑|Theo ⭐/, 'royal and the star end with VIP');
+});
+
+test('VIP: shown earlier to others and a double daily bonus', async () => {
+  const viewer = await newMember(704, 'Viewer');
+  const vip = await newMember(705, 'Vip');
+  await newMember(706, 'Later');
+  await setVip(vip);
+  assert.equal((await nextProfile(await viewer.row())).tgId, 705);
+  assert.equal((await claimDailyBonus((await vip.row()).id)).reward, 2 * (await claimDailyBonus((await viewer.row()).id)).reward);
+});
+
+test('girls only / boys only is free, shows no price, and stays for the next partner', async () => {
+  const m = await newMember(707, 'Milad');
+  await setCoins(m, 0);
+  await m.say('🎲 چت رندوم');
+  const labels = m.buttons().map((b) => b.text).filter((x) => /فقط/.test(x));
+  if (!labels.length) await m.tap(/filter|sg:|فیلتر/);
+  const all = m.buttons().map((b) => b.text).filter((x) => /فقط/.test(x));
+  assert.deepEqual(all, ['👧 فقط دختر', '👦 فقط پسر']);
+  await m.tap(/فقط دختر/);
+  assert.equal((await db.select().from(queueEntries).where(eq(queueEntries.status, 'waiting')).get()).genderFilter, 'female');
+  assert.equal((await m.row()).coinBalance, 0);
+  const boy = await newMember(708, 'Boy');
+  await boy.say('/chat');
+  assert.ok(!await getActiveChat((await m.row()).id), 'a boy is not offered');
+  const girl = await newMember(709, 'Girl', { gender: 'female' });
+  await girl.say('/chat');
+  assert.ok(await getActiveChat((await girl.row()).id));
+  await m.say(m.keyboard().find((label) => actionForLabel(label) === 'chat_next') ?? '⏭ همچت بعدی');
+  const waiting = await db.select().from(queueEntries).where(eq(queueEntries.status, 'waiting')).all();
+  assert.equal(waiting.find((q) => q.genderFilter !== 'any' && q.genderFilter)?.genderFilter, 'female', 'the next search keeps the choice');
+});
+
+test('birthday gift: during the day, once a year, and never during the night', async () => {
+  const m = await newMember(710, 'Bita');
+  const row = await m.row();
+  const before = row.coinBalance;
+  const at = (hour) => new Date(Date.UTC(2027, row.birthMonth - 1, row.birthDay, hour) - 12600_000);
+  assert.equal(await greetBirthdays({ now: at(3) }), 0);
+  await m.act(() => greetBirthdays({ now: at(12) }));
+  assert.match(m.text(), /تولدت مبارک/);
+  assert.equal(await greetBirthdays({ now: at(13) }), 0);
+  await cache.delete(`bday:done:${at(12).toISOString().slice(0, 10)}`);
+  assert.equal(await greetBirthdays({ now: at(14) }), 0);
+  assert.equal(await db.$count(coinTransactions, eq(coinTransactions.txType, 'birthday_reward')), 1);
+  assert.ok((await m.row()).coinBalance > before);
+});
+
+test('a ban ends the running chat, tells both sides and shows until when', async () => {
+  const a = await newMember(711, 'Aras');
+  const b = await newMember(712, 'Bahar');
+  await a.say('/chat');
+  await b.say('/chat');
+  assert.ok(await getActiveChat((await a.row()).id));
+  const start = apiCalls.length;
+  assert.equal((await banUser({ tgId: OWNER, role: 'owner' }, await a.row(), { hours: 24, reason: 'تست' })).ok, true);
+  b.log = apiCalls.slice(start).filter((c) => Number(c.params?.chat_id) === 712);
+  assert.ok(b.log.length, 'the partner is told');
+  assert.ok(!await getActiveChat((await b.row()).id));
+  await a.say('/start');
+  assert.match(a.text(), /پایان مسدودی: <tg-time/);
+});
+
+test('maintenance mode also covers the buttons, except support', async () => {
+  const m = await newMember(713, 'Mina');
+  await setSetting('app', { maintenanceMode: true });
+  await m.tapData('shop:menu');
+  assert.equal(m.log.length, 0);
+  assert.match(apiCalls.at(-1).params.text, /به‌روز/);
+  await m.tapData('support:new');
+  assert.ok(m.log.length);
+});
+
+test('/admin: a ban needs a duration, a coin change needs a reason and a confirmation', async () => {
+  const owner = await newMember(OWNER, 'Owner');
+  const m = await newMember(714, 'Mani');
+  const { id, coinBalance } = await m.row();
+  await owner.tapData(`adm:ban:${id}`);
+  assert.equal(await db.$count(bans), 0);
+  await owner.tap(/^adm:ban:\d+:24$/);
+  const ban = await db.select().from(bans).get();
+  assert.ok(ban.expiresAt.getTime() - Date.now() < 86400_001);
+  await owner.tapData(`adm:unban:${id}`);
+
+  await owner.tapData(`adm:coins:${id}`);
+  await owner.say('+50');
+  assert.match(owner.text(), /دلیل/);
+  await owner.say('+50 جبران خطا');
+  assert.equal((await m.row()).coinBalance, coinBalance);
+  await owner.tap(/^adm:coins_confirm$/);
+  await owner.tapData('adm:coins_confirm');
+  assert.equal((await m.row()).coinBalance, coinBalance + 50, 'applied once');
 });
 
 test('profile messages: ten free a day, then coins', async () => {

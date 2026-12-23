@@ -17,6 +17,8 @@ import { isSuperadminUser } from './feePolicy.js';
 import { addSeconds, newToken, nowDate } from './text.js';
 import { sendText } from './outbox.js';
 import { tr } from './i18n.js';
+import { THEMES } from './themes.js';
+import { normalizePromoCode } from './validators.js';
 
 export const VISUAL_GIFTS = {
   rose: { emoji: '🌹', fa: 'گل', en: 'Rose', ru: 'Роза' },
@@ -38,12 +40,19 @@ export const EMOJI_SETS = {
   teddy: { emoji: '🧸', fa: 'عروسک خرسی', en: 'Teddy bear', ru: 'Мишка' },
 };
 
+function themeName(key) {
+  const { emoji, fa, en, ru } = THEMES[key];
+  return { fa: `${emoji} قالب ${fa}`, en: `${emoji} ${en} theme`, ru: `${emoji} Тема «${ru}»` };
+}
+
 export const SHOP_PRODUCTS = {
-  games: { fa: '🎮 بازی‌های دوز و چالش دونفره', en: '🎮 Tic-tac-toe & co-op', ru: '🎮 Крестики-нолики + кооп', defaultPrice: 25 },
-  theme_ocean: { fa: '🌊 قالب اقیانوس', en: '🌊 Ocean theme', ru: '🌊 Тема Океан', defaultPrice: 15 },
-  theme_garden: { fa: '🌿 قالب باغ', en: '🌿 Garden theme', ru: '🌿 Тема Сад', defaultPrice: 15 },
-  vip30: { fa: '⭐ اشتراک VIP (۳۰ روز)', en: '⭐ VIP 30 days', ru: '⭐ VIP 30 дней', defaultPrice: 120 },
-  msg_pass7: { fa: '💬 پاس پیام رایگان (۷ روز)', en: '💬 Free message pass (7d)', ru: '💬 Безлимит сообщений (7д)', defaultPrice: 80 },
+  vip30: { fa: '⭐ اشتراک VIP (۳۰ روز)', en: '⭐ VIP, 30 days', ru: '⭐ VIP, 30 дней', defaultPrice: 120 },
+  msg_pass7: { fa: '💬 پیام بی‌نهایت (۷ روز)', en: '💬 Unlimited messages, 7 days', ru: '💬 Безлимит сообщений, 7 дней', defaultPrice: 80 },
+  theme_ocean: { ...themeName('ocean'), defaultPrice: 15 },
+  theme_garden: { ...themeName('garden'), defaultPrice: 15 },
+  theme_blossom: { ...themeName('blossom'), defaultPrice: 20 },
+  theme_fire: { ...themeName('fire'), defaultPrice: 30 },
+  theme_galaxy: { ...themeName('galaxy'), defaultPrice: 40 },
 };
 
 export async function getProductPrice(sku) {
@@ -53,27 +62,59 @@ export async function getProductPrice(sku) {
   return null;
 }
 
+// ---- discount codes ----
+const discountedPrice = (price, promo) => (
+  Math.min(price, Math.max(1, Math.ceil((price * (100 - Math.max(1, Math.min(90, promo.value)))) / 100)))
+);
+
+// Without `sku` the code itself is checked, not whether it fits a product.
+export async function checkPromo(raw, userId, sku = null) {
+  const code = normalizePromoCode(raw);
+  const promo = code ? await db.select().from(promoCodes).where(eq(promoCodes.code, code)).get() : null;
+  if (!promo || !promo.active || promo.kind !== 'discount_pct') return { ok: false, reason: 'PROMO_INVALID' };
+  if (promo.expiresAt && promo.expiresAt.getTime() <= Date.now()) return { ok: false, reason: 'PROMO_EXPIRED' };
+  if (promo.usedCount >= promo.maxUses) return { ok: false, reason: 'PROMO_FULL' };
+  if (sku && promo.skuFilter && promo.skuFilter !== sku) return { ok: false, reason: 'PROMO_OTHER_ITEM', promo };
+  const used = await db.select({ id: promoUses.id }).from(promoUses)
+    .where(and(eq(promoUses.code, code), eq(promoUses.userId, Number(userId)))).get();
+  return used ? { ok: false, reason: 'PROMO_USED' } : { ok: true, promo };
+}
+
+// Takes one use of the code before the coins are charged. The unique index and
+// the conditional counter keep the limits exact when several people buy at once.
+async function claimPromo(quote) {
+  if (!quote.promoCode) return null;
+  const [mine] = await db.insert(promoUses).values({ code: quote.promoCode, userId: quote.payerId, quoteId: quote.id })
+    .onConflictDoNothing().returning();
+  if (!mine) return 'PROMO_USED';
+  const [counted] = await db.update(promoCodes).set({ usedCount: sql`${promoCodes.usedCount} + 1` })
+    .where(and(eq(promoCodes.code, quote.promoCode), eq(promoCodes.active, true), sql`${promoCodes.usedCount} < ${promoCodes.maxUses}`)).returning();
+  if (counted) return null;
+  await db.delete(promoUses).where(eq(promoUses.id, mine.id)).run();
+  return 'PROMO_FULL';
+}
+
+async function releasePromo(quote) {
+  if (!quote.promoCode) return;
+  const removed = await db.delete(promoUses).where(eq(promoUses.quoteId, quote.id)).returning();
+  if (removed.length) {
+    await db.update(promoCodes).set({ usedCount: sql`MAX(0, ${promoCodes.usedCount} - 1)` }).where(eq(promoCodes.code, quote.promoCode)).run();
+  }
+}
+
 export async function createQuote(payerId, sku, { recipientId = null, chatId = null, promoCode = null } = {}) {
   const basePrice = await getProductPrice(sku);
   if (basePrice === null || basePrice < 0) return { ok: false, reason: 'UNKNOWN_SKU' };
 
+  if (await ownsTheme(payerId, sku)) return { ok: false, reason: 'ALREADY_OWNED' };
+
   let finalPrice = basePrice;
   let appliedPromo = null;
-
   if (promoCode) {
-    const code = String(promoCode).trim().toUpperCase();
-    const promo = await db.select().from(promoCodes).where(eq(promoCodes.code, code)).get();
-    if (promo && promo.active && promo.usedCount < promo.maxUses) {
-      const notExpired = !promo.expiresAt || promo.expiresAt.getTime() > Date.now();
-      const skuOk = !promo.skuFilter || promo.skuFilter === sku;
-      const alreadyUsed = await db.select({ id: promoUses.id }).from(promoUses)
-        .where(and(eq(promoUses.code, code), eq(promoUses.userId, Number(payerId)))).get();
-      if (notExpired && skuOk && !alreadyUsed && promo.kind === 'discount_pct') {
-        const pct = Math.max(1, Math.min(90, promo.value));
-        finalPrice = Math.min(basePrice, Math.max(1, Math.ceil((basePrice * (100 - pct)) / 100)));
-        appliedPromo = code;
-      }
-    }
+    const check = await checkPromo(promoCode, payerId, sku);
+    if (!check.ok) return check;
+    finalPrice = discountedPrice(basePrice, check.promo);
+    appliedPromo = check.promo.code;
   }
 
   const id = newToken(10);
@@ -96,18 +137,24 @@ export async function createQuote(payerId, sku, { recipientId = null, chatId = n
 export async function confirmQuote(payerUser, quoteId) {
   const quote = await db.select().from(shopQuotes).where(eq(shopQuotes.id, String(quoteId))).get();
   if (!quote || quote.payerId !== payerUser.id || quote.status !== 'quoted') {
-    return { ok: false, reason: 'INVALID_QUOTE' };
+    return { ok: false, reason: 'QUOTE_EXPIRED' };
   }
   if (quote.expiresAt && quote.expiresAt.getTime() < Date.now()) {
     await db.update(shopQuotes).set({ status: 'expired' }).where(eq(shopQuotes.id, quote.id)).run();
-    return { ok: false, reason: 'EXPIRED' };
+    return { ok: false, reason: 'QUOTE_EXPIRED' };
   }
 
   const claimed = await db.update(shopQuotes)
     .set({ status: 'paid' })
     .where(and(eq(shopQuotes.id, quote.id), eq(shopQuotes.status, 'quoted')))
     .returning();
-  if (!claimed.length) return { ok: false, reason: 'ALREADY_PROCESSED' };
+  if (!claimed.length) return { ok: false, reason: 'QUOTE_EXPIRED' };
+
+  const refused = await ownsTheme(quote.recipientId, quote.sku) ? 'ALREADY_OWNED' : await claimPromo(quote);
+  if (refused) {
+    await db.update(shopQuotes).set({ status: 'expired' }).where(eq(shopQuotes.id, quote.id)).run();
+    return { ok: false, reason: refused };
+  }
 
   const ref = `shop:${quote.id}`;
   const isGift = quote.sku in VISUAL_GIFTS;
@@ -117,19 +164,9 @@ export async function confirmQuote(payerUser, quoteId) {
     applyFeePolicy: !isGift, // visual gifts always charge (owner buys free coins instead)
   });
   if (!debit.ok) {
+    await releasePromo(quote);
     await db.update(shopQuotes).set({ status: 'quoted' }).where(eq(shopQuotes.id, quote.id)).run();
     return { ok: false, reason: 'INSUFFICIENT_COINS', required: quote.finalPrice };
-  }
-
-  if (quote.promoCode) {
-    await db.insert(promoUses)
-      .values({ code: quote.promoCode, userId: payerUser.id, quoteId: quote.id })
-      .onConflictDoNothing()
-      .run();
-    await db.update(promoCodes)
-      .set({ usedCount: sql`${promoCodes.usedCount} + 1` })
-      .where(eq(promoCodes.code, quote.promoCode))
-      .run();
   }
 
   // Fulfill entitlement
@@ -151,7 +188,8 @@ export async function confirmQuote(payerUser, quoteId) {
     let delivered = null;
     if (recipient && !recipient.botBlocked) {
       const label = recipient.language === 'en' ? g.en : recipient.language === 'ru' ? g.ru : g.fa;
-      delivered = await sendText(recipient.tgId, tr(recipient.language, 'gift_got', { emoji: g.emoji, name: label }), { queueOnThrottle: false });
+      delivered = await sendText(recipient.tgId, tr(recipient.language, 'gift_got', { emoji: g.emoji, name: label }), { queueOnThrottle: false, effect: 'heart' })
+        .catch((error) => { console.warn('gift failed:', error?.message); return null; });
     }
     if (delivered && !delivered.blocked) {
       await db.update(giftEvents)
@@ -161,6 +199,7 @@ export async function confirmQuote(payerUser, quoteId) {
     } else {
       // Auto-refund failed gift delivery exactly once
       await creditCoins(payerUser.id, debit.charged, 'shop_refund', { reference: `shop-refund:${quote.id}` });
+      await releasePromo(quote);
       await db.update(giftEvents)
         .set({ status: 'refunded' })
         .where(eq(giftEvents.idempotencyKey, `gift:visual:${quote.id}`))
@@ -229,30 +268,43 @@ export async function createEmojiSetOrder(payerUser, key) {
   return { ok: true, order };
 }
 
-export async function wrapDisplayName(userId, displayName) {
-  const prof = await db.select({ nameEmoji: memberProfiles.nameEmoji }).from(memberProfiles)
-    .where(eq(memberProfiles.userId, Number(userId))).get();
-  const key = prof?.nameEmoji ?? '';
-  if (key && EMOJI_SETS[key]) {
-    const e = EMOJI_SETS[key].emoji;
-    return `${e} ${displayName} ${e}`;
-  }
-  return displayName;
+// ---- how a member looks to others: VIP star, name emoji, theme ----
+export async function getOwnedThemes(userId) {
+  if (await isSuperadminUser(userId)) return new Set(Object.keys(THEMES));
+  const rows = await db.select({ sku: memberGrants.sku }).from(memberGrants).where(eq(memberGrants.userId, Number(userId))).all();
+  return new Set(rows.filter((row) => row.sku.startsWith('theme_')).map((row) => row.sku.slice(6)));
 }
 
-export async function getGiftSummary(userId) {
-  const rows = await db.select({
-    sku: giftEvents.sku,
-    kind: giftEvents.kind,
-    coins: giftEvents.coins,
-  }).from(giftEvents)
-    .where(and(eq(giftEvents.recipientId, Number(userId)), eq(giftEvents.status, 'delivered')))
-    .all();
-  const counts = {};
-  let totalCoins = 0;
-  for (const r of rows) {
-    if (r.kind === 'visual') counts[r.sku] = (counts[r.sku] ?? 0) + 1;
-    if (r.kind === 'coins') totalCoins += Number(r.coins ?? 0);
+async function ownsTheme(userId, sku) {
+  if (!sku.startsWith('theme_')) return false;
+  return Boolean(await db.select({ id: memberGrants.id }).from(memberGrants)
+    .where(and(eq(memberGrants.userId, Number(userId)), eq(memberGrants.sku, sku))).get());
+}
+
+const activeUntil = (date) => (date && date.getTime() > Date.now() ? date : null);
+
+export async function getMemberPerks(userId) {
+  const profile = await db.select().from(memberProfiles).where(eq(memberProfiles.userId, Number(userId))).get();
+  const vipUntil = activeUntil(profile?.vipUntil);
+  // VIP opens every theme; when it ends, only the ones they bought stay on.
+  const chosen = THEMES[profile?.theme] ? profile.theme : null;
+  const theme = chosen && (vipUntil || (await getOwnedThemes(userId)).has(chosen)) ? chosen : null;
+  return { vipUntil, passUntil: activeUntil(profile?.messagePassUntil), theme, nameEmoji: EMOJI_SETS[profile?.nameEmoji]?.emoji ?? '' };
+}
+
+export function decorateName(displayName, { nameEmoji = '', vipUntil = null } = {}) {
+  return `${nameEmoji ? `${nameEmoji} ${displayName} ${nameEmoji}` : displayName}${vipUntil ? ' ⭐' : ''}`;
+}
+
+// null takes the theme off. False when this member may not use it.
+export async function setTheme(userId, key) {
+  if (key) {
+    if (!THEMES[key]) return false;
+    const { vipUntil } = await getMemberPerks(userId);
+    if (!vipUntil && !(await getOwnedThemes(userId)).has(key)) return false;
   }
-  return { counts, totalCoins, totalVisual: Object.values(counts).reduce((a, b) => a + b, 0) };
+  const theme = key || 'default';
+  await db.insert(memberProfiles).values({ userId: Number(userId), theme })
+    .onConflictDoUpdate({ target: memberProfiles.userId, set: { theme, updatedAt: nowDate() } }).run();
+  return true;
 }

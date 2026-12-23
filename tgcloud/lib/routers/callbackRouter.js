@@ -9,19 +9,20 @@ import { BIRTHDAY_MAX_AGE, BIRTHDAY_MIN_AGE, applyBirthdayCallback, restartBirth
 import { endChat } from '../chat.js';
 import { goToNext, handleChatAction, ownChat } from '../chatScreens.js';
 import {
-  EMOJI_SETS, GIFT_ORDER, SHOP_PRODUCTS, VISUAL_GIFTS, confirmQuote, createEmojiSetOrder, createQuote, getOwnedEmojiSets, getProductPrice,
+  EMOJI_SETS, createEmojiSetOrder, getOwnedEmojiSets,
 } from '../commerce.js';
+import { getAdminRole } from '../adminCore.js';
 import { getSetting } from '../config.js';
 import { reportAnswer } from '../dailyQuestion.js';
 import { blockMember, getVisibleProfile, reportProfile, requestOnlineAlert, restartDeck } from '../discover.js';
-import { areFriends, befriend, removeMutualFriend, toggleProfileLike } from '../friends.js';
-import { reasonMessage, tr } from '../i18n.js';
+import { areFriends, befriend, removeMutualFriend } from '../friends.js';
+import { liveTime, reasonMessage, tr } from '../i18n.js';
 import { btn, inline, languageKeyboard } from '../keyboards.js';
 import { partnerIdOf } from '../matching.js';
 import { ackCallback, editText, sendText } from '../outbox.js';
 import { clearProfileMedia } from '../profile.js';
 import {
-  acceptLiveChat, askProfileMessage, askProfileReport, cycleBrowseFilter, inviteLiveChat, likeFromCard, showNextProfile,
+  acceptLiveChat, askProfileMessage, askProfileReport, cycleBrowseFilter, inviteLiveChat, likeFromCard, likeFromChat, showNextProfile,
   showProfileOf, skipFromCard, startBrowsing, startRandomChat, stopRandomChat,
 } from '../randomChat.js';
 import { requestReconnect, respondReconnect } from '../reconnect.js';
@@ -36,6 +37,7 @@ import {
   showMediaManager, showProfile, showSettings, toggleSetting,
 } from '../screens.js';
 import { answerCompatQuestion, playTttMove, sendPromptGame, startCompatGame, startTttGame } from '../socialGames.js';
+import { gift, shop, theme } from '../storeScreens.js';
 import { beginSupportTicket, listSupportTickets, showSupportMenu } from '../support.js';
 import { escapeHtml, nowDate, truncate } from '../text.js';
 import { ensureUser, getActiveBan, isRegistered, nextRegistrationStep, setState } from '../users.js';
@@ -109,7 +111,7 @@ const registration = {
     if (!welcome) return;
     const link = user.pendingFriendInvite;
     if (link) await db.update(users).set({ pendingFriendInvite: null }).where(eq(users.id, user.id)).run();
-    await showHomeMenu(user, welcome);
+    await showHomeMenu(user, welcome, { effect: 'party' });
     // The link that brought them here finally opens.
     if (link) await openDeepLink(user, link, true);
   },
@@ -169,50 +171,6 @@ async function chatReport(user, [action, chatId, reason, messageId]) {
 }
 
 // ---- store ----
-async function sendQuote(user, sku, name, options, cancel) {
-  const result = await createQuote(user.id, sku, options);
-  if (!result.ok) return await sayReason(user, result.reason);
-  await say(user, 'buy_confirm', { name, price: result.quote.finalPrice }, buttons([[
-    btn(tr(user.language, 'btn_buy'), `shop:confirm:${result.quote.id}`), btn(tr(user.language, 'btn_cancel_plain'), cancel),
-  ]]));
-}
-
-async function shop(user, [action, id]) {
-  const lang = user.language;
-  if (action === 'quote') {
-    if (Object.hasOwn(SHOP_PRODUCTS, id)) await sendQuote(user, id, SHOP_PRODUCTS[id][lang], {}, 'shop:menu');
-  } else if (action === 'confirm') {
-    const result = await confirmQuote(user, id);
-    if (result.ok) await say(user, 'buy_done', { coins: Number(result.balance) });
-    else await sayReason(user, result.reason);
-  } else {
-    const rows = [];
-    for (const [sku, product] of Object.entries(SHOP_PRODUCTS)) {
-      rows.push([btn(tr(lang, 'item_price', { name: product[lang], price: await getProductPrice(sku) }), `shop:quote:${sku}`)]);
-    }
-    await say(user, 'shop_title', {}, buttons([...rows, [btn(tr(lang, 'btn_name_emoji'), 'emoji:menu')]]));
-  }
-}
-
-async function gift(user, [action, chatId, sku]) {
-  const lang = user.language;
-  const chat = await ownChat(user, chatId);
-  if (!chat || chat.status !== 'active') return await say(user, 'gift_only_chat');
-  if (action === 'send') {
-    if (!Object.hasOwn(VISUAL_GIFTS, sku ?? '')) return;
-    const item = VISUAL_GIFTS[sku];
-    return await sendQuote(user, sku, `${item.emoji} ${item[lang]}`, { recipientId: partnerIdOf(chat, user.id), chatId: chat.id }, 'cancel');
-  }
-  const cells = [];
-  for (const key of GIFT_ORDER) {
-    const item = VISUAL_GIFTS[key];
-    cells.push(btn(tr(lang, 'item_price', { name: `${item.emoji} ${item[lang]}`, price: await getProductPrice(key) }), `gift:send:${chat.id}:${key}`));
-  }
-  const rows = [];
-  for (let i = 0; i < cells.length; i += 2) rows.push(cells.slice(i, i + 2));
-  await say(user, 'gift_title', {}, buttons(rows));
-}
-
 async function nameEmoji(user, [action, key = '']) {
   const lang = user.language;
   if (action === 'buy') {
@@ -337,13 +295,13 @@ const members = {
   },
   async like(user, [id]) {
     const chat = await ownChat(user, id);
-    if (chat) await say(user, (await toggleProfileLike(user.id, partnerIdOf(chat, user.id), chat.id)).liked ? 'like_on' : 'like_off');
+    if (chat) await likeFromChat(user, partnerIdOf(chat, user.id), chat.id);
   },
   rp: chatReport,
   async m(user, [action, chatId]) {
     if (action !== 'recon') return await showCoins(user);
     const result = await requestReconnect(user, chatId);
-    if (result.ok) await say(user, 'reconnect_sent');
+    if (result.ok) await say(user, 'reconnect_sent', { until: liveTime(user.language, result.request.expiresAt) });
     else await sayReason(user, result.reason);
   },
   async recon(user, [answer, id]) {
@@ -416,6 +374,7 @@ const members = {
     ]]));
   },
   frdel_ok: async (user, [id]) => { await removeMutualFriend(user.id, id); await say(user, 'friend_removed'); },
+  friends: (user, [offset]) => showFriends(user, Math.max(0, Number(offset) || 0)),
   gh: (user, [action, kind]) => (action === 'pick' ? createGameLink(user, kind) : showGamesHub(user)),
   dq: (user, [action, ...rest]) => question[action]?.(user, rest),
 
@@ -431,6 +390,7 @@ const members = {
   },
   shop,
   gift,
+  theme,
   emoji: nameEmoji,
   rw: referralWallet,
 
@@ -471,6 +431,11 @@ export async function routeCallback(cq) {
   // Banned members can still write to support.
   if (await getActiveBan(user.id) && name !== 'support' && data !== 'cancel') {
     return await ackCallback(cq.id, tr(user.language, 'banned_short'), true);
+  }
+  // Support stays open during maintenance, and administrators keep working.
+  const app = await getSetting('app');
+  if (app?.maintenanceMode && !['adm', 'support', 'cancel'].includes(name) && !(await getAdminRole(user.tgId))) {
+    return await ackCallback(cq.id, truncate(app.maintenanceMessage || tr(user.language, 'maintenance'), 190), true);
   }
   await ackCallback(cq.id);
   if (name === 'adm') return await handleAdminCallback(user, data);

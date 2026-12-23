@@ -4,7 +4,7 @@
 // - Ledger entries use unique `reference` keys with onConflictDoNothing for idempotency.
 // - Payments enforce unique `charge_id` and positive amount CHECK constraints.
 import { db } from 'sdk';
-import { eq, and, gte, sql } from 'sdk/db';
+import { eq, and, asc, gte, sql } from 'sdk/db';
 import {
   users,
   coinTransactions,
@@ -18,7 +18,7 @@ import {
 import { feeAmount, isSuperadminUser } from './feePolicy.js';
 import { getSetting } from './config.js';
 import { addSeconds, newToken, nowDate } from './text.js';
-import { onPaymentCommission, onPaymentRefundCommission } from './refWallet.js';
+import { onPaymentCommission } from './refWallet.js';
 
 function ledgerConflict(existing, userId, amount, txType = null) {
   return existing && (
@@ -177,21 +177,18 @@ export async function validateStarOrder(payload, fromTgId, currency, totalAmount
   if (!Number.isInteger(totalAmount) || totalAmount !== order.amount) return { ok: false, reason: 'AMOUNT_MISMATCH' };
 
   const payer = await db.select().from(users).where(eq(users.id, order.payerId)).get();
-  if (!payer || payer.status !== 'active' || Number(payer.tgId) !== Number(fromTgId)) {
+  // Once Telegram has taken the Stars, a ban in the meantime must not keep the
+  // purchase from being delivered; only new payments need active members.
+  if (!payer || (checkExpiry && payer.status !== 'active') || Number(payer.tgId) !== Number(fromTgId)) {
     return { ok: false, reason: 'PAYER_MISMATCH' };
   }
   const recipient = await db.select().from(users).where(eq(users.id, order.recipientId)).get();
-  if (!recipient || recipient.status !== 'active') {
+  if (!recipient || (checkExpiry && recipient.status !== 'active')) {
     return { ok: false, reason: 'RECIPIENT_INACTIVE' };
   }
   if (checkExpiry) {
     if (order.paidAt) return { ok: false, reason: 'ALREADY_PAID' };
     if (order.expiresAt && order.expiresAt.getTime() < Date.now()) return { ok: false, reason: 'EXPIRED' };
-    if (order.packageId === 'first_offer') {
-      const prior = await db.select({ id: payments.id }).from(payments)
-        .where(eq(payments.userId, order.payerId)).get();
-      if (prior) return { ok: false, reason: 'FIRST_OFFER_USED' };
-    }
   }
   return { ok: true, order, payer, recipient };
 }
@@ -382,6 +379,7 @@ export async function grantFreeCoins(buyerUserId, coins, { recipientUserId = nul
 export async function listActivePackages() {
   return await db.select().from(storePackages)
     .where(eq(storePackages.active, true))
+    .orderBy(asc(storePackages.sortOrder), asc(storePackages.coins))
     .all();
 }
 

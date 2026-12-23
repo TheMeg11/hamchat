@@ -3,10 +3,9 @@ import { db } from 'sdk';
 import { eq } from 'sdk/db';
 import { chats, users } from '../schema.js';
 import { endChat } from './chat.js';
-import { wrapDisplayName } from './commerce.js';
 import { tr } from './i18n.js';
 import { btn, inline } from './keyboards.js';
-import { formatPartnerCard, getActiveChat, partnerIdOf } from './matching.js';
+import { formatPartnerCard, getActiveChat, getQueueEntry, partnerIdOf } from './matching.js';
 import { sendText } from './outbox.js';
 import { startRandomChat } from './randomChat.js';
 import { REPORT_REASONS } from './reportFlow.js';
@@ -19,9 +18,10 @@ export async function ownChat(user, chatId) {
 }
 
 export async function goToNext(user) {
-  const chat = await getActiveChat(user.id);
+  const [chat, search] = await Promise.all([getActiveChat(user.id), getQueueEntry(user.id)]);
   if (chat) await endChat(chat.id, user.id, 'next');
-  await startRandomChat(user, { browse: false });
+  // "Next" keeps looking for whoever the last search was about.
+  await startRandomChat(user, { filter: search?.genderFilter, browse: false });
 }
 
 export async function handleChatAction(user, action) {
@@ -34,8 +34,7 @@ export async function handleChatAction(user, action) {
   if (action === 'chat_card') {
     const partner = await db.select().from(users).where(eq(users.id, partnerIdOf(chat, user.id))).get();
     if (!partner) return null;
-    const displayName = await wrapDisplayName(partner.id, partner.displayName);
-    return await sendText(user.tgId, formatPartnerCard(lang, { ...partner, displayName }, { title: t('btn_chat_partner') }), { parse_mode: 'HTML' });
+    return await sendText(user.tgId, await formatPartnerCard(lang, partner, { title: t('btn_chat_partner') }), { parse_mode: 'HTML' });
   }
   const game = (kind) => btn(t(`game_${kind}`), `cgame:${kind}:${chat.id}`);
   if (action === 'chat_fun') {

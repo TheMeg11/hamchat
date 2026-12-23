@@ -8,15 +8,10 @@ import { users } from '../schema.js';
 import { getOwnerIds } from './config.js';
 
 export const FREE_FEE_TYPES = new Set([
-  'gender_filter_cost',
-  'name_change',
-  'age_change',
   'game_entry',
   'reconnect_cost',
   'shop_purchase',
 ]);
-
-export const FREE_PRODUCTS = new Set(['games', 'theme_ocean', 'theme_garden']);
 
 export async function isSuperadminByTgId(tgId) {
   const num = Number(tgId);

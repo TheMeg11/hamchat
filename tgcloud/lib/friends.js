@@ -103,6 +103,9 @@ export async function toggleProfileLike(likerId, likedId, chatId = null) {
   }).onConflictDoNothing().returning();
 
   const total = await db.$count(profileLikes, eq(profileLikes.likedId, Number(likedId)));
+  const back = created ? await db.select({ id: profileLikes.id }).from(profileLikes)
+    .where(and(eq(profileLikes.likerId, Number(likedId)), eq(profileLikes.likedId, Number(likerId)))).get() : null;
+  if (back) return { ok: true, liked: true, total, mutual: true, friends: (await addMutualFriend(likerId, likedId, chatId)).ok };
   if (created) {
     const likedUser = await db.select().from(users).where(eq(users.id, Number(likedId))).get();
     if (likedUser) await (await import('./randomChat.js')).notifyLike(likedUser);

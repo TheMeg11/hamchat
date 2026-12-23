@@ -1,14 +1,18 @@
 // Profanity word lists (fa, Finglish, en, ru) and false-positive allowlist.
 export const FA_WORDS = [
   'کس', 'کص', 'کون', 'کیر', 'جنده', 'حرومزاده', 'حرامزاده',
-  'ناموس', 'عوضی', 'هرزه', 'فاحشه', 'شلوق', 'لختی', 'سکسی', 'سیکسی',
-  'پستون', 'خایه', 'کونده', 'کیرم', 'کصکش', 'کسکش', 'ممه', 'فک',
+  'ناموس', 'عوضی', 'هرزه', 'فاحشه', 'لختی', 'سکسی', 'سیکسی',
+  'پستون', 'خایه', 'کونده', 'کونی', 'کونت', 'کونش', 'کیرم', 'کیرت', 'کیرش', 'کیری',
+  'کصت', 'کصکش', 'کسکش', 'کس‌خل', 'ممه',
 ];
 
 export const FA_FINGLISH = [
   'kos', 'koon', 'kir', 'jendeh', 'jende', 'kooni', 'koskesh', 'kirie',
-  'haramzade', 'namoos', 'avazi', 'faheshe', 'sholough', 'khalaf',
+  'haramzade', 'namoos', 'avazi', 'faheshe',
 ];
+
+// Shipped in earlier versions although they are everyday words («شلوغ», «فک کنم»).
+export const RETIRED_WORDS = ['شلوق', 'فک', 'sholough', 'khalaf'];
 
 export const EN_WORDS = [
   'fuck', 'fucking', 'bitch', 'asshole', 'cunt', 'motherfucker', 'whore',

@@ -44,12 +44,28 @@ async function drainSoon(delay) {
   }
 }
 
+// Full-screen animations Telegram plays with a message in a private chat.
+export const EFFECTS = { party: '5046509860389126442', heart: '5159385139981059251', fire: '5104841245755180586' };
+
+// Without the decoration, or null when there is none to remove.
+function plainParams(params) {
+  const { message_effect_id: effect, ...rest } = params ?? {};
+  let changed = Boolean(effect);
+  for (const field of ['text', 'caption']) {
+    if (!rest[field]?.includes('<tg-time')) continue;
+    rest[field] = rest[field].replace(/<\/?tg-time[^>]*>/g, '');
+    changed = true;
+  }
+  return changed ? rest : null;
+}
+
 export async function callApiSafe(method, params, { chatId = null, bulk = false, priority = 5, queueOnThrottle = true } = {}) {
   const targetChat = chatId ?? params?.chat_id;
   if (targetChat && queueOnThrottle) {
     const gate = await allowImmediateSend(targetChat, { bulk });
     if (!gate.ok) {
-      await enqueueOutbound(targetChat, method, params, {
+      const { message_effect_id: _effect, ...queued } = params;
+      await enqueueOutbound(targetChat, method, queued, {
         priority: bulk ? 9 : priority,
         delaySec: gate.retryAfter || 1,
         lastError: gate.reason,
@@ -83,17 +99,21 @@ export async function callApiSafe(method, params, { chatId = null, bulk = false,
       if (e.code === 400 && /message is not modified|message to delete not found/i.test(e.description ?? '')) {
         return { queued: false, ignored: true, message: null };
       }
+      // Decoration must never cost the message itself.
+      const plain = e.code === 400 ? plainParams(params) : null;
+      if (plain) return await callApiSafe(method, plain, { chatId, bulk, priority, queueOnThrottle });
     }
     throw e;
   }
 }
 
 export async function sendText(chatId, text, extra = {}) {
-  const { bulk = false, priority = 5, queueOnThrottle = true, ...apiParams } = extra;
+  const { bulk = false, priority = 5, queueOnThrottle = true, effect = null, ...apiParams } = extra;
   const params = {
     chat_id: Number(chatId),
     text: String(text).slice(0, 4096),
     ...apiParams,
+    ...(EFFECTS[effect] ? { message_effect_id: EFFECTS[effect] } : {}),
   };
   return await callApiSafe('sendMessage', params, { chatId, bulk, priority, queueOnThrottle });
 }

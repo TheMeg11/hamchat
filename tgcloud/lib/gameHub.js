@@ -67,7 +67,7 @@ export async function acceptGameInvite(joiner, token) {
 
   const creator = await db.select().from(users).where(eq(users.id, inv.creatorId)).get();
   if (creator && !creator.botBlocked) {
-    await sendText(creator.tgId, formatPartnerCard(creator.language, joiner, { isFriendRoom: true }), {
+    await sendText(creator.tgId, await formatPartnerCard(creator.language, joiner, { isFriendRoom: true }), {
       parse_mode: 'HTML',
       reply_markup: matchCardKeyboard(creator.language, chat.id, { isFriendRoom: true }),
     });
@@ -75,7 +75,7 @@ export async function acceptGameInvite(joiner, token) {
       reply_markup: chatReplyKeyboard(creator.language, { isFriendRoom: true }),
     });
   }
-  await sendText(joiner.tgId, formatPartnerCard(joiner.language, creator ?? joiner, { isFriendRoom: true }), {
+  await sendText(joiner.tgId, await formatPartnerCard(joiner.language, creator ?? joiner, { isFriendRoom: true }), {
     parse_mode: 'HTML',
     reply_markup: matchCardKeyboard(joiner.language, chat.id, { isFriendRoom: true }),
   });

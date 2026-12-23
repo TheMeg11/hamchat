@@ -11,11 +11,21 @@ Default store configuration includes `coinsPerStar: 20` and `tomanPerCoin: 200`,
 | Package | Coins | Telegram Stars |
 | --- | ---: | ---: |
 | `pack_100` | 100 | 5 |
-| `pack_300` | 300 | 15 |
-| `pack_700` | 700 | 35 |
-| `pack_1500` | 1500 | 75 |
+| `pack_300` | 320 | 15 |
+| `pack_700` | 800 | 35 |
+| `pack_1500` | 1800 | 75 |
 
-Default wallet catalog prices include games 25, ocean/garden themes 15 each, VIP30 120, and a seven-day message pass 80 coins. Visual-gift defaults include rose 5, candy 6, heart 7, coffee 8, book 10, balloon 12, cake 15, bouquet 25, and teddy 50 coins. Every price, including rose and teddy, is editable in the panel under «هزینه‌ها و قیمت‌ها»; 0 means free (emoji sets cost at least 1 Star). Anonymous and profile messages follow `economy.messageCost` until they get their own price, and reconnect follows `reconnectToman` until `reconnectCoins` is set. Admin configuration and immutable quotes are authoritative when operators change them.
+Packages an owner has edited are never overwritten by new defaults.
+
+Default wallet catalog prices: VIP30 120, seven days of unlimited random-chat messages 80, profile themes ocean and garden 15, blossom 20, fire 30, galaxy 40. The royal theme is not sold. Games and choosing girls or boys in random chat are free. Visual-gift defaults include rose 5, candy 6, heart 7, coffee 8, book 10, balloon 12, cake 15, bouquet 25, and teddy 50 coins. Every price, including rose and teddy, is editable in the panel under «هزینه‌ها و قیمت‌ها»; 0 means free (emoji sets cost at least 1 Star). Anonymous and profile messages follow `economy.messageCost` until they get their own price, and reconnect follows `reconnectToman` until `reconnectCoins` is set. Admin configuration and immutable quotes are authoritative when operators change them.
+
+## VIP and themes
+
+VIP gives a ⭐ next to the name, an earlier place in profile browsing, a double daily bonus, and every theme (royal included) while it lasts. When VIP ends, only themes the member bought stay active. A theme is a frame around the profile card and is bought once.
+
+## Promo codes
+
+Codes are created in the panel: a percentage (1–90), a number of uses, and optionally an expiry and one product. A member types the code in the shop; it waits for one hour and applies to one coin purchase there. Each person can use a code once. Gifts inside a chat, Stars purchases and emoji sets are not discounted.
 
 ## Orders and quotes
 

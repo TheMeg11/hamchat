@@ -12,7 +12,7 @@ HamChat has three distinct units; they must not be presented as interchangeable 
 
 There is no Bale, card gateway, external VPS, or hidden exchange-rate conversion in this branch. The default store settings are `tomanPerCoin: 200` and `coinsPerStar: 20`; they are configuration values, not a claim about a market valuation. Admin configuration is the source of truth for prices.
 
-Default economy values include a 20-coin registration reward, 1-coin message cost, 5-coin base daily bonus, 5-coin gender-filter match cost, 50-coin first-party referral reward, and a 20% referral commission. The first-party reward is credited to the referrer and the referred user through separate idempotency references. The referral commission formula is:
+Default economy values include a 20-coin registration reward, 1-coin message cost, 5-coin base daily bonus (doubled for VIP), 50-coin first-party referral reward, and a 20% referral commission. The first-party reward is credited to the referrer and the referred user through separate idempotency references. The referral commission formula is:
 
 ```text
 baseToman = floor(stars × coinsPerStar × tomanPerCoin)

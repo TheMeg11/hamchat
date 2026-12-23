@@ -43,8 +43,8 @@ test('v2.22 fee policy: superadmin exempt for features, NEVER exempt for message
   assert.equal(await isSuperadminUser(regular.id), false);
 
   // Free feature types for superadmin
-  assert.equal(await feeAmount(owner.id, 50, 'gender_filter_cost'), 0);
-  assert.equal(await feeAmount(owner.id, 50, 'name_change'), 0);
+  assert.equal(await feeAmount(owner.id, 50, 'reconnect_cost'), 0);
+  assert.equal(await feeAmount(owner.id, 50, 'game_entry'), 0);
   assert.equal(await feeAmount(owner.id, 50, 'shop_purchase'), 0);
   // Regular user pays full price
   assert.equal(await feeAmount(regular.id, 50, 'shop_purchase'), 50);

@@ -36,17 +36,17 @@ export const STRINGS = {
     "ru": "🔍 file_id найден\nТип: {kind}\nРазмер: {size}\n\n{file_id}"
   },
   "msg_rejected_media_big": {
-    "fa": "🚫📦 حجم فایل بیش از حد مجازه (حداکثر ۲۰ مگابایت)",
+    "fa": "⚠️ این فایل خیلی بزرگه (حداکثر ۲۰ مگابایت).",
     "en": "🚫📦 File is too large (max 20 MB)",
     "ru": "🚫📦 Файл слишком большой (макс. 20 МБ)"
   },
   "pay_unavailable": {
-    "fa": "🔌💳 پرداخت با ستاره تلگرام الان فعال نیست.\n⏳ لطفاً بعداً تلاش کن یا با پشتیبانی تماس بگیر 🙏",
+    "fa": "⭐ خرید با Stars فعلاً خاموشه. بعداً دوباره سر بزن یا از /support بپرس.",
     "en": "🔌💳 Telegram Stars payments are currently disabled.\n⏳ Please try again later or contact support 🙏",
     "ru": "🔌💳 Оплата Telegram Stars сейчас отключена.\n⏳ Попробуйте позже или напишите в поддержку 🙏"
   },
   "birthday_confirm": {
-    "fa": "✅ تأیید تاریخ تولد",
+    "fa": "✅ درسته",
     "en": "✅ Confirm birthday",
     "ru": "✅ Подтвердить дату рождения"
   },
@@ -66,32 +66,32 @@ export const STRINGS = {
     "ru": "📅 Выберите день рождения"
   },
   "birthday_confirm_prompt": {
-    "fa": "🎂 تاریخ تولد: {date}\nلطفاً قبل از تأیید بررسی کن.",
+    "fa": "🎂 تاریخ تولدت: {date}\nدرسته؟",
     "en": "🎂 Birthday: {date}\nPlease check it before confirming.",
     "ru": "🎂 Дата рождения: {date}\nПроверьте её перед подтверждением."
   },
   "birthday_restart": {
-    "fa": "🔄 شروع دوباره انتخاب تاریخ",
+    "fa": "🔄 از اول انتخاب می‌کنم",
     "en": "🔄 Choose birthday again",
     "ru": "🔄 Выбрать дату заново"
   },
   "birthday_expired": {
-    "fa": "⌛ این انتخاب منقضی شده است. لطفاً از ابتدا دوباره انتخاب کن.",
+    "fa": "⌛ خیلی طول کشید. از اول انتخاب کن.",
     "en": "This selection expired. Please choose your birthday again.",
     "ru": "Этот выбор истёк. Выберите дату рождения заново."
   },
   "birthday_invalid": {
-    "fa": "⚠️ تاریخ انتخاب‌شده معتبر نیست. روزهای ماه را دوباره بررسی کن.",
+    "fa": "⚠️ این تاریخ درست نیست. دوباره انتخاب کن.",
     "en": "The selected date is invalid. Please check the day and month again.",
     "ru": "Выбранная дата недействительна. Проверьте день и месяц."
   },
   "birthday_future": {
-    "fa": "⚠️ تاریخ تولد نمی‌تواند در آینده باشد.",
+    "fa": "⚠️ تاریخ تولد نمی‌تونه در آینده باشه.",
     "en": "Your birthday cannot be in the future.",
     "ru": "Дата рождения не может быть в будущем."
   },
   "birthday_age_too_old": {
-    "fa": "⛔ حداکثر سن مجاز {maxAge} سال است.",
+    "fa": "⛔ سن بیشتر از {maxAge} سال قبول نمی‌شه.",
     "en": "The maximum eligible age is {maxAge} years.",
     "ru": "Максимальный допустимый возраст — {maxAge} лет."
   },
@@ -101,12 +101,12 @@ export const STRINGS = {
     "ru": "Открыта игровая комната!"
   },
   "payment_review": {
-    "fa": "⚠️ پرداخت دریافت شد اما نیاز به بررسی پشتیبانی دارد. /paysupport",
+    "fa": "⚠️ پولت رسید ولی باید بررسیش کنیم. از /paysupport بهمون خبر بده.",
     "en": "Payment received but needs support review. Use /paysupport.",
     "ru": "Платёж получен, но требует проверки поддержки. Используйте /paysupport."
   },
   "payment_invalid": {
-    "fa": "⚠️ اطلاعات پرداخت معتبر نیست. لطفاً دوباره تلاش کن یا /paysupport رو باز کن.",
+    "fa": "⚠️ این پرداخت درست ثبت نشد. دوباره امتحان کن یا /paysupport رو بزن.",
     "en": "Payment data is invalid. Try again or open /paysupport.",
     "ru": "Данные платежа недействительны. Попробуйте ещё раз или откройте /paysupport."
   }

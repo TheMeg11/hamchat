@@ -5,11 +5,13 @@
 // - Blocking always remains available regardless of report suspension.
 import { db } from 'sdk';
 import { eq, and, desc, gte, inArray, isNull, sql } from 'sdk/db';
-import { reports, chats, chatMessages, anonMessages, anonThreads, bans, users } from '../schema.js';
+import { reports, chats, chatMessages, anonMessages, anonThreads, users } from '../schema.js';
+import { getAdminRole } from './adminCore.js';
 import { getSetting } from './config.js';
-import { tr } from './i18n.js';
+import { liveTime, tr } from './i18n.js';
 import { sendText } from './outbox.js';
-import { addSeconds, nowDate } from './text.js';
+import { applyBan, banReasonText, sanctionBlock } from './sanctions.js';
+import { addSeconds, escapeHtml, nowDate } from './text.js';
 
 export const REPORT_REASONS = [
   { key: 'harassment', fa: 'توهین و آزار', en: 'Harassment', ru: 'Оскорбления' },
@@ -19,6 +21,14 @@ export const REPORT_REASONS = [
   { key: 'bad_name', fa: 'نام نامناسب', en: 'Inappropriate name', ru: 'Неприемлемое имя' },
   { key: 'other', fa: 'سایر موارد', en: 'Other', ru: 'Другое' },
 ];
+
+// What a banned member is told (HTML).
+export function bannedText(user, ban) {
+  const lang = user.language;
+  return tr(lang, 'banned_notice', {
+    reason: escapeHtml(banReasonText(lang, ban.reason)), until: ban.expiresAt ? tr(lang, 'banned_until', { until: liveTime(lang, ban.expiresAt) }) : '',
+  });
+}
 
 export function reasonLabel(key, lang = 'fa') {
   const found = REPORT_REASONS.find((r) => r.key === key);
@@ -186,18 +196,13 @@ export async function submitChatReport(reporter, chatId, reason, selectedMsgIds 
       eq(reports.trusted, true),
       gte(reports.createdAt, since),
     ));
-    if (trustedCount >= threshold) {
-      await db.insert(bans).values({
-        userId: reportedId,
-        reason: `Auto-ban: ${trustedCount} trusted reports in ${windowHours}h`,
-        expiresAt: addSeconds(nowDate(), banHours * 3600),
-        active: true,
-      }).run();
-      await db.update(users)
-        .set({ status: 'banned', banCount: sql`${users.banCount} + 1` })
-        .where(eq(users.id, reportedId))
-        .run();
+    // Admins are left to the owner's judgement; the reports stay in the panel.
+    if (trustedCount >= threshold && reported.status !== 'banned' && !(await sanctionBlock(reported, null))) {
+      const { expiresAt } = await applyBan(reported, { hours: banHours, reason: 'auto_reports' });
       autoBanned = true;
+      if (!reported.botBlocked) {
+        await sendText(reported.tgId, bannedText(reported, { reason: 'auto_reports', expiresAt }), { parse_mode: 'HTML' }).catch(() => {});
+      }
     }
   }
 
@@ -246,6 +251,11 @@ export async function decideReport(reportId, action, moderatorTgId, note = '') {
 
   const rep = await db.select().from(reports).where(eq(reports.id, Number(reportId))).get();
   if (!rep || rep.status !== 'pending') return { ok: false, reason: 'NOT_PENDING' };
+  if (action === 'temp_ban' || action === 'perm_ban') {
+    const target = await db.select().from(users).where(eq(users.id, rep.reportedId)).get();
+    const blocked = target ? await sanctionBlock(target, await getAdminRole(moderatorTgId)) : null;
+    if (blocked) return { ok: false, reason: blocked };
+  }
 
   const statusMap = {
     dismiss: 'dismissed',
@@ -282,18 +292,11 @@ export async function decideReport(reportId, action, moderatorTgId, note = '') {
   } else if (action === 'warn' && reported && !reported.botBlocked) {
     await sendText(reported.tgId, tr(reported.language, 'moderator_warning') + (cleanNote ? `\n📝 ${cleanNote}` : ''));
   } else if (action === 'temp_ban' || action === 'perm_ban') {
-    const expiresAt = action === 'temp_ban' ? addSeconds(nowDate(), 24 * 3600) : null;
-    await db.insert(bans).values({
-      userId: rep.reportedId,
-      reason: cleanNote || `Moderator action on report #${rep.id}`,
-      createdById: Number(moderatorTgId),
-      expiresAt,
-      active: true,
-    }).run();
-    await db.update(users)
-      .set({ status: 'banned', banCount: sql`${users.banCount} + 1` })
-      .where(eq(users.id, rep.reportedId))
-      .run();
+    if (reported) {
+      await applyBan(reported, {
+        hours: action === 'temp_ban' ? 24 : 0, reason: cleanNote || `گزارش شماره ${rep.id}`, createdById: Number(moderatorTgId), keepLonger: true,
+      });
+    }
     if (reported && !reported.botBlocked) {
       await sendText(reported.tgId, tr(reported.language, action === 'perm_ban' ? 'banned_for_good' : 'banned_for_day'));
     }
