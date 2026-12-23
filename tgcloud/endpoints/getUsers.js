@@ -1,10 +1,11 @@
 import { db } from 'sdk';
 import { sql } from 'sdk/db';
 import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { normalizeQuery, escapeLike } from '../lib/search.js';
 import { clampInt } from '../lib/validators.js';
 
-export default async function (input, ctx) {
+export default endpoint('getUsers', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'users.view');
   const q = normalizeQuery(input?.q ?? '');
   const status = String(input?.status ?? 'all');
@@ -81,4 +82,4 @@ export default async function (input, ctx) {
     page,
     pageSize,
   };
-}
+});

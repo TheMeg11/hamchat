@@ -1,9 +1,10 @@
 import { db } from 'sdk';
 import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { clampInt } from '../lib/validators.js';
 import { resolveUser } from '../lib/users.js';
 
-export default async function (input, ctx) {
+export default endpoint('getPayments', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'payments.view');
   const page = clampInt(input?.page, 1, 500, 1);
   const pageSize = clampInt(input?.pageSize, 1, 50, 20);
@@ -34,7 +35,7 @@ export default async function (input, ctx) {
     db.get(`SELECT COUNT(*) AS total ${from}`, params),
     db.all(
       `SELECT p.id AS id, p.user_id AS userId, p.recipient_id AS recipientId, p.package_id AS packageId, p.coins AS coins,
-              p.amount AS amount, p.status AS status, p.charge_id AS chargeId, p.created_at AS createdAt, p.refunded_at AS refundedAt,
+              p.amount AS amount, p.status AS status, p.delivery_status AS deliveryStatus, p.delivered_at AS deliveredAt, p.charge_id AS chargeId, p.created_at AS createdAt, p.refunded_at AS refundedAt,
               u.display_name AS userName, u.public_id AS userPublicId,
               r.id AS refundId, r.status AS refundStatus, r.reason AS refundReason, r.ambiguous AS refundAmbiguous,
               r.last_error AS refundError, r.requested_at AS refundRequestedAt, r.admin_tg_id AS refundAdmin,
@@ -47,4 +48,4 @@ export default async function (input, ctx) {
     items: rows.map((r) => ({ ...r, refundAmbiguous: Boolean(r.refundAmbiguous) })),
     total: Number(count?.total ?? 0), page, pageSize, canRefund: admin.role === 'owner',
   };
-}
+});

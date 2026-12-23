@@ -18,6 +18,7 @@ import {
 import { feeAmount, isSuperadminUser } from './feePolicy.js';
 import { getSetting } from './config.js';
 import { addSeconds, newToken, nowDate } from './text.js';
+import { recordPaymentIssue, resolveDeliveryIssues } from './paymentIssues.js';
 import { onPaymentCommission } from './refWallet.js';
 
 function ledgerConflict(existing, userId, amount, txType = null) {
@@ -266,7 +267,51 @@ async function recordSettledPayment(order, payment, chargeId) {
   }).catch(() => {});
 }
 
-export async function settleStarPayment(msg) {
+// Settles one payment message. Every outcome other than "delivered now" leaves a
+// row in payment_issues, and "paid" and "delivered" are recorded separately.
+export async function settleStarPayment(msg, { recovery = false } = {}) {
+  const payment = msg?.successful_payment;
+  const orderId = String(payment?.invoice_payload ?? '').replace(/^order:/, '').slice(0, 40) || null;
+  const about = { orderId, amount: payment?.total_amount, once: orderId };
+  try {
+    const result = await settleOnce(msg);
+    if (result.payment && result.payment.status === 'succeeded') await markDelivery(result.payment, result.ok);
+    if (!result.ok) await recordPaymentIssue(result.reason, { ...about, userId: result.order?.payerId ?? null });
+    else if (result.duplicate && !recovery) await recordPaymentIssue('SAME_CHARGE', { ...about, userId: result.order.payerId });
+    return result;
+  } catch (error) {
+    await recordPaymentIssue('DELIVERY_ERROR', about);
+    throw error;
+  }
+}
+
+async function markDelivery(payment, delivered) {
+  if (!delivered) {
+    await db.update(payments).set({ deliveryStatus: 'failed' }).where(and(eq(payments.id, payment.id), eq(payments.deliveryStatus, 'pending'))).run();
+    return;
+  }
+  const [first] = await db.update(payments).set({ deliveryStatus: 'delivered', deliveredAt: nowDate() })
+    .where(and(eq(payments.id, payment.id), sql`${payments.deliveryStatus} != 'delivered'`)).returning({ id: payments.id });
+  if (first && payment.orderId) await resolveDeliveryIssues(payment.orderId);
+}
+
+// Orders Telegram was paid for but whose delivery was cut off. The order itself
+// holds everything the message said, so the same idempotent path runs again.
+export async function finishPayments(limit = 10) {
+  const before = Math.floor(Date.now() / 1000) - 120;
+  const rows = await db.all(`SELECT o.id, o.amount, o.currency, o.charge_id, u.tg_id FROM invoice_orders o
+    JOIN users u ON u.id = o.payer_id LEFT JOIN payments p ON p.charge_id = o.charge_id
+    WHERE o.status = 'paid' AND o.charge_id IS NOT NULL AND o.paid_at < :before
+      AND (p.id IS NULL OR (p.status = 'succeeded' AND p.delivery_status = 'pending')) LIMIT :limit`, { ':before': before, ':limit': limit });
+  for (const row of rows) {
+    await settleStarPayment({ from: { id: row.tg_id }, successful_payment: {
+      invoice_payload: `order:${row.id}`, total_amount: row.amount, currency: row.currency, telegram_payment_charge_id: row.charge_id,
+    } }, { recovery: true }).catch((error) => console.error('payment recovery failed:', row.id, error?.message));
+  }
+  return rows.length;
+}
+
+async function settleOnce(msg) {
   const sp = msg?.successful_payment;
   const fromTgId = msg?.from?.id;
   if (!sp || !fromTgId || typeof sp.invoice_payload !== 'string'

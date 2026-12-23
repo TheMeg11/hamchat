@@ -22,6 +22,29 @@ export const ERRORS = {
   INVALID_DAYS: 'تعداد روز معتبر نیست.',
   INVALID_HOURS: 'مدت مسدودی معتبر نیست.',
   TARGET_IS_OWNER: 'این عملیات روی مالک ربات انجام نمی‌شود.',
+  LOAD_FAILED: 'نوشتن داده‌ها ناموفق بود و همه‌چیز به قبل برگشت.',
+  NOT_EQUAL: 'داده نوشته‌شده با فایل یکی نبود و همه‌چیز به قبل برگشت.',
+  PHRASE_MISMATCH: 'عبارت تأیید درست نیست. آن را دقیقاً همان‌طور که نوشته شده وارد کنید.',
+  WITHDRAWAL_PENDING: 'این کاربر درخواست برداشت باز دارد. اول آن را تعیین تکلیف کنید.',
+  REFUND_OPEN: 'بازگشت Stars این کاربر هنوز تمام نشده است.',
+  DELIVERY_OPEN: 'خریدی از این کاربر هنوز تحویل نشده است.',
+  ORDER_OPEN: 'یک پرداخت این کاربر همین حالا در جریان است. چند دقیقه بعد دوباره امتحان کنید.',
+  DATABASE_HAS_MEMBERS: 'این پایگاه داده کاربر واقعی دارد؛ بازگردانی روی آن ممکن نیست.',
+  NOT_STAGING: 'این پایگاه داده برای بازگردانی علامت نخورده است. اینجا فقط بررسی فایل ممکن است.',
+  BACKUP_FILES_MISSING: 'فایل‌های پشتیبان پیدا نشد. همه فایل‌ها را برای ربات بفرستید.',
+  RESTORE_IN_PROGRESS: 'یک بازگردانی دیگر هنوز تمام نشده است.',
+  RESTORE_NOT_READY: 'این مرحله دیگر ممکن نیست. صفحه را تازه کنید.',
+  BACKUP_KEY_UNAVAILABLE: 'کلید این پشتیبان نابود شده یا در دسترس نیست.',
+  BACKUP_DOWNLOAD_FAILED: 'دریافت فایل از تلگرام ناموفق بود.',
+  BACKUP_CHUNKS_REQUIRED: 'یک یا چند فایل این پشتیبان کم است.',
+  CHUNK_CHECKSUM_MISMATCH: 'یکی از فایل‌ها آسیب دیده است.',
+  CHECKSUM_MISMATCH: 'فایل آسیب دیده است.',
+  DECRYPTION_FAILED: 'فایل باز نشد.',
+  MALFORMED_JSON: 'فایل اصلی پشتیبان آسیب دیده است.',
+  INCOMPLETE_BACKUP: 'این پشتیبان مال نسخه دیگری از ربات است.',
+  ROLLBACK_BACKUP_FAILED: 'پشتیبان پیش از شروع ساخته نشد، پس چیزی عوض نشد.',
+  INVALID_AMOUNT: 'مبلغ درست نیست.',
+  INVALID_DATE: 'تاریخ درست نیست.',
   TARGET_IS_ADMIN: 'فقط مالک می‌تواند این عملیات را روی یک مدیر انجام دهد.',
   RATE_LIMITED: 'تعداد درخواست‌ها زیاد است. یک دقیقه دیگر دوباره تلاش کنید.',
   BOT_BLOCKED: 'کاربر ربات را مسدود کرده است و پیام تحویل نمی‌شود.',
@@ -186,7 +209,7 @@ export const REPORT_STATUS = {
   pending: ['در انتظار', 'warn'], dismissed: ['رد شده', 'mute'], false_report: ['گزارش فیک', 'mute'], warned: ['اخطار', 'info'], banned: ['مسدود شد', 'bad'],
 };
 export const TICKET_STATUS = { open: ['باز', 'warn'], answered: ['پاسخ داده شد', 'good'], closed: ['بسته', 'mute'] };
-export const WITHDRAW_STATUS = { pending: ['در انتظار', 'warn'], paid: ['پرداخت شد', 'good'], rejected: ['رد شد', 'bad'] };
+export const WITHDRAW_STATUS = { preparing: ['در حال ثبت', 'info'], pending: ['در انتظار', 'warn'], paid: ['پرداخت شد', 'good'], rejected: ['رد شد', 'bad'] };
 export const PAYMENT_STATUS = { succeeded: ['موفق', 'good'], refunded: ['بازگشت خورده', 'mute'], failed: ['ناموفق', 'bad'] };
 export const BROADCAST_STATUS = {
   scheduled: ['زمان‌بندی شده', 'info'], queued: ['در صف', 'info'], running: ['در حال ارسال', 'warn'],
@@ -201,7 +224,7 @@ export const TX_TYPES = {
   gender_filter_cost: 'فیلتر جنسیت', gender_filter_refund: 'برگشت فیلتر جنسیت', reconnect_cost: 'اتصال مجدد', reconnect_refund: 'برگشت اتصال مجدد',
   shop_purchase: 'خرید از فروشگاه', shop_refund: 'برگشت خرید', star_purchase: 'خرید با Stars', star_refund_reversal: 'برگشت خرید Stars', referral_convert: 'تبدیل درآمد دعوت',
   game_entry: 'ورودی بازی', gift_coins_received: 'هدیه دریافتی', gift_visual: 'هدیه تصویری', superadmin_free_coins: 'سکه رایگان مدیر', superadmin_free_gift: 'هدیه رایگان مدیر', commission: 'پورسانت دعوت', reversal: 'برگشت پورسانت', convert: 'تبدیل به سکه',
-  daily_question: 'سؤال روز', ad_gift: 'هدیه لینک تبلیغاتی', withdraw: 'برداشت', withdraw_refund: 'برگشت برداشت',
+  gift_benefit: 'هدیه VIP یا پیام بی‌نهایت', daily_question: 'سؤال روز', ad_gift: 'هدیه لینک تبلیغاتی', withdraw: 'برداشت', withdraw_refund: 'برگشت برداشت',
 };
 export const txText = (key) => TX_TYPES[key] ?? key;
 export const MEDIA = {
@@ -227,13 +250,24 @@ export const AUDIT = {
   'store.package_upserted': 'ویرایش بسته سکه', 'store.promo_created': 'ایجاد کد تخفیف', 'store.promo_toggled': 'تغییر وضعیت کد تخفیف', 'media.updated': 'تنظیم رسانه',
   'support.resolved': 'پاسخ به تیکت', 'moderation.word_added': 'افزودن کلمه ممنوع', 'moderation.word_removed': 'حذف کلمه ممنوع', 'moderation.phrase_added': 'افزودن عبارت مجاز',
   'moderation.phrase_removed': 'حذف عبارت مجاز', 'admins.added': 'افزودن مدیر', 'admins.updated': 'ویرایش مدیر', 'admins.removed': 'حذف مدیر', 'admins.permissions_updated': 'تغییر دسترسی نقش', 'admins.access_changed': 'تغییر دسترسی مدیر', 'admins.access_reset': 'بازگشت دسترسی مدیر به نقش',
-  'ads.created': 'ساخت لینک تبلیغاتی', 'ads.updated': 'ویرایش لینک تبلیغاتی', 'ads.paused': 'توقف لینک تبلیغاتی', 'ads.resumed': 'فعال کردن لینک تبلیغاتی', 'ads.deleted': 'حذف لینک تبلیغاتی',
+  'ads.created': 'ساخت لینک تبلیغاتی', 'ads.updated': 'ویرایش لینک تبلیغاتی', 'ads.paused': 'توقف لینک تبلیغاتی', 'ads.resumed': 'فعال کردن لینک تبلیغاتی', 'ads.deleted': 'حذف لینک تبلیغاتی', 'ads.spend_added': 'ثبت هزینه تبلیغ', 'ads.spend_voided': 'باطل کردن هزینه تبلیغ',
+  'backups.restore_validated': 'بررسی فایل پشتیبان', 'backups.restore_approved': 'تأیید بازگردانی', 'backups.restore_cancelled': 'لغو بازگردانی', 'backups.restore_rolled_back': 'برگرداندن بازگردانی', 'backups.restore_accepted': 'پایان بازگردانی', 'system.staging_marked': 'علامت پایگاه آزمایشی',
   'backups.requested': 'درخواست پشتیبان', 'backups.created': 'ایجاد پشتیبان', 'system.task_started': 'اجرای دستی وظیفه', 'system.message_retried': 'ارسال دوباره پیام', 'system.message_dismissed': 'حذف پیام ناموفق',
+  'users.deleted': 'حذف دائمی کاربر', 'users.media_restored': 'نمایش دوباره عکس و ویدیو',
+  'moderation.profile_reviewed': 'بررسی پروفایل', 'moderation.spam_cleared': 'صفر کردن امتیاز اسپم', 'payments.issue_resolved': 'بستن مشکل پرداخت', 'access.denied': 'تلاش بدون دسترسی',
   admin_added: 'افزودن مدیر', admin_removed: 'حذف مدیر',
 };
-const SECTION_NAMES = { economy: 'اقتصاد', growth: 'رشد', matching: 'جفت‌یابی', moderation: 'نظارت', app: 'عمومی', privacy: 'حریم خصوصی', backup: 'پشتیبان', store: 'فروشگاه', monetization: 'قیمت‌ها' };
+export const AUDIT_RESULT = { ok: ['موفق', 'good'], started: ['شروع شد', 'info'], failed: ['ناموفق', 'bad'], denied: ['رد شد', 'warn'] };
+// Names of the panel functions whose failed calls are recorded as panel.<name>.
+const PANEL_CALLS = {
+  updateUser: 'تغییر کاربر', updateSettings: 'تغییر تنظیمات', deleteUser: 'حذف دائمی کاربر', reviewProfile: 'بررسی پروفایل', refundPayment: 'بازگشت Stars', decideWithdrawal: 'رسیدگی به برداشت',
+  decideReport: 'رسیدگی به گزارش', createBroadcast: 'پخش همگانی', manageBroadcast: 'پخش همگانی', updateCommerce: 'فروشگاه', manageAdmin: 'مدیران', manageAd: 'تبلیغات', manageChat: 'گفتگو',
+  manageSystem: 'سیستم', updateModeration: 'فهرست کلمه‌ها', replySupport: 'پاسخ به تیکت', triggerBackup: 'پشتیبان‌گیری', exportUserMessages: 'خروجی پیام‌ها',
+};
+const SECTION_NAMES = { economy: 'اقتصاد', growth: 'رشد', matching: 'جفت‌یابی', moderation: 'نظارت', antispam: 'ضد اسپم', app: 'عمومی', privacy: 'حریم خصوصی', backup: 'پشتیبان', store: 'فروشگاه', monetization: 'قیمت‌ها' };
 export function auditText(action) {
   if (AUDIT[action]) return AUDIT[action];
+  if (action?.startsWith('panel.')) return `انجام نشد: ${PANEL_CALLS[action.slice(6)] ?? action.slice(6)}`;
   const settings = /^settings\.(\w+)_updated$/.exec(action ?? '');
   return settings ? `تغییر تنظیمات ${SECTION_NAMES[settings[1]] ?? settings[1]}` : action;
 }

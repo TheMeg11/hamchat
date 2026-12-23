@@ -73,6 +73,13 @@ export const users = table('users', {
   linkMode: text('link_mode'),                              // null = not chosen yet | username | code (permanent)
   discoverStatus: text('discover_status'),                  // null = not told yet, never listed | on | off
   browseFilter: text('browse_filter').notNull().default('everyone'), // everyone | male | female
+  filterChosen: boolean('filter_chosen').notNull().default(false),   // false = the soft default (opposite gender)
+  browseCycle: integer('browse_cycle').notNull().default(1),         // one pass through all profiles
+  browseCycleAt: integer('browse_cycle_at', { mode: 'timestamp' }),  // when the current pass began
+  showPhoto: boolean('show_photo').notNull().default(true),          // privacy: what others may see
+  showBio: boolean('show_bio').notNull().default(true),
+  showLastSeen: boolean('show_last_seen').notNull().default(false),
+  bioStatus: text('bio_status').notNull().default('pending'),        // pending | approved | rejected
   onlineAlertAt: integer('online_alert_at', { mode: 'timestamp' }),  // one-shot "tell me when somebody searches"
   remindersOff: boolean('reminders_off').notNull().default(false),
   mediaHidden: boolean('media_hidden').notNull().default(false),     // hidden by reports until reviewed
@@ -96,6 +103,7 @@ export const queueEntries = table('queue_entries', {
   ageGroup: text('age_group').notNull().default('18-60'),   // legacy: the bot is 18+ only
   gender: text('gender'),                                   // male | female
   genderFilter: text('gender_filter').notNull().default('everyone'), // everyone | male | female
+  genderStrict: boolean('gender_strict').notNull().default(true),    // false = preferred first, everybody later
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   expiresAt: integer('expires_at', { mode: 'timestamp' }),
@@ -106,11 +114,13 @@ export const queueEntries = table('queue_entries', {
   claimToken: text('claim_token'),
   chatId: integer('chat_id'),
   notifiedAt: integer('notified_at', { mode: 'timestamp' }),
-  statusMsgId: integer('status_msg_id'),                    // live "searching" message edited every minute
+  statusMsgId: integer('status_msg_id'),                    // the one-line "searching" message
 }, (t) => ({
   createdIdx: index('ix_queue_created').on(t.createdAt),
   statusExpiryIdx: index('ix_queue_status_expiry').on(t.status, t.expiresAt),
   searchTokenIdx: index('ix_queue_search_token').on(t.searchToken),
+  lineIdx: index('ix_queue_line').on(t.status, t.gender, t.genderFilter, t.createdAt),
+  chatIdx: index('ix_queue_chat').on(t.chatId),
 }));
 
 export const chats = table('chats', {
@@ -251,9 +261,13 @@ export const profileMedia = table('profile_media', {
   kind: text('kind').notNull(),                             // photo | video | animation
   fileId: text('file_id').notNull(),
   fileUniqueId: text('file_unique_id').notNull(),
+  // Anything other than `approved` is unreviewed, never "fine".
+  reviewStatus: text('review_status').notNull().default('pending'), // pending | approved | rejected
+  reviewedAt: integer('reviewed_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   userFileUq: uniqueIndex('uq_profile_media_file').on(t.userId, t.fileUniqueId),
+  reviewIdx: index('ix_profile_media_review').on(t.reviewStatus, t.createdAt),
 }));
 
 // What a member already answered while browsing profiles.
@@ -261,8 +275,9 @@ export const profileViews = table('profile_views', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   viewerId: integer('viewer_id').notNull(),
   targetId: integer('target_id').notNull(),
-  action: text('action').notNull(),                         // skip | like | message | report
+  action: text('action').notNull(),                         // seen | skip | like | message | report
   hiddenUntil: integer('hidden_until', { mode: 'timestamp' }).notNull(),
+  cycle: integer('cycle').notNull().default(0),             // the viewer's pass in which it was last shown
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   pairUq: uniqueIndex('uq_profile_views_pair').on(t.viewerId, t.targetId),
@@ -404,6 +419,9 @@ export const payments = table('payments', {
   orderId: text('order_id'),
   chargeId: text('charge_id').notNull().unique(),
   invoicePayload: text('invoice_payload').notNull(),
+  // Being paid and being delivered are two different facts.
+  deliveryStatus: text('delivery_status').notNull().default('pending'), // pending | delivered | failed
+  deliveredAt: integer('delivered_at', { mode: 'timestamp' }),
   refundedAt: integer('refunded_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
@@ -429,6 +447,7 @@ export const memberProfiles = table('member_profiles', {
   nameEmoji: text('name_emoji').notNull().default(''),
   vipUntil: integer('vip_until', { mode: 'timestamp' }),
   messagePassUntil: integer('message_pass_until', { mode: 'timestamp' }),
+  appliedGrants: text('applied_grants'),                    // the latest grants applied, so none is applied twice
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
 
@@ -438,6 +457,8 @@ export const memberGrants = table('member_grants', {
   sku: text('sku').notNull(),
   purchaseId: text('purchase_id').notNull().unique(),
   expiresAt: integer('expires_at', { mode: 'timestamp' }),  // null = permanent
+  days: integer('days'),                                    // days added; 0 = taken away; null = not a period
+  appliedAt: integer('applied_at', { mode: 'timestamp' }),  // null = recorded but not in member_profiles yet
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   userSkuIdx: index('ix_grants_user_sku').on(t.userId, t.sku),
@@ -453,10 +474,12 @@ export const shopQuotes = table('shop_quotes', {
   finalPrice: integer('final_price').notNull(),
   promoCode: text('promo_code'),
   status: text('status').notNull().default('quoted'),       // quoted | paid | refunded | expired
+  deliveredAt: integer('delivered_at', { mode: 'timestamp' }), // paid without it = the worker is gone; finishQuotes() goes on
   expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   payerIdx: index('ix_quotes_payer').on(t.payerId, t.createdAt),
+  statusIdx: index('ix_quotes_status').on(t.status, t.deliveredAt),
 }));
 
 export const promoCodes = table('promo_codes', {
@@ -486,7 +509,7 @@ export const giftEvents = table('gift_events', {
   senderId: integer('sender_id').notNull(),
   recipientId: integer('recipient_id').notNull(),
   chatId: integer('chat_id'),
-  kind: text('kind').notNull(),                             // visual | coins
+  kind: text('kind').notNull(),                             // visual | coins | benefit
   sku: text('sku').notNull(),
   coins: integer('coins').notNull().default(0),
   paidAmount: integer('paid_amount').notNull().default(0),
@@ -532,7 +555,7 @@ export const withdrawalRequests = table('withdrawal_requests', {
   destType: text('dest_type').notNull(),                    // card | iban
   destMasked: text('dest_masked').notNull(),
   destFull: text('dest_full').notNull(),                    // masked in list endpoints; full revealed on audited admin request
-  status: text('status').notNull().default('pending'),      // pending | paid | rejected
+  status: text('status').notNull().default('pending'),      // preparing | pending | paid | rejected
   trackingCode: text('tracking_code'),
   adminNote: text('admin_note'),
   handledById: integer('handled_by_id'),
@@ -695,10 +718,15 @@ export const auditLogs = table('audit_logs', {
   targetType: text('target_type'),
   targetId: text('target_id'),
   detail: json('detail'),
+  before: json('before'),
+  after: json('after'),
+  result: text('result').notNull().default('ok'),           // started | ok | failed | denied
+  correlationId: text('correlation_id'),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   createdIdx: index('ix_audit_created').on(t.createdAt),
   actionIdx: index('ix_audit_action').on(t.action, t.createdAt),
+  targetIdx: index('ix_audit_target').on(t.targetType, t.targetId),
 }));
 
 export const securityEvents = table('security_events', {
@@ -832,6 +860,11 @@ export const backupRecords = table('backup_records', {
   triggeredBy: text('triggered_by').notNull().default('schedule'),
   note: text('note'),
   error: text('error'),
+  // Each file has a key of its own, stored only here and wrapped by the master
+  // key. Emptying it is how a backup expires: the file stays but is unreadable.
+  wrappedKey: text('wrapped_key'),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }),
+  keyDestroyedAt: integer('key_destroyed_at', { mode: 'timestamp' }),
   startedAt: integer('started_at', { mode: 'timestamp' }),
   finishedAt: integer('finished_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
@@ -853,6 +886,7 @@ export const outboundMessages = table('outbound_messages', {
   apiAttempted: boolean('api_attempted').notNull().default(false),
   ambiguous: boolean('ambiguous').notNull().default(false), // response may have reached Telegram
   lastError: text('last_error'),
+  failureKind: text('failure_kind'),                        // temporary | rate_limit | permanent | ambiguous
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   deadAt: integer('dead_at', { mode: 'timestamp' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
@@ -953,4 +987,119 @@ export const broadcastRecipients = table('broadcast_recipients', {
   pairUq: uniqueIndex('uq_broadcast_recipient').on(t.campaignId, t.userId),
   campaignStatusIdx: index('ix_broadcast_recipient_status').on(t.campaignId, t.status),
   leaseIdx: index('ix_broadcast_recipient_lease').on(t.status, t.leaseUntil),
+}));
+
+// One row per member and UTC day they used the bot: the basis of exact D1/D7/D30.
+export const activityDays = table('activity_days', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  day: text('day').notNull(),
+}, (t) => ({
+  userDayUq: uniqueIndex('uq_activity_user_day').on(t.userId, t.day),
+  dayIdx: index('ix_activity_day').on(t.day),
+}));
+
+// "An administrator changed your account" messages: one per operation.
+export const memberNotices = table('member_notices', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  opKey: text('op_key').notNull().unique(),
+  userId: integer('user_id').notNull(),
+  kind: text('kind').notNull(),
+  status: text('status').notNull().default('pending'),      // pending | sent | queued | blocked | failed
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userIdx: index('ix_member_notices_user').on(t.userId, t.createdAt),
+  statusIdx: index('ix_member_notices_status').on(t.status, t.createdAt),
+}));
+
+// Payments that did not go the normal way. Reason codes only: no charge id, no text.
+export const paymentIssues = table('payment_issues', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  kind: text('kind').notNull(),                             // refused | failed | duplicate | verification | delivery | ambiguous
+  code: text('code').notNull(),
+  orderId: text('order_id'),
+  userId: integer('user_id'),
+  amount: integer('amount'),
+  dedupeKey: text('dedupe_key').unique(),
+  resolvedAt: integer('resolved_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  kindIdx: index('ix_payment_issues_kind').on(t.kind, t.createdAt),
+}));
+
+// Current abuse score of a member. History is in security_events.
+export const abuseStates = table('abuse_states', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull().unique(),
+  score: integer('score').notNull().default(0),
+  level: integer('level').notNull().default(0),             // 0 none | 1 warned | 2 slowed | 3 paused | 4 needs an admin
+  restrictedUntil: integer('restricted_until', { mode: 'timestamp' }),
+  lastRule: text('last_rule'),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  levelIdx: index('ix_abuse_level').on(t.level, t.updatedAt),
+}));
+
+export const wyrAnswers = table('wyr_answers', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull(),
+  questionId: integer('question_id').notNull(),
+  choice: text('choice').notNull(),                         // a | b
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  userQuestionUq: uniqueIndex('uq_wyr_user_question').on(t.userId, t.questionId),
+  questionIdx: index('ix_wyr_question').on(t.questionId, t.choice),
+}));
+
+// Money spent on advertising, typed in by an administrator.
+export const adSpend = table('ad_spend', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  campaignId: integer('campaign_id').notNull(),
+  day: text('day').notNull(),
+  amountToman: integer('amount_toman').notNull(),
+  note: text('note'),
+  opKey: text('op_key').notNull().unique(),
+  createdByTgId: integer('created_by_tg_id'),
+  voidedAt: integer('voided_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  amountCheck: check('ck_ad_spend_positive', sql`${t.amountToman} > 0`),
+  campaignIdx: index('ix_ad_spend_campaign').on(t.campaignId, t.day),
+}));
+
+// Permanent deletions. Holds no personal data; the internal number stays so a
+// restored backup can be cleaned of the same person.
+export const deletionRecords = table('deletion_records', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: integer('user_id').notNull().unique(),
+  status: text('status').notNull().default('running'),      // running | completed | failed
+  step: text('step'),
+  counts: json('counts'),
+  lastError: text('last_error'),
+  requestedByTgId: integer('requested_by_tg_id').notNull(),
+  backupsClearAt: integer('backups_clear_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  completedAt: integer('completed_at', { mode: 'timestamp' }),
+}, (t) => ({
+  statusIdx: index('ix_deletions_status').on(t.status, t.createdAt),
+}));
+
+// Restore workflow. Every step is a state of its own.
+export const restoreRuns = table('restore_runs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  backupId: integer('backup_id'),
+  status: text('status').notNull(),                         // validating | validated | approved | running | completed | rolled_back | failed | cancelled
+  sha256: text('sha256'),
+  report: json('report'),
+  lastError: text('last_error'),
+  requestedByTgId: integer('requested_by_tg_id').notNull(),
+  approvedByTgId: integer('approved_by_tg_id'),
+  rollbackBackupId: integer('rollback_backup_id'),
+  activeSlot: integer('active_slot').unique(),              // 1 while unfinished, null afterwards: only one at a time
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  finishedAt: integer('finished_at', { mode: 'timestamp' }),
+}, (t) => ({
+  createdIdx: index('ix_restore_created').on(t.createdAt),
 }));

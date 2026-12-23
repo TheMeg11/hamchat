@@ -1,8 +1,9 @@
 import { EndpointError } from 'sdk';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { decideReport } from '../lib/reportFlow.js';
 
-export default async function (input, ctx) {
+export default endpoint('decideReport', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'reports.resolve');
   const reportId = Number(input?.reportId);
   const action = String(input?.action ?? '');
@@ -14,4 +15,4 @@ export default async function (input, ctx) {
   if (!res.ok) throw new EndpointError(res.reason, { code: res.reason });
   await logAudit(admin.tgId, admin.role, `reports.${action}`, 'report', String(reportId), { note });
   return res;
-}
+});

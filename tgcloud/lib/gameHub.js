@@ -7,13 +7,14 @@ import { isBlockedPair, formatPartnerCard, getActiveChat, createChatAtomic } fro
 import { sendText } from './outbox.js';
 import { tr } from './i18n.js';
 import { chatReplyKeyboard, matchCardKeyboard } from './keyboards.js';
-import { startTttGame, startCompatGame, sendPromptGame } from './socialGames.js';
+import { startTttGame, startCompatGame, startWyrGame, sendPromptGame } from './socialGames.js';
 import { addSeconds, newToken, nowDate } from './text.js';
 
 export const HUB_GAMES = [
   { key: 'compat', fa: '💞 تست تفاهم', en: '💞 Compatibility test', ru: '💞 Тест совместимости' },
   { key: 'ttt', fa: '❌⭕ دوز', en: '❌⭕ Tic-tac-toe', ru: '❌⭕ Крестики-нолики' },
   { key: 'coop', fa: '🤝 چالش همکاری', en: '🤝 Co-op challenge', ru: '🤝 Кооп-челлендж' },
+  { key: 'wyr', fa: '🤔 این یا اون؟', en: '🤔 This or that?', ru: '🤔 То или это?' },
   { key: 'truthdare', fa: '🎯 جرأت یا حقیقت', en: '🎯 Truth or dare', ru: '🎯 Правда или действие' },
   { key: 'icebreaker', fa: '💡 سوال یخ‌شکن', en: '💡 Icebreaker', ru: '💡 Ледокол' },
 ];
@@ -87,6 +88,8 @@ export async function acceptGameInvite(joiner, token) {
     await startTttGame(chat, inv.creatorId, joiner.id);
   } else if (inv.gameKind === 'compat') {
     await startCompatGame(chat, inv.creatorId, joiner.id);
+  } else if (inv.gameKind === 'wyr') {
+    await startWyrGame(chat, inv.creatorId, joiner.id);
   } else {
     await sendPromptGame(chat, inv.gameKind);
   }

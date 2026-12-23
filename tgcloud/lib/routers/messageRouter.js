@@ -10,7 +10,7 @@ import { deliverAnonMessage } from '../anonDm.js';
 import { relayChatMessage } from '../chat.js';
 import { handleChatAction } from '../chatScreens.js';
 import { EMOJI_SETS } from '../commerce.js';
-import { getSetting, getModerationDictionary } from '../config.js';
+import { closedForRestore, getSetting, getModerationDictionary } from '../config.js';
 import { ANSWER_MAX, saveAnswer } from '../dailyQuestion.js';
 import { markViewed, nextProfile } from '../discover.js';
 import { settleStarPayment } from '../economy.js';
@@ -22,7 +22,7 @@ import { looksLikeFileId, sendFileLookup } from '../mediaInspect.js';
 import { moderateText } from '../moderation.js';
 import { sendText } from '../outbox.js';
 import { bannedText } from '../reportFlow.js';
-import { startBrowsing, startRandomChat, stopRandomChat } from '../randomChat.js';
+import { cancelSearch, startBrowsing, startRandomChat } from '../randomChat.js';
 import { convertToCoins, requestWithdrawal } from '../refWallet.js';
 import {
   handleRegistrationMessage, promptRegistrationStep, receiveProfileMedia, registrationClosed, validDisplayName,
@@ -31,10 +31,11 @@ import {
   askAnonMessage, giveDailyBonus, mediaRows, openDeepLink, sellCoins, showAnonHub, showAnswers, showCoins,
   showDailyQuestion, showFriends, showGamesHub, showHelp, showHomeMenu, showInvite, showMore, showProfile, showSettings,
 } from '../screens.js';
+import { collectBackupFile } from '../restore.js';
 import { ensureBotSetup } from '../setup.js';
 import { enterPromo } from '../storeScreens.js';
 import { createSupportTicket, showSupportMenu } from '../support.js';
-import { ensureUser, getActiveBan, isRegistered, nextRegistrationStep, resolveUser, setState, stateStartedAt } from '../users.js';
+import { ensureUser, getActiveBan, isRegistered, languageOf, nextRegistrationStep, resolveUser, setState, stateStartedAt } from '../users.js';
 import { normalizeBio } from '../validators.js';
 import { parseIntStrict } from '../text.js';
 
@@ -53,10 +54,7 @@ const ACTIONS = {
   bonus: giveDailyBonus,
   question: showDailyQuestion,
   admin_panel: showAdminHome,
-  stop_search: async (user) => {
-    const stopped = await stopRandomChat(user);
-    await showHomeMenu(user, stopped ? tr(user.language, 'search_cancelled') : null);
-  },
+  stop_search: cancelSearch,
   // /stop leaves whatever is running: the chat, otherwise the search.
   stop: async (user) => (await getActiveChat(user.id) ? handleChatAction(user, 'chat_end') : ACTIONS.stop_search(user)),
   gift: async (user) => (await getActiveChat(user.id)
@@ -104,7 +102,7 @@ const step = {
     if (!bio || !moderateText(bio, rules, dict.words, dict.allow).ok) {
       return await sendText(user.tgId, tr(user.language, 'bio_blocked'), cancelKeyboard(user));
     }
-    await saveProfileField(user, { bio });
+    await saveProfileField(user, { bio, bioStatus: 'pending' });
   },
   // Stays open, so several files or an album can be sent one after another.
   prof_photo: (user, msg) => receiveProfileMedia(user, msg, mediaRows(user)),
@@ -168,7 +166,7 @@ async function deliver(user, msg, options) {
   const target = await db.select().from(users).where(eq(users.id, Number(user.state.targetUserId))).get();
   const result = await deliverAnonMessage(user, target, msg, options);
   // Wrong content can be corrected right away; other failures end the step.
-  const retry = ['MEDIA_DISABLED', 'MEDIA_TOO_BIG', 'profanity', 'url', 'phone', 'email', 'handle', 'instagram'].includes(result.reason);
+  const retry = ['SLOW', 'REPEAT', 'MEDIA_DISABLED', 'MEDIA_TOO_BIG', 'profanity', 'url', 'phone', 'email', 'handle', 'instagram'].includes(result.reason);
   if (!retry) {
     await setState(user.id, null);
     user.state = null;
@@ -204,7 +202,14 @@ async function submitSupport(user, text) {
 
 export async function routeMessage(msg) {
   if (!msg?.from || msg.from.is_bot || msg.chat?.type !== 'private') return;
+  if (await closedForRestore()) return await sendText(msg.from.id, tr(languageOf(msg.from), 'maintenance'));
   await ensureBotSetup();
+
+  // The owner sends the files of a backup back for a restore.
+  if (msg.document) {
+    const files = await collectBackupFile(msg.from.id, msg.document);
+    if (files) return await sendText(msg.from.id, `✅ فایل پشتیبان دریافت شد (${files} فایل).\nبعد از فرستادن همهٔ فایل‌ها، در پنل «پشتیبان‌گیری» و بعد «بازگردانی» را باز کنید.`);
+  }
 
   // Completed Telegram Stars payments come first and are idempotent.
   if (msg.successful_payment) {
@@ -223,7 +228,8 @@ export async function routeMessage(msg) {
   }
 
   const { user } = await ensureUser(msg.from);
-  if (!user) return;
+  // Being removed right now; the account is gone within a moment.
+  if (!user || user.status === 'deleted') return;
   const lang = user.language;
   const text = typeof msg.text === 'string' ? msg.text.trim() : '';
   const [first] = text.split(/\s+/);

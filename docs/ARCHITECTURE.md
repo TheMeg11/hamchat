@@ -4,7 +4,7 @@ HamChat is a JavaScript ES-module Telegram bot and Mini App admin panel. It runs
 
 ## Runtime layout
 
-- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 61 physical tables and no foreign keys.
+- `tgcloud/schema.js`: SQLite schema using `sdk/db`; 69 physical tables and no foreign keys.
 - `tgcloud/handlers/`: `message`, `callback_query`, `pre_checkout_query`, and `my_chat_member` update entry points.
 - `tgcloud/lib/`: registration, matching/chat, economy/refunds, support, analytics, recovery, backup, and shared domain logic.
 - `tgcloud/tasks/`: `maintenanceTick`, `drainOutbox`, `dailyMaintenance`, `sendBackup`, and the self-chaining `runBroadcast` task.
@@ -58,7 +58,7 @@ Editable JSON configuration is stored in `app_settings`. No bot token, Railway v
 
 ## Backup and recovery
 
-Backups are encrypted logical JSON exports with SHA-256 integrity and chunk checksums, not raw SQLite files. Restore is restricted to an empty isolated database with explicit flags. See [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md).
+Backups are encrypted logical JSON exports with SHA-256 integrity and chunk checksums, not raw SQLite files. A restore writes only to a database the owner marked for it and that holds no real members. See [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md).
 
 External Telegram calls and SQLite writes are not atomic. Outbox, broadcast, and refund rows use leases and `ambiguous` states so an interrupted external call is reviewed rather than blindly repeated.
 

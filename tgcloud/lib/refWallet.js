@@ -1,9 +1,10 @@
 // Referral lifetime commission wallet (Toman), convert-to-coins & withdrawals.
 // Strictly Telegram Stars valuation (stars * coinsPerStar * tomanPerCoin).
-import { db } from 'sdk';
+import { cache, db } from 'sdk';
 import { eq, and, gte, sql } from 'sdk/db';
 import { users, refWalletTxns, withdrawalRequests, coinTransactions } from '../schema.js';
 import { getSetting } from './config.js';
+import { recordError } from './health.js';
 import { parseDestination } from './validators.js';
 import { newToken, nowDate } from './text.js';
 
@@ -161,31 +162,67 @@ export async function requestWithdrawal(userId, destinationRaw) {
   }
   const amount = user.refBalance;
 
-  const [updated] = await db.update(users)
-    .set({ refBalance: sql`${users.refBalance} - ${amount}` })
-    .where(and(eq(users.id, Number(userId)), gte(users.refBalance, amount)))
-    .returning({ refBalance: users.refBalance });
-  if (!updated) return { ok: false, reason: 'CONCURRENT_CHANGE' };
-
   const [req] = await db.insert(withdrawalRequests).values({
     userId: Number(userId),
     amountToman: amount,
     destType: parsed.type,
     destMasked: parsed.masked,
     destFull: parsed.full,
-    status: 'pending',
+    status: 'preparing',
   }).returning();
 
+  const [updated] = await db.update(users)
+    .set({ refBalance: sql`${users.refBalance} - ${amount}` })
+    .where(and(eq(users.id, Number(userId)), gte(users.refBalance, amount)))
+    .returning({ refBalance: users.refBalance });
+  if (!updated) {
+    await db.delete(withdrawalRequests).where(eq(withdrawalRequests.id, req.id)).run();
+    return { ok: false, reason: 'CONCURRENT_CHANGE' };
+  }
+  return { ok: true, request: await openWithdrawal(req, updated.refBalance), refBalance: updated.refBalance };
+}
+
+async function openWithdrawal(req, balanceAfter) {
   await db.insert(refWalletTxns).values({
-    userId: Number(userId),
-    amountToman: -amount,
-    balanceAfter: updated.refBalance,
+    userId: req.userId,
+    amountToman: -req.amountToman,
+    balanceAfter,
     txType: 'withdraw',
     reference: `wd:${req.id}`,
-    note: parsed.masked,
-  }).run();
+    note: req.destMasked,
+  }).onConflictDoNothing().run();
+  const [open] = await db.update(withdrawalRequests).set({ status: 'pending' })
+    .where(and(eq(withdrawalRequests.id, req.id), eq(withdrawalRequests.status, 'preparing'))).returning();
+  return open ?? req;
+}
 
-  return { ok: true, request: req, refBalance: updated.refBalance };
+// A request whose worker stopped halfway. The wallet ledger tells whether the
+// amount was taken: every other change of the balance writes a ledger row.
+export async function finishWithdrawals() {
+  const old = Math.floor(Date.now() / 1000) - 120;
+  const stuck = await db.select().from(withdrawalRequests)
+    .where(and(eq(withdrawalRequests.status, 'preparing'), sql`${withdrawalRequests.createdAt} <= ${old}`)).limit(20).all();
+  for (const req of stuck) {
+    const booked = await db.select({ id: refWalletTxns.id }).from(refWalletTxns).where(eq(refWalletTxns.reference, `wd:${req.id}`)).get();
+    const row = await db.get(sql`SELECT u.ref_balance AS balance, (SELECT COALESCE(SUM(t.amount_toman), 0) FROM ref_wallet_txns t WHERE t.user_id = u.id) AS ledger
+      FROM users u WHERE u.id = ${req.userId}`);
+    const missing = row ? Number(row.ledger) - Number(row.balance) : 0;
+    // A commission or a conversion at this very moment also makes the two differ,
+    // so the same picture has to be seen by two runs in a row.
+    const look = `wdlook:${req.id}`;
+    if (!booked && await cache.get(look) !== missing) {
+      await cache.set(look, missing, { ttl: 600 });
+      continue;
+    }
+    if (booked || missing === req.amountToman) await openWithdrawal(req, Number(row?.balance ?? 0));
+    else if (missing === 0) await db.delete(withdrawalRequests).where(and(eq(withdrawalRequests.id, req.id), eq(withdrawalRequests.status, 'preparing'))).run();
+    // Anything else needs a person; the request stays visible in the panel.
+    else if (await cache.incr(`wdtold:${req.id}`, 1, { ttl: 86400 }) === 1) {
+      console.error('withdrawal needs a person:', req.id);
+      await recordError('withdrawal', new Error('BALANCE_MISMATCH'));
+    }
+  }
+  return stuck.length;
 }
 
 export async function decideWithdrawal(requestId, action, adminTgId, { trackingCode = null, note = null } = {}) {

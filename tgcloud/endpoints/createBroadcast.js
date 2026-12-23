@@ -1,11 +1,12 @@
 import { db, tasks, EndpointError } from 'sdk';
 import { broadcastCampaigns } from '../schema.js';
 import { requireEndpointAdmin, countBroadcastAudience, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { AUDIENCE_LABELS } from '../lib/config.js';
 import { toDate } from '../lib/text.js';
 import { looksLikeFileId } from '../lib/validators.js';
 
-export default async function (input, ctx) {
+export default endpoint('createBroadcast', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'broadcast.send');
   const audience = String(input?.audience ?? 'all');
   if (!(audience in AUDIENCE_LABELS)) {
@@ -50,4 +51,4 @@ export default async function (input, ctx) {
     }
   }
   return { ok: true, campaign };
-}
+});

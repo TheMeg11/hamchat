@@ -5,6 +5,7 @@ import { eq, and, asc, sql } from 'sdk/db';
 import { profileMedia, users } from '../schema.js';
 import { extractMedia } from './chat.js';
 import { decorateName, getMemberPerks } from './commerce.js';
+import { getSetting } from './config.js';
 import { countLikesReceived } from './friends.js';
 import { genderLabel, liveTime, tr } from './i18n.js';
 import { callApiSafe, sendMedia, sendText } from './outbox.js';
@@ -60,6 +61,22 @@ export async function clearProfileMedia(userId) {
   await db.update(users).set({ photoFileId: null, mediaHidden: false }).where(eq(users.id, Number(userId))).run();
 }
 
+// The one place that decides what others may see. The member's privacy choices
+// and the review state both count, and anything not reviewed counts as hidden
+// unless the owner chose to show first and review afterwards.
+export async function publicView(user) {
+  const showUnreviewed = (await getSetting('moderation'))?.profileReview === 'after';
+  const allowed = (status) => status === 'approved' || (showUnreviewed && status === 'pending');
+  return {
+    bio: user.showBio !== false && user.bio && allowed(user.bioStatus) ? user.bio : '',
+    lastSeen: user.showLastSeen === true,
+    async media() {
+      if (user.showPhoto === false || user.mediaHidden) return [];
+      return (await listProfileMedia(user.id)).filter((item) => allowed(item.reviewStatus));
+    },
+  };
+}
+
 function lastSeenLabel(lang, user) {
   const age = Date.now() - (user.lastSeenAt?.getTime() ?? 0);
   if (age < 5 * 60_000) return tr(lang, 'online_now');
@@ -68,16 +85,31 @@ function lastSeenLabel(lang, user) {
 }
 
 export async function profileText(user, lang, { own = false } = {}) {
-  const [perks, likes] = await Promise.all([getMemberPerks(user.id), countLikesReceived(user.id)]);
+  const [perks, likes, open] = await Promise.all([getMemberPerks(user.id), countLikesReceived(user.id), publicView(user)]);
+  const bio = own ? user.bio : open.bio;
   return applyTheme(perks.theme, [
     `👤 <b>${escapeHtml(decorateName(user.displayName, perks))}</b>`,
     `🎂 ${tr(lang, 'years_old', { age: Number(user.age) || 0 })} · ${genderLabel(user.gender, lang)}`,
-    own ? '' : lastSeenLabel(lang, user),
-    user.bio ? `📝 ${escapeHtml(user.bio)}` : own ? tr(lang, 'no_bio') : '',
+    own || !open.lastSeen ? '' : lastSeenLabel(lang, user),
+    bio ? `📝 ${escapeHtml(bio)}` : own ? tr(lang, 'no_bio') : '',
     !own && likes > 0 ? tr(lang, 'likes_count', { count: likes }) : '',
     // Not known yet on the review screen of the sign-up.
     user.registrationCompletedAt ? tr(lang, 'member_since', { since: liveTime(lang, user.registrationCompletedAt) }) : '',
   ].filter(Boolean).join('\n'));
+}
+
+// Tells the owner of a profile what others cannot see yet, and why.
+async function reviewNote(user, media) {
+  if (!user.registrationCompletedAt) return '';
+  const lang = user.language;
+  const after = (await getSetting('moderation'))?.profileReview === 'after';
+  const waiting = (status) => status === 'pending' && !after;
+  return [
+    user.mediaHidden || media.some((item) => waiting(item.reviewStatus)) ? tr(lang, 'media_under_review') : '',
+    media.some((item) => item.reviewStatus === 'rejected') ? tr(lang, 'media_rejected') : '',
+    user.bio && waiting(user.bioStatus) ? tr(lang, 'bio_under_review') : '',
+    user.bio && user.bioStatus === 'rejected' ? tr(lang, 'bio_rejected') : '',
+  ].filter(Boolean).join('\n');
 }
 
 // Shows a profile in `viewer`'s chat. One item carries the text as its caption;
@@ -85,8 +117,8 @@ export async function profileText(user, lang, { own = false } = {}) {
 // buttons. A media failure never hides the card itself.
 export async function sendProfile(viewer, user, { own = false, header = '', footer = '', reply_markup } = {}) {
   const lang = viewer.language;
-  const media = user.mediaHidden && !own ? [] : await listProfileMedia(user.id);
-  const text = [header, await profileText(user, lang, { own }), user.mediaHidden && own ? tr(lang, 'media_under_review') : '', footer]
+  const media = own ? await listProfileMedia(user.id) : await (await publicView(user)).media();
+  const text = [header, await profileText(user, lang, { own }), own ? await reviewNote(user, media) : '', footer]
     .filter(Boolean).join('\n\n');
   const extra = { parse_mode: 'HTML', ...(reply_markup ? { reply_markup } : {}) };
   const direct = { queueOnThrottle: false };

@@ -1,8 +1,9 @@
 import { tasks } from 'sdk';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { listRecentBackups } from '../lib/backup.js';
 
-export default async function (input, ctx) {
+export default endpoint('triggerBackup', async (input, ctx) => {
   if (input?.listOnly) {
     await requireEndpointAdmin(ctx, 'backups.view');
     return { backups: await listRecentBackups(20) };
@@ -14,4 +15,4 @@ export default async function (input, ctx) {
   }, { delay: 1 });
   await logAudit(admin.tgId, admin.role, 'backups.requested', 'backup', String(admin.tgId));
   return { ok: true, queued: true, backups: await listRecentBackups(20) };
-}
+});

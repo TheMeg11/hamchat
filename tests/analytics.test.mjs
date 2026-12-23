@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resetDb, db } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { users, payments, refunds, coinTransactions, analyticsEvents } from '../tgcloud/schema.js';
+import { activityDays, users, payments, refunds, coinTransactions, analyticsEvents } from '../tgcloud/schema.js';
 import { ensureUser } from '../tgcloud/lib/users.js';
 import { getAnalyticsMetrics, recordAnalyticsEvent } from '../tgcloud/lib/analytics.js';
 
@@ -32,6 +32,12 @@ test('analytics computes exact median, eligible retention, and economic separati
     registeredAt: new Date('2024-01-01T00:00:00Z'), lastSeenAt: new Date('2024-02-01T00:00:00Z'),
   }).where(eq(users.id, second.id)).run();
 
+  await db.delete(activityDays).run();
+  await db.insert(activityDays).values([
+    ...['2024-01-01', '2024-01-02', '2024-01-08'].map((day) => ({ userId: first.id, day })),
+    ...['2024-01-01', '2024-01-02', '2024-01-09', '2024-01-31'].map((day) => ({ userId: second.id, day })),
+  ]).run();
+
   for (const value of [10, 20, 30, 40]) {
     await recordAnalyticsEvent('match_found', { at: new Date('2024-01-02T00:00:00Z'), value });
   }
@@ -57,10 +63,11 @@ test('analytics computes exact median, eligible retention, and economic separati
   assert.equal(metrics.retention.length, 1);
   assert.equal(metrics.retention[0].cohort, 2);
   assert.equal(metrics.retention[0].day1, 1);
-  assert.equal(metrics.retention[0].day7, 1);
+  assert.equal(metrics.retention[0].day7, 0.5, 'exactly the seventh day, not any later one');
   assert.equal(metrics.retention[0].day30, 0.5);
   assert.equal(metrics.activity.dau, 1);
   assert.equal(metrics.activity.mau, 2);
+  assert.deepEqual(metrics.funnel, { started: 2, completed: 0, searched: 0, matched: 0, talked: 0, returned: 0, bought: 0 });
   assert.equal(metrics.economy.grossStars, 5);
   assert.equal(metrics.economy.refundStars, 5);
   assert.equal(metrics.economy.netStars, 0);

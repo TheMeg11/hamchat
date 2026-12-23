@@ -15,10 +15,6 @@ const LEASE_SEC = 60;
 const MAX_ATTEMPTS = 5;
 
 function unix(date) { return Math.floor(date.getTime() / 1000); }
-function staleLease(row, nowSec) {
-  return row.status === 'processing' && (!row.leaseUntil || unix(row.leaseUntil) <= nowSec);
-}
-
 async function seedAudience(campaign) {
   const targets = await listBroadcastAudienceIds(campaign.audience, {
     afterUserId: campaign.cursorUserId,

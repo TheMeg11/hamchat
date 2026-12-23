@@ -2,12 +2,13 @@ import { db, EndpointError } from 'sdk';
 import { eq } from 'sdk/db';
 import { users } from '../schema.js';
 import { requireOwner } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { requestRefund, verifyRefund } from '../lib/refunds.js';
 import { requireReason } from '../lib/adminOps.js';
 
 // Owner only. Without confirm this verifies eligibility and returns a summary;
 // nothing is sent to Telegram until the confirmed call.
-export default async function (input, ctx) {
+export default endpoint('refundPayment', async (input, ctx) => {
   const admin = await requireOwner(ctx);
   const paymentId = Number(input?.paymentId);
   if (!Number.isSafeInteger(paymentId) || paymentId <= 0) {
@@ -36,4 +37,4 @@ export default async function (input, ctx) {
     ok: true, duplicate: Boolean(res.duplicate), status: res.refund?.status,
     coinAdjustment: res.refund?.coinAdjustmentStatus, commissionAdjustment: res.refund?.commissionAdjustmentStatus,
   };
-}
+});

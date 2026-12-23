@@ -1,5 +1,10 @@
 # Improvement changelog — schema 4.0.0
 
+> The lists below describe the first round. The hardening round of December 2026
+> (matching, privacy, gifts, deletion, spam guard, restore, analytics) is in
+> [FEATURE_HARDENING_PLAN.md](FEATURE_HARDENING_PLAN.md); its new tables are in
+> `tgcloud/schema.js`, which is the only complete list.
+
 Date: 2026-12-22. Branch: `arena/dbd19e5a-hamchat`. This records uncommitted local implementation work; no production migration, deployment, or push to `main` was performed.
 
 ## Schema and persistence changes

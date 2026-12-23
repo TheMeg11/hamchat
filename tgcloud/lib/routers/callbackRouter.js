@@ -12,18 +12,18 @@ import {
   EMOJI_SETS, createEmojiSetOrder, getOwnedEmojiSets,
 } from '../commerce.js';
 import { getAdminRole } from '../adminCore.js';
-import { getSetting } from '../config.js';
+import { closedForRestore, getSetting } from '../config.js';
 import { reportAnswer } from '../dailyQuestion.js';
 import { blockMember, getVisibleProfile, reportProfile, requestOnlineAlert } from '../discover.js';
 import { answerFriendRequest, areFriends, removeMutualFriend, requestFriend } from '../friends.js';
 import { liveTime, reasonMessage, tr } from '../i18n.js';
 import { btn, inline, languageKeyboard } from '../keyboards.js';
-import { partnerIdOf } from '../matching.js';
+import { getQueueEntry, partnerIdOf } from '../matching.js';
 import { ackCallback, deleteMsgSafe, editText, sendText } from '../outbox.js';
 import { clearProfileMedia } from '../profile.js';
 import {
-  acceptLiveChat, askProfileMessage, askProfileReport, cycleBrowseFilter, inviteLiveChat, likeFromCard, likeFromChat, showNextProfile,
-  showProfileOf, skipFromCard, startBrowsing, startRandomChat, stopRandomChat,
+  acceptLiveChat, cancelSearch, askProfileMessage, askProfileReport, cycleBrowseFilter, inviteLiveChat, likeFromCard, likeFromChat, showNextProfile,
+  saveFilter, showProfileOf, skipFromCard, startBrowsing, startRandomChat,
 } from '../randomChat.js';
 import { requestReconnect, respondReconnect } from '../reconnect.js';
 import {
@@ -34,13 +34,13 @@ import { REPORT_REASONS, checkReporterGates, getPartnerEvidenceMessages, reasonL
 import {
   askAnonMessage, askCustomCoins, askDailyAnswer, askFor, createGameLink, giveDailyBonus, openDeepLink, saveLinkChoice, sellCoins,
   showAnonHub, showAnswers, showBuyCoins, showCoins, showDailyQuestion, showFriends, showGamesHub, showHelp, showHomeMenu, showInvite,
-  showMediaManager, showProfile, showSettings, toggleSetting,
+  showMediaManager, showPartnerChoice, showProfile, showSettings, toggleSetting,
 } from '../screens.js';
-import { answerCompatQuestion, playTttMove, sendPromptGame, startCompatGame, startTttGame } from '../socialGames.js';
+import { answerCompatQuestion, answerWyr, playTttMove, sendPromptGame, startCompatGame, startTttGame, startWyrGame } from '../socialGames.js';
 import { gift, shop, theme } from '../storeScreens.js';
 import { beginSupportTicket, listSupportTickets, showSupportMenu } from '../support.js';
 import { escapeHtml, nowDate, truncate } from '../text.js';
-import { ensureUser, getActiveBan, isRegistered, nextRegistrationStep, setState } from '../users.js';
+import { ensureUser, getActiveBan, isRegistered, languageOf, nextRegistrationStep, setState } from '../users.js';
 
 const say = (user, key, vars, extra) => sendText(user.tgId, tr(user.language, key, vars), { parse_mode: 'HTML', ...extra });
 const buttons = (rows) => ({ reply_markup: inline(rows) });
@@ -246,6 +246,15 @@ const profile = {
   name: (user) => askFor(user, { step: 'prof_name' }, tr(user.language, 'ask_new_name')),
   bio: (user) => askFor(user, { step: 'prof_bio' }, tr(user.language, 'ask_bio')),
   lang: (user) => say(user, 'choose_language', {}, { reply_markup: languageKeyboard() }),
+  // Who I am matched with, from the next search on. A running search follows at
+  // once; a running chat is left alone.
+  async partner(user, value, messageId) {
+    if (['everyone', 'male', 'female'].includes(value)) {
+      await saveFilter(user, value);
+      if ((await getQueueEntry(user.id))?.status === 'waiting') await startRandomChat(user, { browse: false });
+    }
+    await showPartnerChoice(user, value ? messageId : null);
+  },
   async tgphoto(user) { if (await useTelegramPhoto(user)) await showMediaManager(user); },
   async clear(user) { await clearProfileMedia(user.id); await say(user, 'media_cleared'); await showMediaManager(user); },
   async show(user) { await setState(user.id, null); user.state = null; await showProfile(user); },
@@ -264,6 +273,7 @@ async function inGame(user, [kind, chatId]) {
   if (!chat || chat.status !== 'active') return;
   if (kind === 'ttt') await startTttGame(chat, user.id, partnerIdOf(chat, user.id));
   else if (kind === 'compat') await startCompatGame(chat, user.id, partnerIdOf(chat, user.id));
+  else if (kind === 'wyr') await startWyrGame(chat, user.id, partnerIdOf(chat, user.id));
   else await sendPromptGame(chat, kind);
 }
 
@@ -271,10 +281,7 @@ const members = {
   // random chat and the running chat
   search: (user) => startRandomChat(user),
   search_f: (user, [filter]) => startRandomChat(user, { filter }),
-  async stop_search(user) {
-    const stopped = await stopRandomChat(user);
-    await showHomeMenu(user, stopped ? tr(user.language, 'search_cancelled') : null);
-  },
+  stop_search: (user) => cancelSearch(user), // buttons of earlier versions
   chat_next: goToNext,
   chat_end: (user) => handleChatAction(user, 'chat_end'),
   chat_report_menu: (user) => handleChatAction(user, 'chat_report_menu'),
@@ -318,6 +325,12 @@ const members = {
   async ttt(user, [game, version, cell]) {
     const result = await playTttMove(user, Number(game), Number(version), Number(cell));
     if (!result.ok) await say(user, { NOT_YOUR_TURN: 'not_your_turn', GAME_OVER: 'game_over' }[result.reason] ?? 'bad_move');
+  },
+  async wyr(user, [game, side], data, messageId) {
+    const result = await answerWyr(user, Number(game), side);
+    if (!result.ok) return await say(user, result.reason === 'ALREADY_ANSWERED' ? 'answers_saved' : 'game_over');
+    const text = tr(user.language, result.finished ? 'wyr_chosen' : 'wyr_waiting', { choice: result.choice });
+    if (!messageId || !(await editText(user.tgId, messageId, text))) await sendText(user.tgId, text);
   },
   async cmp(user, [game, index, option], data, messageId) {
     const result = await answerCompatQuestion(user, Number(game), Number(index), Number(option));
@@ -401,7 +414,7 @@ const members = {
   rw: referralWallet,
 
   // profile and settings
-  prof: (user, [action]) => profile[action]?.(user),
+  prof: (user, [action, value], data, messageId) => profile[action]?.(user, value, messageId),
   settings: (user) => showSettings(user),
   set: (user, [name], data, messageId) => toggleSetting(user, name, messageId),
   async remind(user) {
@@ -429,9 +442,10 @@ const own = (table, name) => (Object.hasOwn(table, name) ? table[name] : null);
 
 export async function routeCallback(cq) {
   if (!cq?.from || cq.from.is_bot) return;
+  if (await closedForRestore()) return await ackCallback(cq.id, tr(languageOf(cq.from), 'maintenance'), true);
   const data = String(cq.data ?? '');
   const { user } = await ensureUser(cq.from);
-  if (!user) return await ackCallback(cq.id);
+  if (!user || user.status === 'deleted') return await ackCallback(cq.id);
 
   const [name, ...parts] = data.split(':');
   // Banned members can still write to support.

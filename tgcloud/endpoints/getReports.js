@@ -2,10 +2,11 @@ import { db } from 'sdk';
 import { eq, and, desc, gte } from 'sdk/db';
 import { reports, users } from '../schema.js';
 import { requireEndpointAdmin } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { addSeconds, nowDate } from '../lib/text.js';
 import { clampInt } from '../lib/validators.js';
 
-export default async function (input, ctx) {
+export default endpoint('getReports', async (input, ctx) => {
   await requireEndpointAdmin(ctx, 'reports.view');
   const status = String(input?.status ?? 'pending');
   const limit = clampInt(input?.limit, 1, 50, 25);
@@ -37,4 +38,4 @@ export default async function (input, ctx) {
     });
   }
   return { items, total, page, pageSize: limit };
-}
+});

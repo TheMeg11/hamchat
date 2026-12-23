@@ -48,6 +48,7 @@ export const DEFAULT_SETTINGS = {
     searchTimeoutSec: 300,
     idleTimeoutSec: 900,
     repeatMatchCooldownMin: 30,
+    preferenceRelaxSec: 45, // how long only the default gender is searched for before everybody is
   },
   moderation: {
     blockUrls: true,
@@ -57,7 +58,7 @@ export const DEFAULT_SETTINGS = {
     autoBanReportThreshold: 3,
     autoBanWindowHours: 24,
     autoBanDurationHours: 24,
-    profanityEscalationHours: [24, 168, 720, 0], // 0 = permanent
+    profanityEscalationHours: [24, 168, 720], // the last one repeats; only a person bans for good
     reportMinChatSeconds: 20,
     reportMinPartnerMessages: 1,
     reportDailyLimit: 5,
@@ -65,6 +66,26 @@ export const DEFAULT_SETTINGS = {
     reportSuspendDays: 7,
     autoBanMinReporterAgeHours: 24,
     autoBanMinReporterChats: 3,
+    profileReview: 'before', // before = photos and bios are hidden until approved | after = shown, then reviewed
+  },
+  // Points per offence; they fade with time. See abuse.js for what a score does.
+  antispam: {
+    enabled: true,
+    floodMessages: 15,
+    floodSeconds: 10,
+    floodPoints: 3,
+    repeatMessages: 3, // the same longer text within ten minutes, to anybody
+    repeatPoints: 3,
+    strangersPerHour: 20,
+    strangersPoints: 2,
+    contactPoints: 2,
+    warnAt: 4,
+    slowAt: 8,
+    slowSeconds: 5,
+    pauseAt: 14,
+    pauseMinutes: 15,
+    reviewAt: 30,
+    fadePerHour: 3,
   },
   app: {
     maintenanceMode: false,
@@ -165,6 +186,7 @@ export const SETTINGS_PERMISSIONS = {
   growth: 'settings.manage',
   matching: 'matching.configure',
   moderation: 'moderation.manage',
+  antispam: 'moderation.manage',
   app: 'settings.manage',
   privacy: 'settings.manage',
   backup: 'backups.create',
@@ -232,6 +254,7 @@ export function validateSettingsSection(key, value) {
     assertNonNegativeInt(value.searchTimeoutSec, 'matching.searchTimeoutSec', { min: 60 });
     assertNonNegativeInt(value.idleTimeoutSec, 'matching.idleTimeoutSec', { min: 120 });
     assertNonNegativeInt(value.repeatMatchCooldownMin, 'matching.repeatMatchCooldownMin');
+    assertNonNegativeInt(value.preferenceRelaxSec, 'matching.preferenceRelaxSec', { max: 3600 });
   }
   if (key === 'monetization') {
     for (const [field, val] of Object.entries(value)) {
@@ -252,10 +275,19 @@ export function validateSettingsSection(key, value) {
     for (const field of ['reportMinChatSeconds', 'reportMinPartnerMessages', 'autoBanMinReporterAgeHours', 'autoBanMinReporterChats']) {
       assertNonNegativeInt(value[field], `moderation.${field}`);
     }
+    if (!['before', 'after'].includes(value.profileReview)) throw new Error('INVALID_CONFIG:moderation.profileReview');
     if (!Array.isArray(value.profanityEscalationHours) || !value.profanityEscalationHours.length || value.profanityEscalationHours.length > 10) {
       throw new Error('INVALID_CONFIG:moderation.profanityEscalationHours');
     }
-    for (const hours of value.profanityEscalationHours) assertNonNegativeInt(hours, 'moderation.profanityEscalationHours');
+    for (const hours of value.profanityEscalationHours) assertNonNegativeInt(hours, 'moderation.profanityEscalationHours', { min: 1 });
+  }
+  if (key === 'antispam') {
+    for (const [field, val] of Object.entries(value)) {
+      if (['enabled', 'updatedBy', 'updatedAt'].includes(field)) continue;
+      assertNonNegativeInt(val, `antispam.${field}`, { min: field.endsWith('Points') ? 0 : 1, max: 100_000 });
+    }
+    // A step that cannot be reached, or comes before the one below it, is a mistake.
+    if (!(value.warnAt < value.slowAt && value.slowAt < value.pauseAt && value.pauseAt < value.reviewAt)) throw new Error('INVALID_CONFIG:antispam.order');
   }
   if (key === 'privacy') assertNonNegativeInt(value.chatRetentionDays, 'privacy.chatRetentionDays', { min: 7, max: 3650 });
   if (key === 'app') assertNonNegativeInt(value.maxMessageLength, 'app.maxMessageLength', { min: 100, max: 4096 });
@@ -305,6 +337,11 @@ export async function getSetting(key) {
   const merged = row?.value
     ? (base && typeof base === 'object' && !Array.isArray(base) ? { ...clone(base), ...clone(row.value) } : clone(row.value))
     : (base ? clone(base) : null);
+  // Saved by earlier versions: 0 used to mean a permanent ban by the bot itself.
+  if (key === 'moderation') {
+    const steps = [].concat(merged.profanityEscalationHours).filter((hours) => hours > 0);
+    merged.profanityEscalationHours = steps.length ? steps : clone(base.profanityEscalationHours);
+  }
   if (merged !== null) {
     await cache.set(cacheKey, merged, { ttl: 30 });
   }
@@ -392,7 +429,13 @@ async function upgradeStoredDefaults() {
   await kv.set(UPGRADE_KV_KEY, true);
 }
 
+// Set by lib/restore.js from the backup before the load until its end. Nobody may
+// write a row in that time, or the result would not be the file.
+export const CLOSED_KEY = 'restore:closed';
+export const closedForRestore = async () => Boolean(await cache.get(CLOSED_KEY));
+
 export async function seedDefaults() {
+  if (await closedForRestore()) return;
   const seeded = await cache.get('cfg:seeded_v5');
   if (seeded) return;
   await db.insert(appSettings).values({ key: 'schema_version', value: SCHEMA_VERSION, updatedAt: new Date() })

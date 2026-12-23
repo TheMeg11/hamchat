@@ -1,9 +1,9 @@
 import {
-  ago, callEndpoint, can, clip, compact, dateOnly, dateTime, GENDER, html, icon, isOwner, LANGS, num, PAYMENT_STATUS,
+  ago, callEndpoint, can, clip, compact, dateOnly, dateTime, GENDER, html, icon, isOwner, LANGS, num, PanelError, PAYMENT_STATUS,
   reasonText, REPORT_STATUS, ROLES, signed, txText, WITHDRAW_STATUS, bytes,
 } from '../core.js';
 import {
-  avatar, badge, cell, changed, confirmSheet, definePage, empty, formSheet, group, kv, listPage, menu, moneySheet, section, segmented, stat, toast,
+  avatar, back, badge, cell, changed, confirmSheet, definePage, empty, formSheet, group, kv, listPage, menu, moneySheet, section, segmented, stat, toast,
 } from '../ui.js';
 import { mediaActions, mediaList } from '../media.js';
 
@@ -96,6 +96,31 @@ export function messageSheet(user) {
   });
 }
 
+const DELETE_REASONS = [['user_request', 'درخواست خود کاربر'], ['legal', 'الزام قانونی'], ['abuse', 'سوءاستفاده'], ['test_account', 'حساب آزمایشی'], ['other', 'دلیل دیگر']];
+async function deleteSheet(user) {
+  const p = await callEndpoint('deleteUser', { userId: user.id });
+  const stop = p.blockers[0];
+  if (stop) { toast(new PanelError(stop).message, 'bad'); return; }
+  formSheet({
+    title: 'حذف دائمی حساب', submit: 'برای همیشه حذف کن', danger: true,
+    intro: html`<div class="notice notice-bad">${icon('alert')}<span>این کار برگشت ندارد. پروفایل، دوستان و متن همه گفتگوهای این کاربر پاک می‌شود، برای طرف مقابل هم.</span></div>
+      ${section(null, [
+        kv('کاربر', user.displayName || user.publicId), kv('پیام و گفتگو', `${num(p.messages)} پیام در ${num(p.chats)} گفتگو`),
+        kv('سکه و کیف پول دعوت', `${num(p.coins)} سکه · ${num(p.refBalance)} تومان`), kv('پرداخت‌ها', `${num(p.payments)} مورد، بدون نام می‌ماند`),
+        p.banned && kv('مسدودی', 'با حذف حساب، مسدودی هم پاک می‌شود'), p.backupsClearAt && kv('پاک شدن از پشتیبان‌ها', dateOnly(p.backupsClearAt)),
+      ])}<p class="lead">برای تأیید بنویسید: <b dir="auto">${p.phrase}</b></p>`,
+    fields: [
+      { name: 'phrase', label: 'عبارت تأیید', required: true, max: 60 },
+      { name: 'reason', label: 'دلیل', type: 'select', options: DELETE_REASONS },
+      { name: 'expireBackups', label: 'پایان دادن به پشتیبان‌های قبلی', type: 'toggle', hint: 'یک پشتیبان تازه بدون این کاربر ساخته می‌شود و قبلی‌ها یک روز بعد دیگر باز نمی‌شوند.' },
+    ],
+    async onSubmit(v) {
+      const r = await callEndpoint('deleteUser', { userId: user.id, confirm: true, ...v });
+      setTimeout(async () => { back(); await changed(r.completed ? 'حساب برای همیشه حذف شد' : 'حذف شروع شد و تا چند دقیقه دیگر کامل می‌شود'); }, 0);
+    },
+  });
+}
+
 function moreMenu(d) {
   const u = d.user;
   const reset = (field, label) => ({
@@ -115,6 +140,7 @@ function moreMenu(d) {
         onConfirm: async () => { const r = await update(u.id, 'end_activity'); await changed(r.closed ? 'گفتگوی کاربر بسته شد' : 'گفتگوی فعالی نبود؛ جستجو پاک شد'); },
       }),
     },
+    isOwner() && !d.adminRole && { icon: 'trash', tone: 'red', danger: true, label: 'حذف دائمی حساب', sub: 'برگشت‌پذیر نیست', run: () => deleteSheet(u) },
     isOwner() && {
       icon: 'download', tone: 'gray', label: 'خروجی همه پیام‌ها', sub: 'فایل به چت شما با ربات ارسال و در گزارش ثبت می‌شود', run: () => confirmSheet({
         title: 'خروجی پیام‌های کاربر', message: 'همه پیام‌های ذخیره‌شده این کاربر در یک فایل به چت شما با ربات ارسال می‌شود. این کار در گزارش عملیات ثبت می‌شود.', submit: 'ساخت و ارسال',

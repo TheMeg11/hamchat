@@ -1,5 +1,6 @@
 import { api, EndpointError } from 'sdk';
 import { requireEndpointAdmin, logAuditStrict } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { inspectFileId } from '../lib/mediaInspect.js';
 import { allowAction } from '../lib/rateGate.js';
 import { sendMedia } from '../lib/outbox.js';
@@ -22,7 +23,7 @@ function sniffMime(b) {
 }
 
 // mode: info (metadata) | inline (bytes for the panel) | send (to the admin's own chat with the bot)
-export default async function (input, ctx) {
+export default endpoint('getMediaPreview', async (input, ctx) => {
   const admin = await requireEndpointAdmin(ctx, 'chats.view_reported');
   const allowed = await allowAction('media_preview', admin.tgId, 30, 60);
   if (!allowed) throw new EndpointError('Rate limit exceeded (30/min)', { code: 'RATE_LIMITED' });
@@ -51,4 +52,4 @@ export default async function (input, ctx) {
     return { ...meta, mime, data: bytesToBase64(bytes) };
   }
   return meta;
-}
+});

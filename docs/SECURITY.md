@@ -13,7 +13,7 @@ Payment refunds require `payments.refund`; withdrawal decisions use the `withdra
 ## Secrets and configuration
 
 - No bot token, production database URL, Railway variable, or backup key is committed to Git.
-- Owner IDs and the backup encryption key use serverless KV. The backup key must also have an offline, access-controlled recovery copy outside the repository and encrypted archive.
+- Owner IDs and the backup encryption key use serverless KV. Backups cannot be opened without the keys in kv; see BACKUP_AND_RESTORE.md for what that means.
 - `.tgcloud/` credentials and any local CLI state must remain ignored and never be published.
 - Support composition rejects banking credentials and does not intentionally copy private chat transcripts into tickets. Analytics metadata filters private text fields.
 
@@ -29,7 +29,21 @@ SQLite has no foreign keys or multi-statement transactions in this runtime. Appl
 
 ## Backup and retention
 
-Logical backups contain sensitive business data and are encrypted with AES-256-GCM. They are not physical SQLite snapshots and are not a substitute for provider-level backup/PITR. Restore is restricted to an empty isolated database with explicit flags. Old exports can retain deleted information until all off-platform copies are removed; retention and legal obligations require operator review.
+Backups are encrypted with AES-256-GCM, each with its own key, and expire when that key is destroyed. A restore can only write to a database marked by the owner that holds no real members and no payments; a live bot can only validate a file.
+
+`dailyMaintenance` removes: chat messages after `privacy.chatRetentionDays` (30), finished outbox rows after 7 days, task runs and error records after 30, notices after 90, analytics events after 120 and activity days after 180. Audit records and financial records are kept.
+
+## Deleting a member
+
+Owner only, with a typed phrase and a reason, and refused while a withdrawal, refund or purchase is open. Personal rows and the text of the member's chats are deleted, also for the other side. Money records stay without a person, under a negative number. The audit record holds the reason code only. An interrupted deletion is finished by the minute task. kv keeps the internal number and sign-up time, so that a restored backup deletes the member again.
+
+## Spam and profile review
+
+Points for bursts, repeated texts, many strangers and contact details lead to a reminder, slower sending, a pause and finally the administrators' list. This never bans. Swearing leads to temporary bans only (`moderation.profanityEscalationHours`); a permanent ban is always a person's decision. Photos, videos and bios are hidden from others until reviewed, unless the owner chooses otherwise.
+
+## Audit and errors
+
+Every changing panel endpoint records who, what, the result, the values before and after where there are any, and an operation number; failures and refusals too. The code never changes or removes audit rows, except to take a deleted member out of them. Error records contain the place and a code, never the text.
 
 See [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md) and [ECONOMY_AUDIT.md](ECONOMY_AUDIT.md).
 

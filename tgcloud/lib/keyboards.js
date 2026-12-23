@@ -61,6 +61,12 @@ export function homeReplyKeyboard(lang, { isAdmin = false } = {}) {
   return { keyboard: rows, resize_keyboard: true, is_persistent: true };
 }
 
+// While a search runs, stopping it is the first thing on the keyboard.
+export function searchReplyKeyboard(lang) {
+  const home = homeReplyKeyboard(lang);
+  return { ...home, keyboard: [[rbtn(tr(lang, 'btn_stop_search'), 'danger')], ...home.keyboard.slice(1)] };
+}
+
 export function chatReplyKeyboard(lang, { isFriendRoom = false } = {}) {
   if (isFriendRoom) {
     return {
@@ -116,6 +122,7 @@ export function matchCardKeyboard(lang, chatId, { liked = false, isFriendRoom = 
 // Prevents button taps from ever being relayed to a chat partner.
 const ACTION_KEYS = [
   ['btn_search', 'search'],
+  ['btn_stop_search', 'stop_search'],
   ['btn_anon_hub', 'anon_hub'],
   ['btn_games_hub', 'games_hub'],
   ['btn_friends', 'friends'],
@@ -135,7 +142,6 @@ const ACTION_KEYS = [
 // bot sends a new one, so those buttons must keep working.
 const LEGACY_LABELS = {
   search: ['🔍 شروع گفت‌وگو', '🔍 Find partner', '🔍 Поиск собеседника'],
-  stop_search: ['🛑 توقف جستجو', '🛑 Stop search', '🛑 Остановить поиск'],
   anon_hub: ['💌 Anonymous msg'],
   games_hub: ['🎮 Играть с друзьями'],
   friends: ['👥 لیست دوستان', '👥 Friends list', '👥 Список друзей'],

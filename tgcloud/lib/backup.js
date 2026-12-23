@@ -1,16 +1,17 @@
-// Complete logical backup, encrypted export, and isolated-only restore validation.
+// Complete logical backup and encrypted export. Bringing one back: restore.js.
 // Telegram Serverless has no filesystem or raw SQLite dump API. Every schema
 // table is read with bounded keyset pages; sensitive content is encrypted before
 // InputFile. This is a logical, not transactionally consistent, SQLite snapshot.
 import { api, db, kv, InputFile } from 'sdk';
-import { asc, desc, gt, eq } from 'sdk/db';
+import { and, asc, desc, gt, eq, sql } from 'sdk/db';
 import * as schema from '../schema.js';
-import { BACKUP_ENCRYPTION_KV_KEY, BACKUP_FORMAT_VERSION, SCHEMA_VERSION, getOwnerIds } from './config.js';
-import { sha256Hex, nowDate, formatBytes } from './text.js';
+import { BACKUP_ENCRYPTION_KV_KEY, BACKUP_FORMAT_VERSION, SCHEMA_VERSION, getOwnerIds, getSetting } from './config.js';
+import { addSeconds, sha256Hex, nowDate, formatBytes } from './text.js';
 
 const PAGE_SIZE = 500;
 const INLINE_CIPHERTEXT_BYTES = 1024 * 1024;
-const MAX_CHUNK_BYTES = 40 * 1024 * 1024;
+// getFile gives a bot at most 20 MB, so a larger part could never be read back.
+const MAX_CHUNK_BYTES = 19 * 1024 * 1024;
 const DATE_MARKER = '__hamchat_backup_date_v1__';
 const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -48,6 +49,10 @@ const TABLE_DEFINITIONS = [
   ['outboundMessages', 'id', true, true], ['analyticsEvents', 'id', true, true],
   ['taskRuns', 'id', false, true], ['refunds', 'id', true, false],
   ['paymentAdjustments', 'id', true, false], ['broadcastRecipients', 'id', true, true],
+  ['activityDays', 'id', true, true], ['memberNotices', 'id', true, true],
+  ['paymentIssues', 'id', true, false], ['abuseStates', 'id', true, true],
+  ['wyrAnswers', 'id', true, false], ['adSpend', 'id', true, false],
+  ['deletionRecords', 'id', true, false], ['restoreRuns', 'id', true, false],
 ];
 
 // JavaScript export keys are not SQLite names. Keep the physical names explicit
@@ -74,6 +79,9 @@ const TABLE_NAMES = {
   supportMessages: 'support_messages', backupRecords: 'backup_records',
   outboundMessages: 'outbound_messages', analyticsEvents: 'analytics_events', taskRuns: 'task_runs',
   refunds: 'refunds', paymentAdjustments: 'payment_adjustments', broadcastRecipients: 'broadcast_recipients',
+  activityDays: 'activity_days', memberNotices: 'member_notices', paymentIssues: 'payment_issues',
+  abuseStates: 'abuse_states', wyrAnswers: 'wyr_answers', adSpend: 'ad_spend',
+  deletionRecords: 'deletion_records', restoreRuns: 'restore_runs',
 };
 
 export const BACKUP_TABLE_INVENTORY = TABLE_DEFINITIONS.map(([name, primaryKey, sensitive, reconstructable]) => ({
@@ -157,7 +165,69 @@ async function ensureBackupKey() {
   return raw;
 }
 
-async function readTable(name) {
+// ---- one key per backup ----
+// The key of a file is wrapped by the master key and kept beside its record, in
+// the database and in kv. Backups never contain these keys. Removing both copies
+// makes the file unreadable: that is how a backup expires, because a bot cannot
+// delete an old Telegram message.
+const dataKeyName = (recordId) => `backupkey:${recordId}`;
+
+async function aes(keyBytes, usage) {
+  return await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, [usage]);
+}
+
+async function createDataKey(recordId) {
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aes(await ensureBackupKey(), 'encrypt'), raw));
+  const wrappedKey = bytesToBase64(concatBytes([iv, sealed]));
+  await kv.set(dataKeyName(recordId), wrappedKey);
+  await db.update(schema.backupRecords).set({ wrappedKey }).where(eq(schema.backupRecords.id, Number(recordId))).run();
+  return raw;
+}
+
+export async function readDataKey(recordId) {
+  const record = await db.select().from(schema.backupRecords).where(eq(schema.backupRecords.id, Number(recordId))).get();
+  if (record?.keyDestroyedAt) return null;
+  const wrapped = record?.wrappedKey ?? await kv.get(dataKeyName(recordId));
+  const master = await readStoredBackupKey();
+  if (!wrapped || !master) return null;
+  try {
+    const bytes = base64ToBytes(wrapped);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, await aes(master, 'decrypt'), bytes.slice(12)));
+  } catch { return null; }
+}
+
+export async function destroyExpiredBackups(now = nowDate()) {
+  const nowSec = Math.floor(now.getTime() / 1000);
+  const due = await db.select({ id: schema.backupRecords.id }).from(schema.backupRecords).where(and(
+    sql`${schema.backupRecords.keyDestroyedAt} IS NULL`, sql`${schema.backupRecords.expiresAt} <= ${nowSec}`,
+  )).all();
+  for (const { id } of due) {
+    await kv.delete(dataKeyName(id));
+    await db.update(schema.backupRecords).set({ wrappedKey: null, keyDestroyedAt: now }).where(eq(schema.backupRecords.id, id)).run();
+  }
+  return due.length;
+}
+
+// Brings the end of every earlier backup forward, never back.
+export async function expireBackupsBefore(date, graceSec) {
+  const end = addSeconds(nowDate(), graceSec);
+  const endSec = Math.floor(end.getTime() / 1000);
+  await db.update(schema.backupRecords).set({ expiresAt: end }).where(and(
+    sql`${schema.backupRecords.keyDestroyedAt} IS NULL AND ${schema.backupRecords.keyReference} LIKE 'record:%'`,
+    sql`${schema.backupRecords.createdAt} <= ${Math.floor(date.getTime() / 1000)}`,
+    sql`(${schema.backupRecords.expiresAt} IS NULL OR ${schema.backupRecords.expiresAt} > ${endSec})`,
+  )).run();
+}
+
+// When the last of today's backups becomes unreadable; null = there is none.
+export async function lastBackupExpiry() {
+  const row = await db.get('SELECT MAX(expires_at) AS last FROM backup_records WHERE key_destroyed_at IS NULL AND key_reference IS NOT NULL');
+  return row?.last ? new Date(Number(row.last) * 1000) : null;
+}
+
+export async function readTable(name) {
   const item = BACKUP_TABLE_INVENTORY.find((entry) => entry.name === name);
   const table = getBackupTable(name);
   const primary = table[item.primaryKey];
@@ -182,7 +252,8 @@ export async function createBackupSnapshot() {
   for (const item of BACKUP_TABLE_INVENTORY) {
     if (!item.include) continue;
     const rows = await readTable(item.name);
-    tables[item.name] = rows;
+    // The keys of earlier backups must not travel inside a later one.
+    tables[item.name] = item.name === 'backupRecords' ? rows.map((row) => ({ ...row, wrappedKey: null })) : rows;
     counts[item.name] = rows.length;
   }
   return {
@@ -235,11 +306,10 @@ function parseSnapshot(plaintext) {
   return decodeValue(JSON.parse(plaintext));
 }
 
-export async function createEncryptedBackupDocument(snapshot) {
+export async function createEncryptedBackupDocument(snapshot, { recordId = null } = {}) {
   const plaintext = serializeSnapshot(snapshot);
   const checksum = await sha256Hex(plaintext);
-  const keyBytes = await ensureBackupKey();
-  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt']);
+  const key = await aes(recordId ? await createDataKey(recordId) : await ensureBackupKey(), 'encrypt');
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext),
@@ -254,7 +324,7 @@ export async function createEncryptedBackupDocument(snapshot) {
     iv: bytesToBase64(iv),
     checksum,
     checksumAlgorithm: 'SHA-256',
-    keyReference: `kv:${BACKUP_ENCRYPTION_KV_KEY}`,
+    keyReference: recordId ? `record:${recordId}` : `kv:${BACKUP_ENCRYPTION_KV_KEY}`,
   };
   let chunks = [];
   if (ciphertext.length <= INLINE_CIPHERTEXT_BYTES) {
@@ -288,7 +358,7 @@ export async function validateBackupDocument(input) {
   if (document.encrypted !== true || document.algorithm !== 'AES-256-GCM' || document.checksumAlgorithm !== 'SHA-256') {
     return { ok: false, reason: 'UNSAFE_BACKUP_FORMAT' };
   }
-  if (document.keyReference !== `kv:${BACKUP_ENCRYPTION_KV_KEY}` || !/^[0-9a-f]{64}$/.test(document.checksum ?? '')) {
+  if ((document.keyReference !== `kv:${BACKUP_ENCRYPTION_KV_KEY}` && !/^record:\d{1,12}$/.test(document.keyReference ?? '')) || !/^[0-9a-f]{64}$/.test(document.checksum ?? '')) {
     return { ok: false, reason: 'MALFORMED_BACKUP' };
   }
   try {
@@ -322,11 +392,12 @@ function chunkBytes(input) {
   throw new Error('INVALID_BACKUP_CHUNK');
 }
 
-export async function decryptBackupDocument(input, { chunks = [] } = {}) {
+export async function decryptBackupDocument(input, { chunks = [], keyBytes: givenKey = null } = {}) {
   const validated = await validateBackupDocument(input);
   if (!validated.ok) return validated;
   const document = validated.document;
-  const keyBytes = await readStoredBackupKey();
+  const recordId = /^record:(\d+)$/.exec(document.keyReference)?.[1];
+  const keyBytes = givenKey ?? (recordId ? await readDataKey(recordId) : await readStoredBackupKey());
   if (!keyBytes) return { ok: false, reason: 'BACKUP_KEY_UNAVAILABLE' };
   try {
     let ciphertext;
@@ -343,7 +414,7 @@ export async function decryptBackupDocument(input, { chunks = [] } = {}) {
       }
       ciphertext = concatBytes(decoded);
     }
-    const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+    const key = await aes(keyBytes, 'decrypt');
     const plaintextBytes = new Uint8Array(await crypto.subtle.decrypt({
       name: 'AES-GCM', iv: base64ToBytes(document.iv),
     }, key, ciphertext));
@@ -371,7 +442,7 @@ export async function decryptBackupDocument(input, { chunks = [] } = {}) {
   }
 }
 
-function rowForInsert(table, row) {
+export function rowForInsert(table, row) {
   // SDK table objects expose their columns as properties. Keep this fallback
   // for SDK versions whose column metadata is not enumerable.
   const keys = Object.keys(row).filter((key) => {
@@ -384,7 +455,7 @@ function rowForInsert(table, row) {
   return out;
 }
 
-function validateSnapshotRows(snapshot) {
+export function validateSnapshotRows(snapshot) {
   const expected = new Set(BACKUP_TABLE_INVENTORY.map((item) => item.name));
   for (const name of Object.keys(snapshot.tables)) if (!expected.has(name)) return 'UNKNOWN_BACKUP_TABLE';
   for (const item of BACKUP_TABLE_INVENTORY) {
@@ -402,31 +473,6 @@ function validateSnapshotRows(snapshot) {
   return null;
 }
 
-export async function restoreBackup(input, { isolatedDatabase = false, allowRestore = false, chunks = [] } = {}) {
-  // Fail closed by default. There is deliberately no production restore
-  // endpoint; callers must explicitly name an isolated, empty test database.
-  if (!isolatedDatabase || !allowRestore) return { ok: false, reason: 'RESTORE_ISOLATED_ONLY' };
-  const decrypted = await decryptBackupDocument(input, { chunks });
-  if (!decrypted.ok) return decrypted;
-  const { snapshot } = decrypted;
-  const rowError = validateSnapshotRows(snapshot);
-  if (rowError) return { ok: false, reason: rowError };
-  for (const item of BACKUP_TABLE_INVENTORY) {
-    if (await db.$count(getBackupTable(item.name)) > 0) return { ok: false, reason: 'RESTORE_REQUIRES_EMPTY_DATABASE' };
-  }
-  const counts = {};
-  for (const item of BACKUP_TABLE_INVENTORY) {
-    const table = getBackupTable(item.name);
-    const rows = snapshot.tables[item.name];
-    for (const row of rows) {
-      const [inserted] = await db.insert(table).values(rowForInsert(table, row)).onConflictDoNothing().returning();
-      if (!inserted) return { ok: false, reason: 'DUPLICATE_RECORD', table: item.name };
-    }
-    counts[item.name] = rows.length;
-  }
-  return { ok: true, isolated: true, counts };
-}
-
 export async function runLogicalBackup({ targetTgId = null, triggeredBy = 'schedule' } = {}) {
   const owners = await getOwnerIds();
   const recipient = Number(targetTgId || owners[0] || 0);
@@ -435,15 +481,23 @@ export async function runLogicalBackup({ targetTgId = null, triggeredBy = 'sched
   const fileIds = [];
   let totalBytes = 0;
   try {
+    const retentionDays = Math.max(1, Number((await getSetting('backup'))?.retentionDays ?? 90));
+    const startedAt = nowDate();
     const snapshot = await createBackupSnapshot();
+    // The id is the time: a new database starts counting at 1 again and would
+    // overwrite the kv keys of the backups made before it.
+    const last = Number((await db.get('SELECT MAX(id) AS id FROM backup_records'))?.id ?? 0);
+    let id = Math.max(last + 1, Math.floor(startedAt.getTime() / 1000));
+    while (await kv.get(dataKeyName(id))) id++;
     [record] = await db.insert(schema.backupRecords).values({
+      id,
       kind: 'logical_json_encrypted', status: 'running', formatVersion: BACKUP_FORMAT_VERSION,
       schemaVersion: SCHEMA_VERSION, encrypted: true, checksumAlgorithm: 'SHA-256',
-      keyReference: `kv:${BACKUP_ENCRYPTION_KV_KEY}`, parts: 1, triggeredBy,
-      startedAt: nowDate(), createdAt: nowDate(),
+      parts: 1, triggeredBy, startedAt, createdAt: startedAt, expiresAt: addSeconds(startedAt, retentionDays * 86400),
     }).returning();
     if (!record) throw new Error('BACKUP_RECORD_FAILED');
-    const { document, chunks } = await createEncryptedBackupDocument(snapshot);
+    await db.update(schema.backupRecords).set({ keyReference: `record:${record.id}` }).where(eq(schema.backupRecords.id, record.id)).run();
+    const { document, chunks } = await createEncryptedBackupDocument(snapshot, { recordId: record.id });
     const manifestBytes = new TextEncoder().encode(JSON.stringify(document));
     // Send data chunks first; the manifest is the last document and therefore
     // also serves as a completion marker for the owner.
@@ -472,7 +526,7 @@ export async function runLogicalBackup({ targetTgId = null, triggeredBy = 'sched
       sha256: document.checksum, fileIds, note: JSON.stringify(snapshot.counts),
       finishedAt, createdAt: record?.createdAt ?? finishedAt,
     }).where(eq(schema.backupRecords.id, Number(record.id))).run();
-    return { ok: true, bytes: totalBytes, sha256: document.checksum, counts: snapshot.counts, fileIds, parts: chunks.length + 1, encrypted: true };
+    return { ok: true, id: record.id, bytes: totalBytes, sha256: document.checksum, counts: snapshot.counts, fileIds, parts: chunks.length + 1, encrypted: true };
   } catch (error) {
     if (record?.id) {
       await db.update(schema.backupRecords).set({
@@ -484,5 +538,8 @@ export async function runLogicalBackup({ targetTgId = null, triggeredBy = 'sched
 }
 
 export async function listRecentBackups(limit = 20) {
-  return await db.select().from(schema.backupRecords).orderBy(desc(schema.backupRecords.createdAt)).limit(Math.max(1, Math.min(100, Number(limit) || 20))).all();
+  const rows = await db.select().from(schema.backupRecords).orderBy(desc(schema.backupRecords.createdAt)).limit(Math.max(1, Math.min(100, Number(limit) || 20))).all();
+  // Even a wrapped key has no business in the panel. Backups from before the
+  // separate keys, and forwarded ones, have none here and can be read all the same.
+  return rows.map(({ wrappedKey: _wrappedKey, ...row }) => ({ ...row, readable: Boolean(row.keyReference && !row.keyDestroyedAt) }));
 }

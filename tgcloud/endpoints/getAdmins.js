@@ -2,9 +2,10 @@ import { db } from 'sdk';
 import { desc, eq } from 'sdk/db';
 import { botAdmins, users } from '../schema.js';
 import { requireOwner, getAdminPermissions, getRolePermissions } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { ADMIN_ROLES, ASSIGNABLE_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, getOwnerIds } from '../lib/config.js';
 
-export default async function (_input, ctx) {
+export default endpoint('getAdmins', async (_input, ctx) => {
   await requireOwner(ctx);
   const profile = async (tgId) => await db.select({ id: users.id, displayName: users.displayName, username: users.username, publicId: users.publicId, lastSeenAt: users.lastSeenAt })
     .from(users).where(eq(users.tgId, Number(tgId))).get() ?? null;
@@ -25,4 +26,4 @@ export default async function (_input, ctx) {
     };
   }
   return { owners, admins, roles, assignable: ASSIGNABLE_PERMISSIONS };
-}
+});

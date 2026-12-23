@@ -15,7 +15,7 @@ import { HUB_GAMES, acceptGameInvite, createGameInvite } from './gameHub.js';
 import { liveTime, reasonMessage, tr } from './i18n.js';
 import { btn, chatReplyKeyboard, copyBtn, homeReplyKeyboard, inline, urlBtn } from './keyboards.js';
 import { chooseLinkMode, findLinkOwner, getLinkSuffix, shareUrl, startLink } from './links.js';
-import { getActiveChat } from './matching.js';
+import { getActiveChat, searchPreference } from './matching.js';
 import { editText, sendText } from './outbox.js';
 import { MAX_PROFILE_MEDIA, listProfileMedia, sendProfile } from './profile.js';
 import { digits, escapeHtml, truncate } from './text.js';
@@ -84,10 +84,29 @@ export async function showProfile(user) {
       fresh > 0 ? [btn(tr(lang, 'btn_likes_inbox', { count: fresh }), 'likes:show', { style: 'primary' })] : [],
       [btn(tr(lang, 'field_media'), 'prof:media')],
       [btn(tr(lang, 'field_name'), 'prof:name'), btn(tr(lang, 'field_bio'), 'prof:bio')],
+      [btn(tr(lang, 'field_partner', { value: await partnerLabel(user) }), 'prof:partner')],
       [btn(tr(lang, 'btn_themes'), 'theme:menu'), btn(tr(lang, 'btn_name_emoji'), 'emoji:menu')],
       [btn(tr(lang, 'btn_settings'), 'settings')],
     ]),
   });
+}
+
+// What the member chose, or the default while nothing is chosen.
+async function partnerLabel(user) {
+  const { filter } = await searchPreference(user);
+  return tr(user.language, `filter_${filter}`);
+}
+
+export async function showPartnerChoice(user, messageId = null) {
+  const lang = user.language;
+  const { filter } = await searchPreference(user);
+  const body = tr(lang, user.filterChosen ? 'partner_body' : 'partner_body_default');
+  const extra = html([
+    ['female', 'male', 'everyone'].map((key) => btn(`${key === filter ? '✅ ' : ''}${tr(lang, `filter_${key}`)}`, `prof:partner:${key}`)),
+    [btn(tr(lang, 'btn_step_back'), 'prof:show')],
+  ]);
+  if (messageId && await editText(user.tgId, messageId, body, extra)) return;
+  await sendText(user.tgId, body, extra);
 }
 
 export async function showMediaManager(user) {
@@ -109,6 +128,8 @@ export async function showSettings(user, messageId = null) {
   const state = (on) => ({ state: tr(lang, on ? 'on' : 'off') });
   const extra = html([
     [btn(tr(lang, 'set_visible', state(user.discoverStatus === 'on')), 'set:visible')],
+    [btn(tr(lang, 'set_photo', state(user.showPhoto !== false)), 'set:photo'), btn(tr(lang, 'set_bio', state(user.showBio !== false)), 'set:bio')],
+    [btn(tr(lang, 'set_seen', state(user.showLastSeen === true)), 'set:seen')],
     [btn(tr(lang, 'set_anon', state(user.anonNotify !== false)), 'set:anon')],
     [btn(tr(lang, 'set_reminders', state(!user.remindersOff)), 'set:reminders')],
     [btn(tr(lang, 'btn_language'), 'prof:lang')],
@@ -120,6 +141,9 @@ export async function showSettings(user, messageId = null) {
 export async function toggleSetting(user, name, messageId) {
   const change = {
     visible: { discoverStatus: user.discoverStatus === 'on' ? 'off' : 'on' },
+    photo: { showPhoto: user.showPhoto === false },
+    bio: { showBio: user.showBio === false },
+    seen: { showLastSeen: user.showLastSeen !== true },
     anon: { anonNotify: user.anonNotify === false },
     reminders: { remindersOff: !user.remindersOff },
   }[name];

@@ -12,6 +12,8 @@ import {
   violationLogs,
   memberProfiles,
 } from '../schema.js';
+import { addPoints, checkMessage } from './abuse.js';
+import { allowAction } from './rateGate.js';
 import { getSetting, getMediaRules, getModerationDictionary } from './config.js';
 import { debitCoins, creditCoins, getMessageCost } from './economy.js';
 import { moderateText, sanitizeSnippet } from './moderation.js';
@@ -53,16 +55,16 @@ async function applyViolation(user, chatId, reason, matched, snippet) {
     snippet: sanitizeSnippet(snippet, 60),
     action: 'block_and_warn',
   }).run();
+  // Swearing has its own steps below; contact details count as advertising.
+  if (!isProfanity) await addPoints(user, 'contact');
 
   if (isProfanity && updated) {
-    const modCfg = await getSetting('moderation');
-    const ladder = Array.isArray(modCfg?.profanityEscalationHours) ? modCfg.profanityEscalationHours : [24, 168, 720, 0];
+    const { profanityEscalationHours: ladder } = await getSetting('moderation');
     const count = updated.profanityCount;
     // Imported here because sanctions.js itself needs endChat from this file.
     const { applyBan, sanctionBlock } = await import('./sanctions.js');
     if (count >= 3 && !(await sanctionBlock(user, null))) {
-      const idx = Math.min(ladder.length - 1, count - 3);
-      const hours = Number(ladder[idx] ?? 24);
+      const hours = ladder[Math.min(ladder.length - 1, count - 3)];
       return { reason: 'auto_profanity', ...await applyBan(user, { hours, reason: 'auto_profanity' }) };
     }
   }
@@ -133,6 +135,13 @@ export async function relayChatMessage(sender, msg) {
   if (textContent.length > maxLen) {
     await sendText(sender.tgId, tr(sender.language, 'msg_too_long', { max: maxLen }));
     return { ok: false, reason: 'TOO_LONG' };
+  }
+
+  // Before the word filter and before any charge.
+  const spam = await checkMessage(sender, textContent);
+  if (spam) {
+    if (await allowAction('spamnote', sender.id, 1, 5)) await sendText(sender.tgId, reasonMessage(sender.language, spam));
+    return { ok: false, reason: spam };
   }
 
   // Profanity & contact moderation

@@ -17,7 +17,8 @@ import {
   withdrawalRequests,
 } from '../schema.js';
 import { ROLE_DEFAULT_PERMISSIONS, OWNER_ONLY_PERMISSIONS, getOwnerIds } from './config.js';
-import { addSeconds, nowDate } from './text.js';
+import { allowAction } from './rateGate.js';
+import { addSeconds, newToken, nowDate } from './text.js';
 
 const grantable = (permissions) => permissions.filter((p) => p !== '*' && !OWNER_ONLY_PERMISSIONS.includes(p));
 
@@ -64,6 +65,10 @@ export async function requireEndpointAdmin(ctx, permission = 'dashboard.view') {
     throw new EndpointError('Admin access required', { code: 'FORBIDDEN' });
   }
   if (!can(access, permission)) {
+    // One record a minute per admin and permission shows the attempt without flooding.
+    if (await allowAction(`denied:${permission}`, tgUser.id, 1, 60)) {
+      await logAudit(tgUser.id, access.role, 'access.denied', 'permission', permission, null, { result: 'denied' });
+    }
     throw new EndpointError('Missing required permission', { code: 'FORBIDDEN', permission });
   }
   return { tgId: Number(tgUser.id), ...access, user: tgUser };
@@ -80,31 +85,53 @@ export function can(admin, permission) {
   return admin.permissions.includes('*') || admin.permissions.includes(permission);
 }
 
+// The audit log is append-only: nothing in the bot updates or removes a row
+// (scripts/check.mjs enforces that), with one exception, the removal of personal
+// details when a member is deleted for good (deletion.js).
+//
 // Fail-closed variant: throws when the record cannot be written, so nothing
-// that must be traceable (private chats) is ever disclosed without a trace.
-export async function logAuditStrict(actorTgId, actorRole, action, targetType = null, targetId = null, detail = null) {
+// that must be traceable (private chats, money) ever happens without a trace.
+export async function logAuditStrict(actorTgId, actorRole, action, targetType = null, targetId = null, detail = null, extra = {}) {
   await db.insert(auditLogs).values({
-    actorTgId: Number(actorTgId),
+    actorTgId: actorTgId ? Number(actorTgId) : null,
     actorRole,
     action,
     targetType,
     targetId: targetId != null ? String(targetId) : null,
     detail,
+    before: extra.before ?? null,
+    after: extra.after ?? null,
+    result: extra.result ?? 'ok',
+    correlationId: extra.correlationId ?? newToken(6),
     createdAt: nowDate(),
   }).run();
 }
 
-export async function logAudit(actorTgId, actorRole, action, targetType = null, targetId = null, detail = null) {
+// Runs a sensitive operation between two records with one correlation id:
+// "started", without which nothing happens, and the outcome. A crash leaves the
+// first one alone, which is itself the information. `work` returns the result of
+// the operation, optionally with `audit: { before, after, detail }`.
+export async function audited(admin, action, { targetType = null, targetId = null, detail = null, correlationId = newToken(6) }, work) {
+  const write = (extra, more = null) => logAuditStrict(admin.tgId, admin.role, action, targetType, targetId, { ...detail, ...more }, { ...extra, correlationId });
+  await write({ result: 'started' });
+  const close = (extra, more) => write(extra, more).catch((error) => console.error('audit outcome not written:', action, correlationId, error?.message));
   try {
-    await db.insert(auditLogs).values({
-      actorTgId: actorTgId ? Number(actorTgId) : null,
-      actorRole: actorRole ?? null,
-      action,
-      targetType,
-      targetId: targetId != null ? String(targetId) : null,
-      detail,
-      createdAt: nowDate(),
-    }).run();
+    const { audit = {}, ...result } = await work(correlationId);
+    const failed = result.ok === false;
+    await close({ result: failed ? 'failed' : 'ok', before: audit.before, after: audit.after },
+      { ...audit.detail, ...(failed ? { code: result.reason } : {}), ...(result.duplicate ? { duplicate: true } : {}) });
+    return { ...result, correlationId };
+  } catch (error) {
+    // Codes only: messages of unexpected errors may contain values.
+    await close({ result: 'failed' }, { code: String(error?.code ?? error?.parameters?.code ?? 'INTERNAL_ERROR').slice(0, 60) });
+    if (error && typeof error === 'object') error.audited = true;
+    throw error;
+  }
+}
+
+export async function logAudit(actorTgId, actorRole, action, targetType = null, targetId = null, detail = null, extra = {}) {
+  try {
+    await logAuditStrict(actorTgId, actorRole ?? null, action, targetType, targetId, detail, extra);
   } catch (e) {
     console.warn('logAudit failed:', e?.message);
   }

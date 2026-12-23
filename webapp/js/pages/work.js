@@ -1,6 +1,6 @@
 // Queues that need a decision: reports, tickets, withdrawals, payments, bans.
 import {
-  ago, callEndpoint, can, clip, dateTime, html, icon, num, PAYMENT_STATUS, REASONS, reasonText, REFUND_STATUS, REPORT_STATUS, session, TICKET_STATUS, WITHDRAW_STATUS,
+  ago, callEndpoint, can, clip, dateTime, html, icon, num, PAYMENT_STATUS, raw, REASONS, reasonText, REFUND_STATUS, REPORT_STATUS, session, TICKET_STATUS, WITHDRAW_STATUS,
 } from '../core.js';
 import {
   avatar, badge, cell, changed, definePage, empty, formSheet, group, kv, listPage, moneySheet, open, run, section, sheet,
@@ -21,6 +21,8 @@ definePage('work', {
         row('undo', 'orange', 'پرداخت و بازگشت Stars', 'payments', b.payments, can('payments.view')),
       ])}
       ${group('نظارت', [
+        row('image', 'blue', 'بررسی پروفایل‌ها', 'profiles', b.profiles, can('moderation.manage')),
+        row('alert', 'orange', 'مشکوک به اسپم', 'spam', b.spam, can('moderation.manage')),
         row('ban', 'gray', 'مسدودهای فعال', 'bans', 0, can('users.ban')),
         row('shield', 'violet', 'تخلف‌های ثبت‌شده', 'violations', 0, can('moderation.manage')),
       ])}`);
@@ -181,7 +183,7 @@ definePage('payments', {
       { key: 'review', options: [['all', 'همه'], ['review', 'نیازمند بررسی دستی']], when: (st) => st.segment === 'refunds' },
     ],
     fetch: (q) => callEndpoint('getPayments', { tab: q.segment, page: q.page, q: q.q, status: q.segment === 'refunds' ? q.review : q.status }),
-    row: (p, i) => cell({ avatar: avatar(p.userId, p.userName), title: `${num(p.amount)} Stars`, sub: `${p.userName || `کاربر #${p.userId}`} · ${ago(p.refundRequestedAt ?? p.createdAt)}`, badge: needsReview(p) ? ['بررسی دستی', 'bad'] : p.refundId ? REFUND_STATUS[p.refundStatus] : PAYMENT_STATUS[p.status], act: 'payment', data: { i } }),
+    row: (p, i) => cell({ avatar: avatar(p.userId, p.userName), title: `${num(p.amount)} Stars`, sub: `${p.userName || `کاربر #${p.userId}`} · ${ago(p.refundRequestedAt ?? p.createdAt)}`, badge: needsReview(p) ? ['بررسی دستی', 'bad'] : p.refundId ? REFUND_STATUS[p.refundStatus] : p.status === 'succeeded' && p.deliveryStatus === 'failed' ? ['تحویل نشده', 'bad'] : PAYMENT_STATUS[p.status], act: 'payment', data: { i } }),
     blank: () => empty('star', 'پرداختی پیدا نشد'),
     actions: { payment: ({ i }) => paymentSheet(view.items[Number(i)], view.data.canRefund) },
   }),
@@ -195,7 +197,7 @@ function paymentSheet(p, canRefund) {
       ${needsReview(p) ? html`<div class="notice notice-bad">${icon('alert')}<span>نتیجه این بازگشت کامل روشن نیست. پیش از هر اقدام، تراکنش‌های Stars ربات و موجودی کاربر را بررسی کنید.</span></div>` : ''}
       ${section(null, [
         can('users.view') ? cell({ avatar: avatar(p.userId, p.userName), title: p.userName || `کاربر #${p.userId}`, sub: p.userPublicId, act: 'profile' }) : kv('کاربر', p.userName),
-        kv('وضعیت', badge(PAYMENT_STATUS[p.status])), kv('زمان', dateTime(p.createdAt)), kv('شناسه تراکنش', clip(p.chargeId, 26), { ltr: true, copy: p.chargeId }),
+        kv('وضعیت', badge(PAYMENT_STATUS[p.status])), kv('تحویل', badge(p.deliveryStatus === 'delivered' || !p.deliveryStatus ? ['تحویل شد', 'good'] : p.status === 'refunded' ? ['لغو شد', 'mute'] : ['تحویل نشده', 'bad'])), kv('زمان', dateTime(p.createdAt)), kv('شناسه تراکنش', clip(p.chargeId, 26), { ltr: true, copy: p.chargeId }),
       ])}
       ${p.refundId ? section('بازگشت', [
         kv('وضعیت', badge(REFUND_STATUS[p.refundStatus])), kv('دلیل', p.refundReason ?? '—'), kv('زمان', dateTime(p.refundRequestedAt)),
@@ -234,6 +236,71 @@ definePage('bans', {
         title: b.userName || `کاربر #${b.userId}`, body: section(null, [kv('دلیل', reasonText(b.reason)), kv('شروع', dateTime(b.createdAt)), kv('پایان', b.expiresAt ? dateTime(b.expiresAt) : 'دائمی'), kv('مسدودکننده', b.createdById ? String(b.createdById) : 'خودکار', { ltr: Boolean(b.createdById) })]),
         foot: html`<div class="btn-row">${can('users.view') ? html`<button class="btn btn-soft" data-act="profile">پروفایل</button>` : ''}<button class="btn" data-act="unban">رفع مسدودی</button></div>`,
         actions: { profile: () => { s.close(); open('user', { id: b.userId }); }, unban: () => { s.close(); unbanSheet({ id: b.userId, displayName: b.userName }); } },
+      });
+    } },
+  }),
+});
+const review = (userId, input) => callEndpoint('reviewProfile', { userId, action: 'review', ...input });
+definePage('profiles', {
+  title: 'بررسی پروفایل‌ها',
+  render: (view) => listPage(view, {
+    search: 'نام کاربر',
+    fetch: (q) => callEndpoint('getModeration', { tab: 'profiles', page: q.page, q: q.q, pageSize: 20 }),
+    row: (p, i) => cell({ avatar: avatar(p.userId, p.userName), title: p.userName || `کاربر #${p.userId}`, sub: [p.media.length && `${num(p.media.length)} عکس یا ویدیو`, p.bio && 'درباره من'].filter(Boolean).join(' · '), act: 'review', data: { i } }),
+    blank: () => empty('checkCircle', 'پروفایلی منتظر بررسی نیست'),
+    actions: { review: ({ i }) => reviewSheet(view.items[Number(i)]) },
+  }),
+});
+// Every item gets its own answer; what is left out stays under review.
+function reviewSheet(p) {
+  const canSee = can('chats.view_reported');
+  const choice = (name) => html`<div class="choices">${[['', 'بعداً'], ['ok', 'تأیید'], ['no', 'رد']].map(([value, label]) => html`<label class="choice"><input type="radio" name="${name}" value="${value}" ${value ? '' : raw('checked')}><span>${label}</span></label>`)}</div>`;
+  const s = sheet({
+    title: p.userName || `کاربر #${p.userId}`,
+    body: html`${canSee ? '' : html`<div class="notice">${icon('lock')}<span>نقش شما اجازه دیدن عکس و ویدیو را ندارد.</span></div>`}
+      ${canSee ? p.media.map((m) => section(null, [...mediaList([m]), html`<div class="cell">${choice(`m${m.id}`)}</div>`])) : ''}
+      ${p.bio ? section('درباره من', [html`<div class="cell prewrap" dir="auto">${p.bio}</div>`, html`<div class="cell">${choice('bio')}</div>`]) : ''}`,
+    foot: html`<div class="btn-row"><button class="btn btn-soft" data-act="all">تأیید همه</button><button class="btn" data-act="save">ثبت</button></div>`,
+    actions: {
+      ...mediaActions,
+      all: (_d, button) => run(button, () => send(canSee ? p.media.map((m) => ({ id: m.id, ok: true })) : [], p.bio ? { ok: true, text: p.bio } : null)),
+      save: (_d, button) => run(button, () => {
+        const picked = (name) => s.el.querySelector(`[name="${name}"]:checked`)?.value;
+        const media = canSee ? p.media.filter((m) => picked(`m${m.id}`)).map((m) => ({ id: m.id, ok: picked(`m${m.id}`) === 'ok' })) : [];
+        const bio = p.bio && picked('bio') ? { ok: picked('bio') === 'ok', text: p.bio } : null;
+        if (!media.length && !bio) { s.error('برای حداقل یک مورد، تأیید یا رد را انتخاب کنید.'); return null; }
+        return send(media, bio);
+      }),
+    },
+  });
+  async function send(media, bio) {
+    try {
+      const r = await review(p.userId, { media, bio });
+      s.close();
+      await changed(r.skipped ? 'ثبت شد؛ بعضی موارد در این فاصله تغییر کرده بودند' : 'بررسی ثبت شد');
+    } catch (error) { s.error(error.message); }
+  }
+}
+
+const SPAM_LEVELS = { 2: ['کند شده', 'info'], 3: ['متوقف', 'warn'], 4: ['نیاز به بررسی', 'bad'] };
+const SPAM_RULES = { flood: 'پیام‌های پشت سر هم', repeat: 'متن تکراری', strangers: 'پیام به افراد زیاد', contact: 'لینک، آیدی یا شماره' };
+definePage('spam', {
+  title: 'مشکوک به اسپم',
+  render: (view) => listPage(view, {
+    search: 'نام کاربر',
+    fetch: (q) => callEndpoint('getModeration', { tab: 'spam', page: q.page, q: q.q }),
+    row: (x, i) => cell({ avatar: avatar(x.userId, x.userName), title: x.userName || `کاربر #${x.userId}`, sub: `${SPAM_RULES[x.rule] ?? x.rule} · ${num(x.score)} امتیاز · ${ago(x.createdAt)}`, badge: SPAM_LEVELS[x.level], act: 'spam', data: { i }, lines: 2, chevron: false }),
+    blank: () => empty('checkCircle', 'مورد مشکوکی نیست'),
+    actions: { spam: ({ i }) => {
+      const x = view.items[Number(i)];
+      const s = sheet({
+        title: x.userName || `کاربر #${x.userId}`,
+        body: section(null, [kv('وضعیت', badge(SPAM_LEVELS[x.level])), kv('آخرین مورد', SPAM_RULES[x.rule] ?? x.rule), kv('امتیاز', num(x.score)), x.restrictedUntil && kv('توقف تا', dateTime(x.restrictedUntil))], { foot: 'این بخش خودش کسی را مسدود نمی‌کند. برای مسدود کردن از پروفایل کاربر استفاده کنید.' }),
+        foot: html`<div class="btn-row">${can('users.view') ? html`<button class="btn btn-soft" data-act="profile">پروفایل</button>` : ''}<button class="btn" data-act="clear">مشکلی نیست</button></div>`,
+        actions: {
+          profile: () => { s.close(); open('user', { id: x.userId }); },
+          clear: (_d, button) => run(button, async () => { try { await callEndpoint('reviewProfile', { userId: x.userId, action: 'clear_spam' }); s.close(); await changed('امتیاز اسپم صفر شد'); } catch (error) { s.error(error.message); } }),
+        },
       });
     } },
   }),

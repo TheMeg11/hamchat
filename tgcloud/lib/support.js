@@ -17,7 +17,6 @@ export async function showSupportMenu(user, kind = 'general') {
   const payment = kind === 'payment';
   const key = payment ? 'payment_support_body' : 'support_body';
   const createData = payment ? 'support:create:payment' : 'support:create';
-  const otherKind = payment ? 'general' : 'payment';
   const otherData = payment ? 'support:menu:general' : 'support:menu:payment';
   const open = await db.select().from(supportTickets).where(and(
     eq(supportTickets.userId, user.id), eq(supportTickets.status, 'open'),

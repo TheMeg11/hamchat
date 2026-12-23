@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resetDb, cache, kv, db, apiCalls, setApiHandler } from './mocks/sdk.js';
 import { eq } from 'sdk/db';
-import { adCampaigns, anonMessages, bans, chats, coinTransactions, friends, memberGrants, memberProfiles, profileLikes, promoCodes, promoUses, profileMedia, queueEntries, referrals, socialGames, supportTickets, users } from '../tgcloud/schema.js';
+import { adCampaigns, anonMessages, bans, chats, coinTransactions, friends, memberGrants, memberProfiles, profileLikes, promoCodes, promoUses, profileMedia, profileViews, queueEntries, recentPairs, referrals, socialGames, supportTickets, users } from '../tgcloud/schema.js';
 import { getSetting, seedDefaults, setSetting, OWNER_IDS_KV_KEY } from '../tgcloud/lib/config.js';
 import { DAILY_QUESTIONS } from '../tgcloud/lib/banks/dailyQuestions.js';
 import { questionForDay } from '../tgcloud/lib/dailyQuestion.js';
@@ -14,74 +14,23 @@ import { chooseLinkMode } from '../tgcloud/lib/links.js';
 import { actionForLabel } from '../tgcloud/lib/keyboards.js';
 import { getActiveChat } from '../tgcloud/lib/matching.js';
 import { MENU_COMMANDS } from '../tgcloud/lib/setup.js';
+import { member, newMember, nextId, photo, register } from './helpers.mjs';
 import { routeCallback } from '../tgcloud/lib/routers/callbackRouter.js';
 import { routeMessage } from '../tgcloud/lib/routers/messageRouter.js';
 import { sendInactiveReminders } from '../tgcloud/lib/reminders.js';
 import { greetBirthdays } from '../tgcloud/lib/birthdayGifts.js';
 import { claimDailyBonus, maybeAwardFirstChatReferral } from '../tgcloud/lib/users.js';
-import { nextProfile } from '../tgcloud/lib/discover.js';
+import { markViewed, nextProfile, takeNextProfile } from '../tgcloud/lib/discover.js';
 import { banUser } from '../tgcloud/lib/adminOps.js';
 import maintenanceTick from '../tgcloud/tasks/maintenanceTick.js';
 
 const OWNER = 100001;
-let seq = 1;
 
 test.beforeEach(async () => {
   resetDb();
   await kv.set(OWNER_IDS_KV_KEY, [OWNER]);
   await seedDefaults();
 });
-
-function member(tgId, first_name, username) {
-  const from = { id: tgId, first_name, ...(username ? { username } : {}), language_code: 'fa' };
-  const chat = { id: tgId, type: 'private' };
-  const self = {
-    tgId,
-    // Everything the bot sent to this member since the last action.
-    log: [],
-    async act(run) {
-      const start = apiCalls.length;
-      // Taps here are milliseconds apart; people are slower, so the per-second
-      // send limits start afresh with every action.
-      const second = Math.floor(Date.now() / 1000);
-      for (const s of [second, second + 1]) for (const k of [`chatsec:${tgId}:${s}`, `globsec:${s}`]) await cache.delete(`rl:${k}`);
-      await run();
-      self.log = apiCalls.slice(start).filter((c) => Number(c.params?.chat_id) === tgId);
-      return self;
-    },
-    say: (text, extra = {}) => self.act(() => routeMessage({ message_id: seq++, from, chat, text, ...extra })),
-    send: (msg) => self.act(() => routeMessage({ message_id: seq++, from, chat, ...msg })),
-    tapData: (data) => self.act(() => routeCallback({ id: `cb${seq++}`, from, data, message: { message_id: seq++, chat } })),
-    async tap(pattern) {
-      const button = self.buttons().find((b) => pattern.test(b.callback_data ?? '') || pattern.test(b.text));
-      assert.ok(button, `No button ${pattern} in: ${self.buttons().map((b) => `${b.text}=${b.callback_data ?? 'url'}`).join(' | ')}\n${self.text()}`);
-      return await self.tapData(button.callback_data);
-    },
-    buttons: () => self.log.flatMap((c) => c.params.reply_markup?.inline_keyboard?.flat() ?? []),
-    keyboard: () => self.log.map((c) => c.params.reply_markup?.keyboard).filter(Boolean).at(-1)?.flat().map((b) => b.text) ?? [],
-    text: () => self.log.map((c) => c.params.text ?? c.params.caption ?? '').join('\n'),
-    row: () => db.select().from(users).where(eq(users.tgId, tgId)).get(),
-  };
-  return self;
-}
-
-async function register(m, { gender = 'male', start = '/start' } = {}) {
-  await m.say(start);
-  await m.tap(/^lang:fa/);
-  await m.tap(/^reg_accept/);
-  await m.tap(/^reg_name_ok/);
-  await m.tap(/^bd:.*:c:g/);
-  await m.tap(/^bd:.*:y:/);
-  await m.tap(/^bd:.*:m:1$/);
-  await m.tap(/^bd:.*:d:1$/);
-  await m.tap(/^bd:.*:ok/);
-  await m.tap(new RegExp(`^reg_gender:${gender}`));
-  await m.tap(/^reg_media_done/);
-  await m.tap(/^reg_confirm/);
-  return m;
-}
-const newMember = (tgId, name, options = {}) => register(member(tgId, name, options.username), options);
-const photo = (id, extra = {}) => ({ photo: [{ file_id: `P${id}s`, file_unique_id: `u${id}s` }, { file_id: `P${id}`, file_unique_id: `u${id}` }], ...extra });
 
 test('sign-up: album, preview shown once, correction of one field, confirmation', async () => {
   const m = member(501, 'Sara');
@@ -297,22 +246,27 @@ test('advertising links: people, sign-ups and gift counted once, members kept ap
   assert.equal((await campaignStats(ad.id))(ad.id).opens, 3, 'a paused link is not counted');
 });
 
-test('random chat with nobody around: one status message, which later says that nobody came', async () => {
+test('random chat with nobody around: one plain line, which goes away when the time is up', async () => {
   const a = await newMember(510, 'Ann');
   await a.say('🎲 چت رندوم');
-  assert.match(a.text(), /<tg-time unix="\d+" format="r">/);
-  assert.equal(a.log.filter((c) => c.method.startsWith('send')).length, 1, 'nothing about missing profiles');
+  const sends = a.log.filter((c) => c.method.startsWith('send'));
+  assert.equal(sends.length, 1, 'nothing about missing profiles');
+  assert.equal(sends[0].params.text, '🔎 در حال پیدا کردن هم‌صحبت...');
+  assert.equal(sends[0].params.reply_markup.inline_keyboard, undefined, 'no buttons in the message');
+  assert.equal(actionForLabel(a.keyboard()[0]), 'stop_search');
   const entry = await db.select().from(queueEntries).get();
   assert.equal(entry.status, 'waiting');
 
-  await db.update(queueEntries).set({ createdAt: new Date(Date.now() - 125_000) }).where(eq(queueEntries.id, entry.id)).run();
   await a.act(() => maintenanceTick());
-  const edit = a.log.find((c) => c.method === 'editMessageText');
-  assert.match(edit.params.text, /۲ دقیقه/, 'the elapsed time moves');
+  assert.equal(a.log.length, 0, 'the line is never rewritten');
+  await a.say('/chat');
+  assert.equal(a.log.length, 0, 'searching twice adds no second line');
 
   await db.update(queueEntries).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(queueEntries.id, entry.id)).run();
   await a.act(() => maintenanceTick());
-  assert.deepEqual(a.log.map((c) => c.method), ['editMessageText'], 'the open message changes, no new one arrives');
+  assert.deepEqual(a.log.map((c) => c.method), ['deleteMessage', 'sendMessage', 'sendMessage']);
+  assert.equal(a.log[0].params.message_id, entry.statusMsgId);
+  assert.equal(actionForLabel(a.keyboard()[0]), 'search', 'the usual menu is back');
   assert.ok(!a.buttons().some((b) => b.callback_data === 'br:start'), 'no profiles are promised');
   await a.tap(/^alert:on/);
   const b = await newMember(511, 'Ben');
@@ -321,6 +275,27 @@ test('random chat with nobody around: one status message, which later says that 
   a.log = apiCalls.slice(start).filter((c) => Number(c.params.chat_id) === 510);
   await a.tap(/^search$/);
   assert.ok(await getActiveChat((await a.row()).id));
+});
+
+test('stopping a search: the button, twice, too late, and an old button inside a chat', async () => {
+  const a = await newMember(512, 'Ann');
+  await a.say('/chat');
+  const line = (await db.select().from(queueEntries).get()).statusMsgId;
+  await a.say(a.keyboard()[0]);
+  assert.ok(a.log.some((c) => c.method === 'deleteMessage' && c.params.message_id === line));
+  assert.match(a.text(), /متوقف شد/);
+  assert.equal(actionForLabel(a.keyboard()[0]), 'search');
+  await a.tapData('stop_search');
+  assert.match(a.text(), /جستجویی در جریان نیست/);
+
+  const b = await newMember(513, 'Ben');
+  await a.say('/chat');
+  await b.say('/chat');
+  const chat = await getActiveChat((await a.row()).id);
+  assert.ok(chat);
+  await a.tapData('stop_search');
+  assert.equal((await getActiveChat((await a.row()).id))?.id, chat.id, 'a running chat is not a search');
+  assert.match(a.text(), /داخل یک چت/);
 });
 
 test('blocking ends the chat, its games, and the way to become friends', async () => {
@@ -430,9 +405,9 @@ test('the last profile: a like or a skip sends nothing more, and one filter serv
   assert.equal((await db.select().from(queueEntries).get()).genderFilter, 'female');
   await a.tapData('search_f:male');
   assert.equal((await a.row()).browseFilter, 'male');
-  assert.match(a.text(), /Reza/, 'the profiles follow the search');
+  assert.equal((await db.select().from(queueEntries).get()).genderFilter, 'male', 'the running search follows');
   await a.tapData(next);
-  assert.equal(a.log.length, 0);
+  assert.equal(a.log.length, 0, 'the only profile was already shown in this pass');
   await a.say('/browse');
   assert.equal(a.log.length, 0);
 });
@@ -567,36 +542,140 @@ test('themes: bought once and kept, royal only with VIP, all of them open during
   assert.doesNotMatch(m.text(), /👑|Theo ⭐/, 'royal and the star end with VIP');
 });
 
-test('VIP: shown earlier to others and a double daily bonus', async () => {
+test('profiles: the most recently active first; VIP only decides between equals', async () => {
   const viewer = await newMember(704, 'Viewer');
   const vip = await newMember(705, 'Vip');
-  const later = await newMember(706, 'Later');
-  for (const m of [viewer, later]) await setVip(m, -1);
+  const recent = await newMember(706, 'Recent');
+  const never = await newMember(711, 'Never');
+  for (const m of [viewer, recent, never]) await setVip(m, -1);
   await setVip(vip);
-  assert.equal((await nextProfile(await viewer.row())).tgId, 705);
+  const seen = async (m, date) => await db.update(users).set({ lastSeenAt: date }).where(eq(users.tgId, m.tgId)).run();
+  const minute = Math.floor(Date.now() / 60_000) * 60_000;
+  await seen(vip, new Date(minute - 3_600_000));
+  await seen(recent, new Date(minute - 60_000));
+  await seen(never, new Date(0));
+  assert.equal((await nextProfile(await viewer.row())).tgId, 706, 'activity comes first, also before VIP');
+  await seen(vip, new Date(minute - 55_000));
+  await seen(recent, new Date(minute - 5_000));
+  assert.equal((await nextProfile(await viewer.row())).tgId, 705, 'within the same minute VIP decides');
+  const order = [];
+  for (let i = 0; i < 3; i++) order.push((await takeNextProfile(await viewer.row())).tgId);
+  assert.deepEqual(order, [705, 706, 711], 'no known activity: last, but not lost');
   assert.equal((await claimDailyBonus((await vip.row()).id)).reward, 2 * (await claimDailyBonus((await viewer.row()).id)).reward);
 });
 
-test('girls only / boys only is free, shows no price, and stays for the next partner', async () => {
-  const m = await newMember(707, 'Milad');
-  await setCoins(m, 0);
-  await m.say('🎲 چت رندوم');
-  const labels = m.buttons().map((b) => b.text).filter((x) => /فقط/.test(x));
-  if (!labels.length) await m.tap(/filter|sg:|فیلتر/);
-  const all = m.buttons().map((b) => b.text).filter((x) => /فقط/.test(x));
-  assert.deepEqual(all, ['👧 فقط دختر', '👦 فقط پسر']);
-  await m.tap(/فقط دختر/);
-  assert.equal((await db.select().from(queueEntries).where(eq(queueEntries.status, 'waiting')).get()).genderFilter, 'female');
-  assert.equal((await m.row()).coinBalance, 0);
-  const boy = await newMember(708, 'Boy');
+test('profiles: nobody twice in one pass, a new pass later, and answers outlast it', async () => {
+  const viewer = await newMember(720, 'Viewer');
+  for (let i = 1; i <= 4; i++) await newMember(720 + i, `Person ${'abcd'[i - 1]}`);
+  const row = () => viewer.row();
+  // Two quick taps get two different people.
+  const [one, two] = await Promise.all([takeNextProfile(await row()), takeNextProfile(await row())]);
+  assert.notEqual(one.id, two.id);
+  const rest = [await takeNextProfile(await row()), await takeNextProfile(await row())];
+  assert.equal(new Set([one, two, ...rest].map((u) => u.id)).size, 4);
+  assert.equal(await takeNextProfile(await row()), null, 'silence instead of repeats');
+  assert.equal(await nextProfile(await row()), null);
+
+  await markViewed((await row()).id, one.id, 'like');
+  await db.update(users).set({ browseCycleAt: new Date(Date.now() - 13 * 3_600_000) }).where(eq(users.tgId, 720)).run();
+  const second = [];
+  for (let u; (u = await takeNextProfile(await row()));) second.push(u.id);
+  assert.equal(second.length, 3);
+  assert.ok(!second.includes(one.id), 'a liked profile does not return with the new pass');
+  assert.equal((await row()).browseCycle, 2);
+  assert.equal(await db.$count(profileViews), 4, 'one row per pair, however many passes');
+});
+
+test('what others see: photo, bio and last visit follow the member, everywhere', async () => {
+  const a = await newMember(730, 'Sara');
+  const b = await newMember(731, 'Reza');
+  const aId = (await a.row()).id;
+  await db.insert(profileMedia).values({ userId: aId, kind: 'photo', fileId: 'PX', fileUniqueId: 'ux', reviewStatus: 'approved' }).run();
+  await db.update(users).set({ bio: 'عاشق کوه', bioStatus: 'approved' }).where(eq(users.id, aId)).run();
+  const card = async () => { await b.tapData(`br:view:${aId}`); return b.log.some((c) => c.method === 'sendPhoto'); };
+  assert.equal(await card(), true);
+  assert.match(b.text(), /عاشق کوه/);
+  assert.doesNotMatch(b.text(), /آنلاین/, 'last visit starts private');
+
+  await a.tapData('settings');
+  for (const name of ['photo', 'bio', 'seen']) await a.tapData(`set:${name}`);
+  assert.equal(await card(), false);
+  assert.doesNotMatch(b.text(), /عاشق کوه/);
+  assert.match(b.text(), /آنلاین/);
+  await a.say('/chat');
+  await b.say('/chat');
+  assert.ok(await getActiveChat(aId));
+  assert.doesNotMatch(b.text(), /عاشق کوه/, 'the card of a match hides it too');
+  await b.say(b.keyboard().find((x) => actionForLabel(x) === 'chat_card') ?? '👤 همچت من');
+  assert.doesNotMatch(b.text(), /عاشق کوه/);
+  await a.say('/profile');
+  assert.match(a.text(), /عاشق کوه/, 'the owner still sees everything');
+});
+
+test('unreviewed photos and bios are hidden from others, whatever happens to the review', async () => {
+  const a = await newMember(732, 'Sara');
+  const b = await newMember(733, 'Reza');
+  const aId = (await a.row()).id;
+  await a.tapData('prof:media');
+  await a.send(photo(9));
+  await a.tapData('prof:bio');
+  await a.say('عاشق کوه و کتاب');
+  assert.match(a.text(), /بعد از بررسی/);
+  await b.tapData(`br:view:${aId}`);
+  assert.ok(!b.log.some((c) => c.method === 'sendPhoto'));
+  assert.doesNotMatch(b.text(), /عاشق کوه/);
+  await db.update(profileMedia).set({ reviewStatus: 'something-new' }).run();
+  await b.tapData(`br:view:${aId}`);
+  assert.ok(!b.log.some((c) => c.method === 'sendPhoto'), 'an unknown state is not an approval');
+  await setSetting('moderation', { ...await getSetting('moderation'), profileReview: 'after' });
+  await db.update(profileMedia).set({ reviewStatus: 'pending' }).run();
+  await b.tapData(`br:view:${aId}`);
+  assert.ok(b.log.some((c) => c.method === 'sendPhoto'), 'only the owner can choose to show first');
+  await db.update(profileMedia).set({ reviewStatus: 'rejected' }).run();
+  await b.tapData(`br:view:${aId}`);
+  assert.ok(!b.log.some((c) => c.method === 'sendPhoto'));
+});
+
+test('who I am matched with: opposite gender first, then everybody; a choice is strict', async () => {
+  const m = await newMember(707, 'Milad', { wish: null });
+  const queue = async (who) => await db.select().from(queueEntries).where(eq(queueEntries.userId, (await who.row()).id)).get();
+  await m.say('/chat');
+  assert.deepEqual([(await queue(m)).genderFilter, (await queue(m)).genderStrict], ['female', false]);
+  const boy = await newMember(708, 'Boy', { wish: null });
   await boy.say('/chat');
-  assert.ok(!await getActiveChat((await m.row()).id), 'a boy is not offered');
-  const girl = await newMember(709, 'Girl', { gender: 'female' });
+  assert.ok(!await getActiveChat((await m.row()).id), 'not while the wish is fresh');
+  await db.update(queueEntries).set({ createdAt: new Date(Date.now() - 60_000) }).run();
+  await maintenanceTick();
+  assert.ok(await getActiveChat((await m.row()).id), 'but nobody waits for ever');
+  await m.say('/stop');
+
+  // In "my information"; free, and without a word about a price.
+  await setCoins(m, 0);
+  await m.say('/profile');
+  await m.tap(/^prof:partner$/);
+  assert.match(m.text(), /هنوز انتخاب نکردی/);
+  await m.tap(/^prof:partner:female/);
+  assert.doesNotMatch(m.text(), /سکه|رایگان/);
+  assert.equal((await m.row()).filterChosen, true);
+  await m.say('/chat');
+  assert.equal((await queue(m)).genderStrict, true);
+  await db.update(queueEntries).set({ createdAt: new Date(Date.now() - 200_000) }).run();
+  await db.delete(recentPairs).run();
+  await boy.say('/stop');
+  await boy.say('/chat');
+  await maintenanceTick();
+  assert.ok(!await getActiveChat((await m.row()).id), 'a choice is never widened');
+  const girl = await newMember(709, 'Girl', { gender: 'female', wish: null });
   await girl.say('/chat');
-  assert.ok(await getActiveChat((await girl.row()).id));
-  await m.say(m.keyboard().find((label) => actionForLabel(label) === 'chat_next') ?? '⏭ همچت بعدی');
-  const waiting = await db.select().from(queueEntries).where(eq(queueEntries.status, 'waiting')).all();
-  assert.equal(waiting.find((q) => q.genderFilter !== 'any' && q.genderFilter)?.genderFilter, 'female', 'the next search keeps the choice');
+  const chat = await getActiveChat((await girl.row()).id);
+  assert.ok(chat);
+
+  // Changing it now touches the next search, not this chat.
+  await m.tapData('prof:partner:male');
+  assert.equal((await getActiveChat((await m.row()).id))?.id, chat.id);
+  await m.say('⏭ همچت بعدی');
+  assert.equal((await queue(m)).genderFilter, 'male');
+  assert.equal((await m.row()).coinBalance, 0);
 });
 
 test('birthday gift: during the day, once a year, and never during the night', async () => {

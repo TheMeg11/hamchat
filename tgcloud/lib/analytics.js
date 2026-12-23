@@ -3,12 +3,12 @@
 // profile content, payment charge IDs, and support bodies are never recorded.
 import { db } from 'sdk';
 import { sql } from 'sdk/db';
-import { analyticsEvents, users, queueEntries, chats, payments, refunds, coinTransactions, taskRuns, outboundMessages, broadcastCampaigns, securityEvents } from '../schema.js';
+import { activityDays, analyticsEvents } from '../schema.js';
 
 export const ANALYTICS_EVENT_NAMES = new Set([
   'registration_started', 'registration_completed', 'registration_abandoned',
   'search_started', 'search_cancelled', 'search_expired', 'search_abandoned',
-  'match_found', 'match_accepted', 'match_rejected', 'chat_ended',
+  'match_found', 'match_accepted', 'match_rejected', 'match_error', 'chat_ended',
   'payment_succeeded', 'refund_requested', 'refund_completed', 'refund_failed',
   'task_failed', 'broadcast_failed', 'telegram_api_error', 'database_error',
 ]);
@@ -100,28 +100,67 @@ function groupEvents(rows) {
   return result;
 }
 
+// One row per member and UTC day. Called at most once a minute per member, and
+// only when the day is new.
+export async function recordActivityDay(userId, at = new Date()) {
+  await db.insert(activityDays).values({ userId, day: utcDay(at) }).onConflictDoNothing().run()
+    .catch((error) => console.error('activity day not recorded:', error?.message));
+}
+
+// Share of each sign-up day that used the bot on exactly the 1st, 7th and 30th
+// day after it. A day counts only when it is over and was recorded at all, so
+// "not known yet" is never shown as zero.
 async function retentionRows(range) {
-  const asOfSec = Math.min(range.nowSec, range.toSec);
+  const { first } = await db.get('SELECT MIN(day) AS first FROM activity_days') ?? {};
+  const known = sql`date(${range.nowSec}, 'unixepoch')`;
+  const eligible = (n) => sql`SUM(CASE WHEN date(cohortDay, ${`+${n} days`}) < ${known} AND date(cohortDay, ${`+${n} days`}) >= ${first ?? '9999-12-31'} THEN 1 ELSE 0 END)`;
+  const back = (n) => sql`SUM(CASE WHEN EXISTS (SELECT 1 FROM activity_days d WHERE d.user_id = u.id AND d.day = date(cohortDay, ${`+${n} days`})) THEN 1 ELSE 0 END)`;
   return await db.all(sql`
-    SELECT substr(datetime(registered_at, 'unixepoch'), 1, 10) AS cohortDay,
-           COUNT(*) AS cohort,
-           SUM(CASE WHEN ${asOfSec} >= registered_at + 86400 THEN 1 ELSE 0 END) AS day1Eligible,
-           SUM(CASE WHEN ${asOfSec} >= registered_at + 86400
-                     AND last_seen_at >= registered_at + 86400 AND last_seen_at <= ${asOfSec}
-                    THEN 1 ELSE 0 END) AS day1,
-           SUM(CASE WHEN ${asOfSec} >= registered_at + 604800 THEN 1 ELSE 0 END) AS day7Eligible,
-           SUM(CASE WHEN ${asOfSec} >= registered_at + 604800
-                     AND last_seen_at >= registered_at + 604800 AND last_seen_at <= ${asOfSec}
-                    THEN 1 ELSE 0 END) AS day7,
-           SUM(CASE WHEN ${asOfSec} >= registered_at + 2592000 THEN 1 ELSE 0 END) AS day30Eligible,
-           SUM(CASE WHEN ${asOfSec} >= registered_at + 2592000
-                     AND last_seen_at >= registered_at + 2592000 AND last_seen_at <= ${asOfSec}
-                    THEN 1 ELSE 0 END) AS day30
-    FROM users
-    WHERE registered_at >= ${range.fromSec} AND registered_at <= ${asOfSec}
-    GROUP BY cohortDay
-    ORDER BY cohortDay ASC
+    SELECT cohortDay, COUNT(*) AS cohort,
+           ${eligible(1)} AS day1Eligible, ${back(1)} AS day1,
+           ${eligible(7)} AS day7Eligible, ${back(7)} AS day7,
+           ${eligible(30)} AS day30Eligible, ${back(30)} AS day30
+    FROM (SELECT id, date(registered_at, 'unixepoch') AS cohortDay FROM users
+          WHERE registered_at >= ${range.fromSec} AND registered_at <= ${range.toSec}) u
+    GROUP BY cohortDay ORDER BY cohortDay ASC
   `);
+}
+
+// What became of the people who first came in this period. Every step counts
+// only those who also passed the one before; returning and buying are counted
+// among completed sign-ups.
+async function funnel(range) {
+  const row = await db.get(sql`
+    SELECT COUNT(*) AS started, SUM(done) AS completed, SUM(done AND searched) AS searched,
+           SUM(done AND searched AND matched) AS matched, SUM(done AND searched AND matched AND talked) AS talked,
+           SUM(done AND returned) AS returned, SUM(done AND bought) AS bought
+    FROM (SELECT registration_completed_at IS NOT NULL AS done,
+        EXISTS (SELECT 1 FROM analytics_events e WHERE e.user_id = u.id AND e.event = 'search_started') AS searched,
+        (EXISTS (SELECT 1 FROM chats c WHERE c.user_a_id = u.id AND c.kind = 'anon')
+          OR EXISTS (SELECT 1 FROM chats c WHERE c.user_b_id = u.id AND c.kind = 'anon')) AS matched,
+        (EXISTS (SELECT 1 FROM chats c WHERE c.user_a_id = u.id AND c.kind = 'anon' AND c.message_count > 1)
+          OR EXISTS (SELECT 1 FROM chats c WHERE c.user_b_id = u.id AND c.kind = 'anon' AND c.message_count > 1)) AS talked,
+        EXISTS (SELECT 1 FROM activity_days d WHERE d.user_id = u.id AND d.day > date(u.registered_at, 'unixepoch')) AS returned,
+        EXISTS (SELECT 1 FROM payments p WHERE p.user_id = u.id AND p.status = 'succeeded') AS bought
+      FROM users u WHERE registered_at >= ${range.fromSec} AND registered_at <= ${range.toSec})
+  `);
+  return Object.fromEntries(['started', 'completed', 'searched', 'matched', 'talked', 'returned', 'bought'].map((key) => [key, number(row?.[key])]));
+}
+
+// Advertising money of the period against the members and buyers who came
+// through a link that cost money. The first cost of a link belongs to the day
+// the link was made.
+async function advertising(range) {
+  const row = await db.get(sql`
+    SELECT (SELECT COALESCE(SUM(amount_toman), 0) FROM ad_spend WHERE voided_at IS NULL AND day >= ${range.fromDay} AND day <= ${range.toDay})
+         + (SELECT COALESCE(SUM(cost_toman), 0) FROM ad_campaigns WHERE created_at >= ${range.fromSec} AND created_at <= ${range.toSec}) AS spent,
+      COUNT(*) AS members, SUM(EXISTS (SELECT 1 FROM payments p WHERE p.user_id = u.id AND p.status = 'succeeded')) AS buyers
+    FROM users u WHERE registration_completed_at >= ${range.fromSec} AND registration_completed_at <= ${range.toSec}
+      AND ad_campaign_id IN (SELECT id FROM ad_campaigns WHERE cost_toman > 0
+        UNION SELECT campaign_id FROM ad_spend WHERE voided_at IS NULL)
+  `);
+  const [spent, members, buyers] = [number(row?.spent), number(row?.members), number(row?.buyers)];
+  return { spentToman: spent, members, buyers, costPerMember: spent && members ? Math.round(spent / members) : null, costPerBuyer: spent && buyers ? Math.round(spent / buyers) : null };
 }
 
 async function medianMatchWaiting(range) {
@@ -157,7 +196,7 @@ async function medianMatchWaiting(range) {
 
 export async function getAnalyticsMetrics(options = {}) {
   const range = parseRange(options);
-  const [eventData, registration, retentionData, activity, economy, reliability, medianWaiting] = await Promise.all([
+  const [eventData, registration, retentionData, activity, economy, reliability, medianWaiting, funnelData, ads] = await Promise.all([
     eventRows(range),
     db.get(sql`
       SELECT (SELECT COUNT(*) FROM users) AS allTime,
@@ -197,6 +236,8 @@ export async function getAnalyticsMetrics(options = {}) {
         (SELECT COUNT(*) FROM security_events WHERE severity = 'error' AND created_at >= ${range.fromSec} AND created_at <= ${range.toSec}) AS apiOrDatabaseErrors
     `),
     medianMatchWaiting(range),
+    funnel(range),
+    advertising(range),
   ]);
 
   const events = groupEvents(eventData);
@@ -235,6 +276,8 @@ export async function getAnalyticsMetrics(options = {}) {
       mau: number(activity?.mau),
     },
     retention,
+    funnel: funnelData,
+    advertising: ads,
     matchmaking: {
       searchesStarted: events.search_started?.count ?? 0,
       successfulMatches: events.match_found?.count ?? 0,

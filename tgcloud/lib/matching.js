@@ -1,20 +1,25 @@
-// Matchmaking queue, atomic chat creation, cold-start state, and recovery.
+// Matchmaking queue, atomic chat creation and recovery.
+// A new search looks for its own partner with one query; the minute task serves
+// the longest waiting people first.
 // Database claims and partial unique active-chat indexes are authoritative;
 // JavaScript checks are only an optimization, never the sole race guard.
 import { db } from 'sdk';
-import { eq, and, or, asc, gt, sql } from 'sdk/db';
+import { eq, and, or, asc, inArray, sql } from 'sdk/db';
 import { queueEntries, chats, chatParticipants, users, blocks, recentPairs, profileLikes } from '../schema.js';
 import { getSetting } from './config.js';
 import { decorateName, getMemberPerks } from './commerce.js';
 import { isRegistered } from './users.js';
 import { tr, genderLabel } from './i18n.js';
-import { chatReplyKeyboard, matchCardKeyboard, inline, btn } from './keyboards.js';
-import { sendText, editText, deleteMsgSafe } from './outbox.js';
+import { chatReplyKeyboard, matchCardKeyboard } from './keyboards.js';
+import { sendText, deleteMsgSafe } from './outbox.js';
 import { escapeHtml, nowDate, addSeconds, newToken } from './text.js';
+import { publicView } from './profile.js';
 import { recordAnalyticsEvent } from './analytics.js';
 import { applyTheme } from './themes.js';
 
 const CLAIM_LEASE_SEC = 90;
+// The least a person gets to go on searching after a match that did not work out.
+const REQUEUE_SEC = 60;
 
 export async function getActiveChat(userId) {
   return await db.select().from(chats)
@@ -65,7 +70,17 @@ async function queueCount() {
   return Number(row?.count ?? 0);
 }
 
-export async function enqueueSearch(user, genderFilter = 'everyone') {
+// Who a member looks for. Nothing chosen yet means the opposite gender first and,
+// after a while, everybody; a choice the member made is never widened.
+export async function searchPreference(user, override = null) {
+  if ((await getSetting('app'))?.enableGenderFilter === false) return { filter: 'everyone', strict: false };
+  const wish = override ?? (user.filterChosen ? user.browseFilter : null);
+  if (['male', 'female'].includes(wish)) return { filter: wish, strict: true };
+  if (wish === 'everyone') return { filter: 'everyone', strict: false };
+  return { filter: user.gender === 'female' ? 'male' : user.gender === 'male' ? 'female' : 'everyone', strict: false };
+}
+
+export async function enqueueSearch(user, wish = null) {
   const matching = await getSetting('matching');
   if (matching?.enabled === false) return { ok: false, reason: 'MATCHING_DISABLED' };
   const current = await freshUser(user.id);
@@ -74,31 +89,27 @@ export async function enqueueSearch(user, genderFilter = 'everyone') {
   const active = await getActiveChat(user.id);
   if (active) return { ok: false, reason: 'ALREADY_IN_CHAT', chat: active };
 
-  // Switched off in the panel: old buttons search for everyone.
-  const allowed = (await getSetting('app'))?.enableGenderFilter !== false && ['male', 'female'].includes(genderFilter);
-  const filter = allowed ? genderFilter : 'everyone';
-
+  const { filter, strict } = await searchPreference(user, wish);
   const now = nowDate();
   const timeout = Math.max(60, Number(matching?.searchTimeoutSec ?? 300));
   const existing = await getQueueEntry(user.id);
   if (existing && ['waiting', 'matching'].includes(existing.status) && (!existing.expiresAt || existing.expiresAt.getTime() > Date.now())) {
-    // Choosing another gender while waiting changes the running search.
-    if (existing.status === 'waiting' && existing.genderFilter !== filter) {
-      await db.update(queueEntries).set({ genderFilter: filter, updatedAt: now })
+    // Choosing another gender while waiting changes the running search and keeps the place in line.
+    if (existing.status === 'waiting' && (existing.genderFilter !== filter || existing.genderStrict !== strict)) {
+      await db.update(queueEntries).set({ genderFilter: filter, genderStrict: strict, updatedAt: now })
         .where(and(eq(queueEntries.id, existing.id), eq(queueEntries.status, 'waiting'))).run();
-      existing.genderFilter = filter;
+      Object.assign(existing, { genderFilter: filter, genderStrict: strict });
     }
     return { ok: true, alreadyQueued: true, entry: existing };
   }
-  if (!existing && await queueCount() >= Number(matching?.maxQueueSize ?? 1000)) {
-    return { ok: false, reason: 'QUEUE_FULL' };
-  }
+  if (await queueCount() >= Number(matching?.maxQueueSize ?? 1000)) return { ok: false, reason: 'QUEUE_FULL' };
 
   const searchToken = newToken(8);
   const values = {
     userId: user.id,
     gender: user.gender,
     genderFilter: filter,
+    genderStrict: strict,
     createdAt: now,
     updatedAt: now,
     expiresAt: addSeconds(now, timeout),
@@ -111,12 +122,18 @@ export async function enqueueSearch(user, genderFilter = 'everyone') {
   };
   let entry;
   if (existing) {
-    [entry] = await db.update(queueEntries).set(values).where(eq(queueEntries.id, existing.id)).returning();
+    // Only the state that was read is replaced: two taps at once start one search.
+    [entry] = await db.update(queueEntries).set(values).where(and(
+      eq(queueEntries.id, existing.id), eq(queueEntries.status, existing.status),
+      sql`COALESCE(${queueEntries.searchToken}, '') = ${existing.searchToken ?? ''}`,
+    )).returning();
   } else {
     [entry] = await db.insert(queueEntries).values(values).onConflictDoNothing({ target: queueEntries.userId }).returning();
-    if (!entry) entry = await isInQueue(user.id);
   }
-  if (!entry) return { ok: false, reason: 'QUEUE_CONFLICT' };
+  if (!entry) {
+    entry = await isInQueue(user.id);
+    return entry ? { ok: true, entry, alreadyQueued: true } : { ok: false, reason: 'QUEUE_CONFLICT' };
+  }
   await recordAnalyticsEvent('search_started', {
     userId: user.id,
     at: now,
@@ -125,84 +142,67 @@ export async function enqueueSearch(user, genderFilter = 'everyone') {
   return { ok: true, entry, alreadyQueued: false };
 }
 
-export async function dequeueSearch(userId) {
+// Cancels a running search. Safe to repeat: only the call that changes the row
+// has any effect. A chat both sides were already told about is not a search any
+// more, so an old button cannot end it. `searchToken` limits it to one search.
+export async function dequeueSearch(userId, { searchToken = null } = {}) {
   const entry = await getQueueEntry(userId);
-  if (!entry) return false;
+  if (!entry || (searchToken && entry.searchToken !== searchToken)) return false;
   const now = nowDate();
-  const updated = await db.update(queueEntries).set({
+  const [cancelled] = await db.update(queueEntries).set({
     status: 'cancelled',
     claimToken: null,
     updatedAt: now,
   }).where(and(
     eq(queueEntries.id, entry.id),
-    sql`${queueEntries.status} IN ('waiting', 'matching', 'matched')`,
+    sql`COALESCE(${queueEntries.searchToken}, '') = ${entry.searchToken ?? ''}`,
+    sql`(${queueEntries.status} IN ('waiting', 'matching') OR (${queueEntries.status} = 'matched' AND ${queueEntries.notifiedAt} IS NULL))`,
   )).returning();
-  if (!updated.length) return false;
-  const waitingSeconds = Math.max(0, Math.floor(now.getTime() / 1000) - Math.floor(entry.createdAt.getTime() / 1000));
+  if (!cancelled) return false;
   await recordAnalyticsEvent('search_cancelled', {
-    userId: Number(userId), at: now, value: waitingSeconds,
+    userId: Number(userId), at: now, value: Math.max(0, unix(now) - unix(entry.createdAt)),
     dedupeKey: `cancel:${entry.id}:${entry.searchToken ?? entry.id}`,
   });
-  // If a matcher had already associated a chat, closing it is safer than
-  // leaving a cancelled search connected to a partner.
-  if (entry.chatId) {
-    const { endChat } = await import('./chat.js');
-    await endChat(entry.chatId, Number(userId), 'search_cancelled').catch(() => {});
-  }
+  // The row as it was cancelled, not as it was read: a chat may have been
+  // attached in between. The other person goes back to their place in line.
+  if (cancelled.chatId) await undoMatch(cancelled.chatId, 'search_cancelled_during_match');
   return true;
 }
 
 export async function formatPartnerCard(viewerLang, partner, { isFriendRoom = false, title = tr(viewerLang, isFriendRoom ? 'private_room_opened' : 'partner_found') } = {}) {
-  const perks = await getMemberPerks(partner.id);
+  const [perks, open] = await Promise.all([getMemberPerks(partner.id), publicView(partner)]);
   const card = [
     `👤 <b>${escapeHtml(decorateName(partner.displayName, perks))}</b>`,
     `🎂 ${tr(viewerLang, 'years_old', { age: Number(partner.age) || 0 })} · ${genderLabel(partner.gender, viewerLang)}`,
     partner.city ? `📍 ${escapeHtml(partner.city)}` : '',
-    partner.bio ? `📝 ${escapeHtml(partner.bio)}` : '',
+    open.bio ? `📝 ${escapeHtml(open.bio)}` : '',
   ].filter(Boolean).join('\n');
   return `<b>${title}</b>\n\n${applyTheme(perks.theme, card)}`;
 }
 
-async function claimQueue(entry, now = nowDate()) {
-  const claimToken = newToken(8);
-  const claimed = await db.update(queueEntries).set({
-    status: 'matching', claimToken, updatedAt: now,
-  }).where(and(
-    eq(queueEntries.id, entry.id),
-    eq(queueEntries.userId, entry.userId),
+// Takes both people out of the line in ONE statement, or neither. Everything
+// that may have changed since they were chosen is checked again inside it:
+// cancellation, expiry, a new search, a ban, a running chat, a block.
+async function claimPair(a, b) {
+  const token = newToken(8);
+  const now = unix();
+  const claimed = await db.update(queueEntries).set({ status: 'matching', claimToken: token, updatedAt: nowDate() }).where(and(
+    inArray(queueEntries.id, [a.id, b.id]),
     eq(queueEntries.status, 'waiting'),
-    eq(queueEntries.searchToken, entry.searchToken),
-    sql`${queueEntries.expiresAt} > ${unix(now)}`,
-  )).returning();
-  return claimed[0] ?? null;
+    sql`(SELECT COUNT(*) FROM queue_entries q JOIN users u ON u.id = q.user_id
+      WHERE q.status = 'waiting' AND q.expires_at > ${now} AND u.status = 'active' AND u.bot_blocked = 0
+        AND ((q.id = ${a.id} AND q.search_token = ${a.searchToken}) OR (q.id = ${b.id} AND q.search_token = ${b.searchToken}))) = 2`,
+    sql`NOT EXISTS (SELECT 1 FROM chat_participants p JOIN chats c ON c.id = p.chat_id
+      WHERE p.user_id IN (${a.userId}, ${b.userId}) AND p.status = 'active' AND c.status = 'active')`,
+    sql`NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.blocker_id = ${a.userId} AND k.blocked_id = ${b.userId})
+      OR (k.blocker_id = ${b.userId} AND k.blocked_id = ${a.userId}))`,
+  )).returning({ id: queueEntries.id, userId: queueEntries.userId });
+  return claimed.length === 2 ? token : null;
 }
 
-async function releaseClaim(claim, { cancel = false } = {}) {
-  if (!claim) return;
-  await db.update(queueEntries).set({
-    status: cancel ? 'cancelled' : 'waiting',
-    claimToken: null,
-    chatId: null,
-    updatedAt: nowDate(),
-  }).where(and(
-    eq(queueEntries.id, claim.id),
-    eq(queueEntries.claimToken, claim.claimToken),
-    eq(queueEntries.status, 'matching'),
-  )).run();
-}
-
-async function compatiblePair(a, b, { cooldownCutoff, cooldownMin }) {
-  if (a.genderFilter !== 'everyone' && a.genderFilter !== b.gender) return false;
-  if (b.genderFilter !== 'everyone' && b.genderFilter !== a.gender) return false;
-  if (await isBlockedPair(a.userId, b.userId)) return false;
-  if (cooldownMin > 0) {
-    const lo = Math.min(a.userId, b.userId);
-    const hi = Math.max(a.userId, b.userId);
-    const recent = await db.select({ id: recentPairs.id }).from(recentPairs)
-      .where(and(eq(recentPairs.userAId, lo), eq(recentPairs.userBId, hi), gt(recentPairs.endedAt, cooldownCutoff))).get();
-    if (recent) return false;
-  }
-  return true;
+async function releaseClaim(token) {
+  await db.update(queueEntries).set({ status: 'waiting', claimToken: null, chatId: null, updatedAt: nowDate() })
+    .where(and(eq(queueEntries.claimToken, token), eq(queueEntries.status, 'matching'))).run();
 }
 
 async function endParticipation(chatId, endedAt = nowDate()) {
@@ -214,13 +214,13 @@ async function endParticipation(chatId, endedAt = nowDate()) {
 // database-level single-active-chat guard. The ledger is necessary because two
 // independent unique indexes on user_a_id/user_b_id do not catch a user appearing
 // on opposite sides of two different rows.
-async function repairOrphanedParticipation() {
+async function repairOrphanedParticipation(a, b) {
   // A prior invocation may have ended the chat row and crashed before closing
-  // its participation rows. Close every row whose chat is not active, including
-  // the former partner's row; rows for a newly inserted active chat are never
-  // touched by this statement.
+  // its participation rows. Only chats of the two people concerned are looked at,
+  // both sides of them; rows of a running chat are never touched.
   await db.update(chatParticipants).set({ status: 'ended', endedAt: nowDate() })
     .where(and(
+      sql`${chatParticipants.chatId} IN (SELECT chat_id FROM chat_participants WHERE user_id IN (${a}, ${b}) AND status = 'active')`,
       eq(chatParticipants.status, 'active'),
       sql`NOT EXISTS (SELECT 1 FROM chats WHERE chats.id = chat_participants.chat_id AND chats.status = 'active')`,
     )).run();
@@ -232,9 +232,10 @@ export async function createChatAtomic(userAId, userBId, { kind = 'anon', meta =
   if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a <= 0 || b <= 0 || a === b) {
     return { ok: false, reason: 'INVALID_PARTICIPANTS' };
   }
-  await repairOrphanedParticipation();
-  const [userA, userB] = await Promise.all([getActiveChat(a), getActiveChat(b)]);
-  if (userA || userB) return { ok: false, reason: 'ALREADY_IN_CHAT' };
+  await repairOrphanedParticipation(a, b);
+  const busy = await db.get(sql`SELECT id FROM chats WHERE status = 'active'
+    AND (user_a_id IN (${a}, ${b}) OR user_b_id IN (${a}, ${b})) LIMIT 1`);
+  if (busy) return { ok: false, reason: 'ALREADY_IN_CHAT' };
   const lo = Math.min(a, b);
   const hi = Math.max(a, b);
   let chat = null;
@@ -288,33 +289,42 @@ async function abortChat(chatId, reason = 'matching_aborted') {
   return chat;
 }
 
-async function markQueuesMatched(claims, chatId) {
-  const results = [];
-  for (const claim of claims) {
-    const [row] = await db.update(queueEntries).set({
-      status: 'matched', chatId, claimToken: null, notifiedAt: null, updatedAt: nowDate(),
-    }).where(and(
-      eq(queueEntries.id, claim.id),
-      eq(queueEntries.claimToken, claim.claimToken),
-      eq(queueEntries.status, 'matching'),
-    )).returning();
-    results.push(row ?? null);
-  }
-  return results;
+// Both rows or nothing counts: one of them missing means a cancellation arrived.
+async function markMatched(token, chatId) {
+  const rows = await db.update(queueEntries).set({ status: 'matched', chatId, claimToken: null, notifiedAt: null, updatedAt: nowDate() })
+    .where(and(eq(queueEntries.claimToken, token), eq(queueEntries.status, 'matching'))).returning({ id: queueEntries.id });
+  return rows.length === 2;
 }
 
-async function cancelMatchedQueues(chatId) {
-  await db.update(queueEntries).set({ status: 'cancelled', claimToken: null, updatedAt: nowDate() })
-    .where(and(eq(queueEntries.chatId, Number(chatId)), sql`${queueEntries.status} IN ('matched', 'matching')`)).run();
+// Ends a chat nobody was told about and puts the people who still want to search
+// back in line at their original place. Returns the ids that are waiting again.
+async function undoMatch(chatId, reason) {
+  await abortChat(chatId, reason);
+  const now = nowDate();
+  const back = await db.update(queueEntries).set({
+    status: 'waiting', chatId: null, claimToken: null, notifiedAt: null, updatedAt: now,
+    // Time lost to the failed match is not taken from them.
+    expiresAt: sql`MAX(COALESCE(${queueEntries.expiresAt}, 0), ${unix(now) + REQUEUE_SEC})`,
+  }).where(and(
+    eq(queueEntries.chatId, Number(chatId)), eq(queueEntries.status, 'matched'),
+    sql`EXISTS (SELECT 1 FROM users u WHERE u.id = ${queueEntries.userId} AND u.status = 'active' AND u.bot_blocked = 0)`,
+  )).returning({ userId: queueEntries.userId });
+  await db.update(queueEntries).set({ status: 'cancelled', claimToken: null, updatedAt: now })
+    .where(and(eq(queueEntries.chatId, Number(chatId)), eq(queueEntries.status, 'matched'))).run();
+  return back.map((row) => row.userId);
+}
+
+// A card about a chat that will not happen is taken back.
+async function withdrawCards(sent) {
+  for (const [user, result] of sent) if (result?.message?.message_id) await deleteMsgSafe(user.tgId, result.message.message_id);
 }
 
 async function deliverMatch(pair) {
   const { chat, aId, bId } = pair;
   const [uA, uB] = await Promise.all([freshUser(aId), freshUser(bId)]);
   if (!uA || !uB) return { ok: false, reason: 'USER_UNAVAILABLE' };
-  const currentA = await getActiveChat(aId);
-  const currentB = await getActiveChat(bId);
-  if (currentA?.id !== chat.id || currentB?.id !== chat.id) return { ok: false, reason: 'CHAT_CHANGED' };
+  const running = await db.get(sql`SELECT id FROM chats WHERE id = ${chat.id} AND status = 'active'`);
+  if (!running) return { ok: false, reason: 'CHAT_CHANGED' };
 
   let resA = null;
   let resB = null;
@@ -332,172 +342,272 @@ async function deliverMatch(pair) {
     });
     await sendText(uB.tgId, tr(uB.language, 'chat_instructions'), { reply_markup: chatReplyKeyboard(uB.language) });
   } catch (error) {
+    await withdrawCards([[uA, resA], [uB, resB]]);
     return { ok: false, reason: 'DELIVERY_ERROR', error: error?.message };
   }
-  if (resA?.blocked || resB?.blocked) return { ok: false, reason: 'PARTNER_BLOCKED' };
+  if (resA?.blocked || resB?.blocked) {
+    await withdrawCards([[uA, resA], [uB, resB]]);
+    return { ok: false, reason: 'PARTNER_BLOCKED' };
+  }
 
   await db.update(chats).set({ cardMsgA: resA?.message?.message_id ?? null, cardMsgB: resB?.message?.message_id ?? null })
     .where(eq(chats.id, chat.id)).run();
-  const matchedRows = await db.update(queueEntries).set({ notifiedAt: nowDate() }).where(eq(queueEntries.chatId, chat.id)).returning();
-  for (const row of matchedRows) {
-    if (row.statusMsgId) await deleteMsgSafe(row.userId === aId ? uA.tgId : uB.tgId, row.statusMsgId);
+  const told = await db.update(queueEntries).set({ notifiedAt: nowDate(), updatedAt: nowDate() })
+    .where(and(eq(queueEntries.chatId, chat.id), eq(queueEntries.status, 'matched'))).returning();
+  if (told.length < 2) {
+    // Somebody cancelled while the cards were on their way.
+    await withdrawCards([[uA, resA], [uB, resB]]);
+    return { ok: false, reason: 'CHAT_CHANGED' };
   }
+  for (const row of told) if (row.statusMsgId) await deleteMsgSafe(row.userId === aId ? uA.tgId : uB.tgId, row.statusMsgId);
   return { ok: true, resA, resB };
 }
 
-async function recoverFailedDelivery(pair, reason) {
-  await abortChat(pair.chat.id, reason);
-  await cancelMatchedQueues(pair.chat.id);
-  await recordAnalyticsEvent('match_rejected', { at: nowDate(), dedupeKey: `matchfailed:${pair.chat.id}:${reason}` });
-  // Return eligible users to a fresh, persisted search instead of leaving them
-  // stuck in a matched/cancelled row. Blocked users are not requeued.
-  for (const userId of [pair.aId, pair.bId]) {
-    const user = await freshUser(userId);
-    if (eligible(user) && !(await getActiveChat(userId))) await enqueueSearch(user, pair.filters[userId]).catch(() => {});
-  }
+const LINE_SIZE = 40;
+const LINES = ['male', 'female'].flatMap((gender) => ['everyone', 'male', 'female'].map((filter) => [gender, filter]));
+
+const lineEntry = (row) => ({
+  id: Number(row.id), userId: Number(row.userId), gender: row.gender, genderFilter: row.genderFilter,
+  strict: Boolean(row.strict), createdSec: Number(row.createdSec), searchToken: row.searchToken,
+});
+const LINE_COLUMNS = `q.id, q.user_id AS userId, q.gender, q.gender_filter AS genderFilter, q.gender_strict AS strict,
+  q.created_at AS createdSec, q.search_token AS searchToken`;
+// Somebody who was banned or blocked the bot must not hold a place at the front.
+const REACHABLE = "JOIN users u ON u.id = q.user_id AND u.status = 'active' AND u.bot_blocked = 0";
+
+// Does `a` accept `b`? 2 = what they asked for, 1 = only because they waited
+// long enough, 0 = no.
+function accepts(a, b, now, relaxSec) {
+  if (a.genderFilter === 'everyone' || a.genderFilter === b.gender) return 2;
+  return !a.strict && now - a.createdSec >= relaxSec ? 1 : 0;
 }
 
-export async function runMatchCycle({ maxPairs = 6 } = {}) {
-  const matching = await getSetting('matching');
-  if (matching?.enabled === false) return { matched: 0 };
-  const cooldownMin = Math.max(0, Number(matching?.repeatMatchCooldownMin ?? 30));
-  const cooldownCutoff = addSeconds(nowDate(), -cooldownMin * 60);
-  const nowSec = unix();
-  const entries = await db.select().from(queueEntries)
-    .where(and(eq(queueEntries.status, 'waiting'), sql`${queueEntries.expiresAt} > ${nowSec}`))
-    .orderBy(asc(queueEntries.createdAt)).limit(60).all();
-  if (entries.length < 2) return { matched: 0 };
+// Best partners of one person: both wishes met first, then whoever waited longest.
+// One indexed query however long the line is.
+async function partnersFor(entry, { now, relaxSec, cooldownCutoff }, limit = 4) {
+  const relaxed = !entry.strict && now - entry.createdSec >= relaxSec;
+  const wish = entry.genderFilter;
+  const rows = await db.all(`SELECT ${LINE_COLUMNS} FROM queue_entries q ${REACHABLE}
+    WHERE q.status = 'waiting' AND q.expires_at > :now AND q.user_id != :me
+      ${wish === 'everyone' || relaxed ? '' : 'AND q.gender = :wish'}
+      AND (q.gender_filter IN ('everyone', :gender) OR (q.gender_strict = 0 AND q.created_at <= :relaxBefore))
+      AND NOT EXISTS (SELECT 1 FROM blocks k WHERE (k.blocker_id = :me AND k.blocked_id = q.user_id) OR (k.blocker_id = q.user_id AND k.blocked_id = :me))
+      AND NOT EXISTS (SELECT 1 FROM recent_pairs r WHERE r.user_a_id = MIN(:me, q.user_id) AND r.user_b_id = MAX(:me, q.user_id) AND r.ended_at > :cutoff)
+    ORDER BY (q.gender_filter IN ('everyone', :gender)) ${wish === 'everyone' ? '' : '+ (q.gender = :wish)'} DESC, q.created_at, q.id LIMIT :lim`, {
+    ':now': now, ':me': entry.userId, ':gender': entry.gender ?? '', ':relaxBefore': now - relaxSec, ':cutoff': cooldownCutoff, ':lim': limit,
+    ...(wish === 'everyone' ? {} : { ':wish': wish }),
+  });
+  return rows.map(lineEntry);
+}
 
+// The front of each of the six lines (own gender x wanted gender). Reading them
+// separately is what prevents starvation: a crowd nobody can be matched with
+// fills its own line only and never hides the people behind it.
+async function readLines(now) {
+  const rows = await db.all(LINES.map(([gender, filter]) => `SELECT * FROM (SELECT ${LINE_COLUMNS} FROM queue_entries q ${REACHABLE}
+    WHERE q.status = 'waiting' AND q.gender = '${gender}' AND q.gender_filter = '${filter}' AND q.expires_at > :now
+    ORDER BY q.created_at, q.id LIMIT ${LINE_SIZE})`).join(' UNION ALL '), { ':now': now });
+  return rows.map(lineEntry).sort((a, b) => a.createdSec - b.createdSec || a.id - b.id);
+}
+
+const pairKey = (a, b) => `${Math.min(a, b)}:${Math.max(a, b)}`;
+
+// Blocks and recent chats among the waiting people, in two queries for the whole cycle.
+async function forbiddenPairs(cooldownCutoff) {
+  const waiting = "(SELECT user_id FROM queue_entries WHERE status = 'waiting')";
+  const [blocked, recent] = await Promise.all([
+    db.all(`SELECT blocker_id AS a, blocked_id AS b FROM blocks WHERE blocker_id IN ${waiting} AND blocked_id IN ${waiting}`),
+    db.all(`SELECT user_a_id AS a, user_b_id AS b FROM recent_pairs WHERE ended_at > :cutoff AND user_a_id IN ${waiting} AND user_b_id IN ${waiting}`, { ':cutoff': cooldownCutoff }),
+  ]);
+  return new Set([...blocked, ...recent].map((row) => pairKey(Number(row.a), Number(row.b))));
+}
+
+// Claim, chat, mark. Any failure leaves both people waiting in their old place.
+async function makePair(a, b, now) {
+  const token = await claimPair(a, b);
+  if (!token) return null;
+  // A cancellation that came right after the claim: no chat is made at all.
+  const held = await db.get(sql`SELECT COUNT(*) AS n FROM queue_entries WHERE claim_token = ${token} AND status = 'matching'`);
+  if (Number(held?.n) !== 2) {
+    await releaseClaim(token);
+    return null;
+  }
+  const created = await createChatAtomic(a.userId, b.userId, { kind: 'anon', meta: { matchClaims: [token] } });
+  if (!created.ok) {
+    await releaseClaim(token);
+    if (created.reason === 'CHAT_CREATE_FAILED') await recordAnalyticsEvent('match_error', { at: nowDate() });
+    return null;
+  }
+  const { chat } = created;
+  if (!(await markMatched(token, chat.id))) {
+    await undoMatch(chat.id, 'search_cancelled_during_match');
+    await releaseClaim(token);
+    return null;
+  }
+  // A half-written step must not swallow the first chat message.
+  await db.run(sql`UPDATE users SET state = NULL WHERE id IN (${a.userId}, ${b.userId}) AND state NOT LIKE '%"step":"adm_%'`);
+  await recordAnalyticsEvent('match_found', {
+    at: nowDate(), value: Math.round(Math.max(0, 2 * now - a.createdSec - b.createdSec) / 2), dedupeKey: `match:${chat.id}`,
+  });
+  return { chat, aId: a.userId, bId: b.userId };
+}
+
+async function deliverPair(pair, onRequeue) {
+  const result = await deliverMatch(pair);
+  if (result.ok) {
+    // Only a chat both were told about counts; report trust depends on this number.
+    await db.run(sql`UPDATE users SET total_chats = total_chats + 1 WHERE id IN (${pair.aId}, ${pair.bId})`);
+    return true;
+  }
+  await undoMatch(pair.chat.id, result.reason ?? 'delivery_failed');
+  await recordAnalyticsEvent('match_rejected', { at: nowDate(), dedupeKey: `matchfailed:${pair.chat.id}` });
+  const back = await db.select({ userId: queueEntries.userId }).from(queueEntries)
+    .where(and(inArray(queueEntries.userId, [pair.aId, pair.bId]), eq(queueEntries.status, 'waiting'))).all();
+  for (const { userId } of back) await onRequeue?.(userId);
+  return false;
+}
+
+async function matchLimits() {
+  const matching = await getSetting('matching');
+  const now = unix();
+  return {
+    enabled: matching?.enabled !== false, now,
+    relaxSec: Math.max(0, Number(matching?.preferenceRelaxSec ?? 45)),
+    cooldownCutoff: now - Math.max(0, Number(matching?.repeatMatchCooldownMin ?? 30)) * 60,
+  };
+}
+
+// The moment somebody starts to search: only their own partner is looked for.
+// When many arrive together they all want the same longest waiting people; the
+// ones who lose that race look again, now in a different order.
+export async function matchNow(userId, { onRequeue } = {}) {
+  const limits = await matchLimits();
+  if (!limits.enabled) return { matched: 0 };
+  let attempted = 0;
+  for (let round = 0; round < 6; round++) {
+    const row = await db.get(`SELECT ${LINE_COLUMNS} FROM queue_entries q WHERE q.user_id = :me AND q.status = 'waiting' AND q.expires_at > :now`,
+      { ':me': Number(userId), ':now': limits.now });
+    if (!row) break; // matched by somebody else, or cancelled
+    const me = lineEntry(row);
+    const partners = await partnersFor(me, limits, round ? 12 : 3);
+    if (!partners.length) break;
+    if (round) partners.sort(() => Math.random() - 0.5);
+    for (const partner of partners.slice(0, 3)) {
+      const pair = await makePair(me, partner, limits.now);
+      if (!pair) continue;
+      attempted++;
+      if (await deliverPair(pair, onRequeue)) return { matched: 1, attempted };
+      return { matched: 0, attempted };
+    }
+  }
+  return { matched: 0, attempted };
+}
+
+async function matchLines(limits, maxPairs) {
+  const entries = await readLines(limits.now);
+  if (entries.length < 2) return [];
+  const forbidden = await forbiddenPairs(limits.cooldownCutoff);
   const used = new Set();
   const pairs = [];
-  for (let i = 0; i < entries.length && pairs.length < maxPairs; i++) {
-    const a = entries[i];
+  for (const a of entries) {
+    if (pairs.length >= maxPairs) break;
     if (used.has(a.userId)) continue;
-    for (let j = i + 1; j < entries.length; j++) {
-      const b = entries[j];
-      if (used.has(b.userId)) continue;
-      if (!await compatiblePair(a, b, { cooldownCutoff, cooldownMin })) continue;
-      const [userA, userB] = await Promise.all([freshUser(a.userId), freshUser(b.userId)]);
-      if (!eligible(userA) || !eligible(userB)) continue;
-
-      const claimA = await claimQueue(a);
-      if (!claimA) { used.add(a.userId); break; }
-      const claimB = await claimQueue(b);
-      if (!claimB) {
-        await releaseClaim(claimA);
-        used.add(b.userId);
-        continue;
-      }
-      // Revalidate both participants and their claims immediately before the
-      // atomic chat insert. Cancellation in this window invalidates the match.
-      const [freshA, freshB, queueA, queueB, busyA, busyB] = await Promise.all([
-        freshUser(a.userId), freshUser(b.userId),
-        db.select().from(queueEntries).where(eq(queueEntries.id, claimA.id)).get(),
-        db.select().from(queueEntries).where(eq(queueEntries.id, claimB.id)).get(),
-        getActiveChat(a.userId), getActiveChat(b.userId),
-      ]);
-      if (!eligible(freshA) || !eligible(freshB) || busyA || busyB
-        || queueA?.status !== 'matching' || queueB?.status !== 'matching'
-        || queueA?.claimToken !== claimA.claimToken || queueB?.claimToken !== claimB.claimToken) {
-        await releaseClaim(claimA); await releaseClaim(claimB);
-        used.add(a.userId); used.add(b.userId);
-        continue;
-      }
-
-      const created = await createChatAtomic(a.userId, b.userId, {
-        kind: 'anon', meta: { matchClaims: [claimA.claimToken, claimB.claimToken] },
-      });
-      if (!created.ok) {
-        await releaseClaim(claimA); await releaseClaim(claimB);
-        used.add(a.userId); used.add(b.userId);
-        continue;
-      }
-      const chat = created.chat;
-      const marked = await markQueuesMatched([claimA, claimB], chat.id);
-      if (marked.some((row) => !row)) {
-        await abortChat(chat.id, 'search_cancelled_during_match');
-        await cancelMatchedQueues(chat.id);
-        await releaseClaim(claimA); await releaseClaim(claimB);
-        used.add(a.userId); used.add(b.userId);
-        continue;
-      }
-
-      for (const uid of [a.userId, b.userId]) {
-        const u = await db.select({ state: users.state }).from(users).where(eq(users.id, uid)).get();
-        if (u?.state?.step && !String(u.state.step).startsWith('adm_')) {
-          await db.update(users).set({ state: null }).where(eq(users.id, uid)).run();
-        }
-        await db.update(users).set({ totalChats: sql`${users.totalChats} + 1` }).where(eq(users.id, uid)).run();
-      }
-      const waitA = Math.max(0, nowSec - unix(a.createdAt));
-      const waitB = Math.max(0, nowSec - unix(b.createdAt));
-      await recordAnalyticsEvent('match_found', {
-        at: nowDate(), value: Math.round((waitA + waitB) / 2), dedupeKey: `match:${chat.id}`,
-      });
+    const partners = entries.filter((b) => b.userId !== a.userId && !used.has(b.userId) && !forbidden.has(pairKey(a.userId, b.userId)))
+      .map((b) => {
+        const [mine, theirs] = [accepts(a, b, limits.now, limits.relaxSec), accepts(b, a, limits.now, limits.relaxSec)];
+        return { b, fit: mine && theirs ? mine + theirs : 0 };
+      })
+      .filter(({ fit }) => fit > 0).sort((x, y) => y.fit - x.fit || x.b.createdSec - y.b.createdSec || x.b.id - y.b.id);
+    for (const { b } of partners.slice(0, 3)) {
+      const pair = await makePair(a, b, limits.now);
+      if (!pair) continue;
       used.add(a.userId); used.add(b.userId);
-      pairs.push({ chat, aId: a.userId, bId: b.userId, filters: { [a.userId]: a.genderFilter, [b.userId]: b.genderFilter } });
+      pairs.push(pair);
       break;
     }
   }
+  return pairs;
+}
 
+// Every minute: the longest waiting person chooses first. This finds what a new
+// search cannot: wishes that have just been widened and cooldowns that ended.
+export async function runMatchCycle({ maxPairs = 6, onRequeue } = {}) {
+  const limits = await matchLimits();
+  if (!limits.enabled) return { matched: 0 };
+  const pairs = [];
   let delivered = 0;
-  for (const pair of pairs) {
-    const result = await deliverMatch(pair);
-    if (result.ok) delivered++;
-    else await recoverFailedDelivery(pair, result.reason ?? 'delivery_failed');
+  // Each pass sees the front of every line only, so a long line takes several.
+  while (pairs.length < maxPairs) {
+    const found = await matchLines(limits, maxPairs - pairs.length);
+    if (!found.length) break;
+    pairs.push(...found);
+    // Sent a few at a time, so one slow delivery does not hold up all others.
+    for (let i = 0; i < found.length; i += 5) {
+      const results = await Promise.all(found.slice(i, i + 5).map((pair) => deliverPair(pair, onRequeue)));
+      delivered += results.filter(Boolean).length;
+    }
   }
   return { matched: delivered, attempted: pairs.length };
 }
 
-// Edits the waiting members' status message so the elapsed time stays true.
-export async function refreshSearchStatuses(render, limit = 40) {
-  const nowSec = unix();
-  const rows = await db.select().from(queueEntries)
-    .where(and(eq(queueEntries.status, 'waiting'), sql`${queueEntries.statusMsgId} IS NOT NULL`, sql`${queueEntries.expiresAt} > ${nowSec}`))
-    .orderBy(asc(queueEntries.createdAt)).limit(limit).all();
-  for (const row of rows) {
-    const user = await freshUser(row.userId);
-    if (!user || user.botBlocked) continue;
-    const { text, extra } = render(user, row);
-    await editText(user.tgId, row.statusMsgId, text, extra).catch(() => {});
+// What a crash can leave behind, put right after the lease ends:
+//  - claimed, no chat           -> back to waiting
+//  - claimed, chat not attached -> the chat is closed, both wait again
+//  - matched, never announced   -> announced now, or undone when the chat is gone
+export async function recoverMatching({ onRequeue } = {}) {
+  const staleSec = unix() - CLAIM_LEASE_SEC;
+  const stale = await db.select().from(queueEntries).where(and(
+    sql`(${queueEntries.status} = 'matching' OR (${queueEntries.status} = 'matched' AND ${queueEntries.notifiedAt} IS NULL))`,
+    sql`${queueEntries.updatedAt} < ${staleSec}`,
+  )).orderBy(asc(queueEntries.updatedAt)).limit(40).all();
+  const seen = new Set();
+  for (const row of stale) {
+    if (row.status === 'matched') {
+      if (seen.has(row.chatId)) continue;
+      seen.add(row.chatId);
+      const [chat] = await db.select().from(chats).where(and(eq(chats.id, Number(row.chatId ?? 0)), eq(chats.status, 'active'))).all();
+      // Renewing the lease first means a second worker leaves this chat alone.
+      const mine = await db.update(queueEntries).set({ updatedAt: nowDate() }).where(and(
+        eq(queueEntries.id, row.id), eq(queueEntries.status, 'matched'), sql`${queueEntries.updatedAt} < ${staleSec}`,
+      )).returning({ id: queueEntries.id });
+      if (!mine.length) continue;
+      if (chat) await deliverPair({ chat, aId: chat.userAId, bId: chat.userBId }, onRequeue);
+      else if (row.chatId) for (const id of await undoMatch(row.chatId, 'chat_missing')) await onRequeue?.(id);
+      continue;
+    }
+    const orphan = await getActiveChat(row.userId);
+    if (orphan?.meta?.matchClaims?.includes(row.claimToken)) await abortChat(orphan.id, 'matching_crashed');
+    await db.update(queueEntries).set({
+      status: 'waiting', claimToken: null, chatId: null, updatedAt: nowDate(),
+      expiresAt: sql`MAX(COALESCE(${queueEntries.expiresAt}, 0), ${unix() + REQUEUE_SEC})`,
+    }).where(and(eq(queueEntries.id, row.id), eq(queueEntries.status, 'matching'), eq(queueEntries.claimToken, row.claimToken))).run();
   }
-  return rows.length;
+  return stale.length;
 }
 
-export async function enforceSearchTimeouts() {
+// Ends searches whose time is up. `onExpired(user, entry)` tells the member.
+export async function enforceSearchTimeouts({ limit = 100, onExpired } = {}) {
   const matching = await getSetting('matching');
   const maxSec = Math.max(60, Number(matching?.searchTimeoutSec ?? 300));
   const now = nowDate();
   const nowSec = unix(now);
-  const expired = await db.select().from(queueEntries)
-    .where(and(eq(queueEntries.status, 'waiting'), sql`${queueEntries.expiresAt} <= ${nowSec}`))
-    .limit(10).all();
-  // A crashed matcher must not leave a queue row permanently in `matching`.
-  const staleClaims = await db.select().from(queueEntries)
-    .where(and(eq(queueEntries.status, 'matching'), sql`${queueEntries.updatedAt} < ${nowSec - CLAIM_LEASE_SEC}`))
-    .limit(10).all();
-  for (const row of [...expired, ...staleClaims]) {
-    const updated = await db.update(queueEntries).set({ status: 'expired', claimToken: null, updatedAt: now })
-      .where(and(eq(queueEntries.id, row.id), sql`${queueEntries.status} IN ('waiting', 'matching')`)).returning();
-    if (!updated.length) continue;
+  const expired = await db.update(queueEntries).set({ status: 'expired', claimToken: null, updatedAt: now })
+    .where(and(
+      eq(queueEntries.status, 'waiting'),
+      sql`${queueEntries.id} IN (SELECT id FROM queue_entries WHERE status = 'waiting' AND expires_at <= ${nowSec} ORDER BY expires_at LIMIT ${limit})`,
+    )).returning();
+  for (const row of expired) {
     const waitingSeconds = Math.max(0, nowSec - unix(row.createdAt));
     await recordAnalyticsEvent('search_expired', {
       userId: row.userId, at: now, value: waitingSeconds,
       dedupeKey: `expired:${row.id}:${row.searchToken ?? row.id}`,
     });
     const user = await freshUser(row.userId);
-    if (user && !user.botBlocked) {
-      const abandoned = user.lastSeenAt && unix(user.lastSeenAt) < nowSec - maxSec;
-      if (abandoned) await recordAnalyticsEvent('search_abandoned', { userId: user.id, at: now, value: waitingSeconds });
-      // Nobody came: the search message turns into this, no new one is sent.
-      if (!row.statusMsgId) continue;
-      // Profiles are mentioned only when there is one to show.
-      const browse = Boolean(await (await import('./discover.js')).nextProfile(user));
-      await editText(user.tgId, row.statusMsgId, tr(user.language, 'search_timeout') + (browse ? `\n\n${tr(user.language, 'search_timeout_browse')}` : ''), { reply_markup: inline([
-        [btn(tr(user.language, 'btn_notify_me'), 'alert:on')],
-        [...(browse ? [btn(tr(user.language, 'btn_browse'), 'br:start')] : []), btn(tr(user.language, 'btn_search_again'), 'search')],
-      ]) }).catch(() => {});
+    if (!user || user.botBlocked) continue;
+    if (user.lastSeenAt && unix(user.lastSeenAt) < nowSec - maxSec) {
+      await recordAnalyticsEvent('search_abandoned', { userId: user.id, at: now, value: waitingSeconds });
     }
+    await onExpired?.(user, row);
   }
-  return expired.length + staleClaims.length;
+  return expired.length;
 }

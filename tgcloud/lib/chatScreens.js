@@ -38,7 +38,7 @@ export async function handleChatAction(user, action) {
   const game = (kind) => btn(t(`game_${kind}`), `cgame:${kind}:${chat.id}`);
   if (action === 'chat_fun') {
     return await sendText(user.tgId, t('pick_game'), { reply_markup: inline([
-      [game('ttt'), game('compat')], [game('icebreaker'), game('truthdare')], [game('coop')],
+      [game('ttt'), game('compat')], [game('wyr'), game('truthdare')], [game('icebreaker'), game('coop')],
     ]) });
   }
   if (action === 'chat_report_menu') {

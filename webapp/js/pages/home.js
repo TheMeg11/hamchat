@@ -27,6 +27,8 @@ definePage('home', {
       b.reports && cell({ icon: 'flag', tone: 'red', title: 'گزارش‌های بررسی‌نشده', value: num(b.reports), act: 'open', data: { page: 'reports' } }),
       b.support && cell({ icon: 'support', tone: 'blue', title: 'تیکت‌های بی‌پاسخ', value: num(b.support), act: 'open', data: { page: 'support' } }),
       b.withdrawals && cell({ icon: 'bank', tone: 'green', title: 'درخواست‌های برداشت', value: num(b.withdrawals), act: 'open', data: { page: 'withdrawals' } }),
+      b.profiles && cell({ icon: 'image', tone: 'violet', title: 'پروفایل‌های بررسی‌نشده', value: num(b.profiles), act: 'open', data: { page: 'profiles' } }),
+      b.spam && cell({ icon: 'alert', tone: 'orange', title: 'مشکوک به اسپم', value: num(b.spam), act: 'open', data: { page: 'spam' } }),
       b.payments && cell({ icon: 'undo', tone: 'orange', title: 'بازگشت‌های نامشخص', value: num(b.payments), act: 'open', data: { page: 'payments', segment: 'refunds' } }),
       b.system && cell({ icon: 'bell', tone: 'gray', title: 'اعلان‌های سیستم', value: num(b.system), act: 'open', data: { page: 'system' } }),
     ];

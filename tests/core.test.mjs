@@ -8,7 +8,7 @@ import { moderateText, checkProfanity, checkContact } from '../tgcloud/lib/moder
 import { tr } from '../tgcloud/lib/i18n.js';
 import { STRINGS as BASE_STRINGS } from '../tgcloud/lib/i18nData.js';
 import { FLOW_STRINGS } from '../tgcloud/lib/i18nFlows.js';
-import { homeReplyKeyboard, chatReplyKeyboard, matchCardKeyboard, actionForLabel } from '../tgcloud/lib/keyboards.js';
+import { homeReplyKeyboard, searchReplyKeyboard, chatReplyKeyboard, matchCardKeyboard, actionForLabel } from '../tgcloud/lib/keyboards.js';
 
 test('text helpers: digits, HTML escape, strict int, sha256', async () => {
   assert.equal(toAsciiDigits('۱۲۳۴۵۶۷۸۹۰'), '1234567890');
@@ -82,8 +82,8 @@ test('keyboards: zero raw i18n keys, all reply buttons map to actions in fa/en/r
   const rawKeyRe = /^[a-z]+_[a-z0-9_]+$/;
   for (const lang of ['fa', 'en', 'ru']) {
     for (const kb of [
-      homeReplyKeyboard(lang, { searching: false, isAdmin: true }),
-      homeReplyKeyboard(lang, { searching: true, isAdmin: false }),
+      homeReplyKeyboard(lang, { isAdmin: true }),
+      searchReplyKeyboard(lang),
       chatReplyKeyboard(lang, { isFriendRoom: false }),
       chatReplyKeyboard(lang, { isFriendRoom: true }),
     ]) {
@@ -103,5 +103,8 @@ test('keyboards: zero raw i18n keys, all reply buttons map to actions in fa/en/r
   }
   assert.ok(tr('fa', 'accept') !== 'accept');
   // The app says «همچت» everywhere; these are the wrong words it replaced.
-  assert.equal(/همدست|هم‌صحبت|هم صحبت/.test(JSON.stringify(STRINGS)), false);
+  // The search line alone keeps the exact text its specification asks for.
+  const line = tr('fa', 'search_status');
+  assert.equal(line, '🔎 در حال پیدا کردن هم‌صحبت...');
+  assert.equal(/همدست|هم‌صحبت|هم صحبت/.test(JSON.stringify(STRINGS).replace(line, '')), false);
 });

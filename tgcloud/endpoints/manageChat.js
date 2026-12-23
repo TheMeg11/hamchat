@@ -1,9 +1,10 @@
 import { EndpointError } from 'sdk';
 import { requireOwner, logAudit } from '../lib/adminCore.js';
+import { endpoint } from '../lib/endpoint.js';
 import { endChat } from '../lib/chat.js';
 import { dequeueSearch } from '../lib/matching.js';
 
-export default async function (input, ctx) {
+export default endpoint('manageChat', async (input, ctx) => {
   const admin = await requireOwner(ctx);
   const action = String(input?.action ?? '');
   const id = Number(input?.id);
@@ -19,4 +20,4 @@ export default async function (input, ctx) {
     return { ok: true };
   }
   throw new EndpointError('Unsupported action', { code: 'INVALID_ACTION' });
-}
+});

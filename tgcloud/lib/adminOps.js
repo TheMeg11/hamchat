@@ -1,8 +1,11 @@
 // Shared administrator operations used by the Mini App endpoints and /admin.
 import { db, EndpointError } from 'sdk';
 import { eq, and } from 'sdk/db';
-import { users, bans, memberProfiles, memberGrants } from '../schema.js';
-import { logAudit } from './adminCore.js';
+import { users, bans, memberProfiles } from '../schema.js';
+import { audited, logAudit } from './adminCore.js';
+import { creditCoins, debitCoins } from './economy.js';
+import { grantPeriod } from './entitlements.js';
+import { notifyChange } from './notices.js';
 import { sendText } from './outbox.js';
 import { applyBan, sanctionBlock } from './sanctions.js';
 import { addSeconds, newToken, nowDate } from './text.js';
@@ -74,7 +77,7 @@ export async function banUser(admin, target, { hours = 0, reason }) {
   if (blocked) return { ok: false, reason: blocked };
   const { chatsClosed } = await applyBan(target, { hours, reason, createdById: admin.tgId });
   const notice = await notifyUser(target, 'ban', { hours, reason });
-  await logAudit(admin.tgId, admin.role, 'users.banned', 'user', String(target.id), { hours, reason, chatsClosed });
+  await logAudit(admin.tgId, admin.role, 'users.banned', 'user', String(target.id), { hours, reason, chatsClosed }, { before: { status: target.status }, after: { status: 'banned' } });
   return { ok: true, status: 'banned', notice };
 }
 
@@ -83,7 +86,7 @@ export async function unbanUser(admin, target, { reason = null } = {}) {
     .where(and(eq(bans.userId, target.id), eq(bans.active, true))).run();
   await db.update(users).set({ status: 'active' }).where(and(eq(users.id, target.id), eq(users.status, 'banned'))).run();
   const notice = await notifyUser(target, 'unban');
-  await logAudit(admin.tgId, admin.role, 'users.unbanned', 'user', String(target.id), reason ? { reason } : null);
+  await logAudit(admin.tgId, admin.role, 'users.unbanned', 'user', String(target.id), reason ? { reason } : null, { before: { status: target.status }, after: { status: 'active' } });
   return { ok: true, status: 'active', notice };
 }
 
@@ -104,19 +107,31 @@ export async function grantPreview(target, kind, days) {
 }
 
 export async function applyGrant(admin, target, kind, days, reason, opKey) {
-  const { grant, profile, next } = await grantPreview(target, kind, days);
-  const now = nowDate();
-  const inserted = await db.insert(memberGrants).values({
-    userId: target.id, sku: grant.sku, purchaseId: `admin:${opKey}`, expiresAt: next ?? now,
-  }).onConflictDoNothing({ target: memberGrants.purchaseId }).returning({ id: memberGrants.id });
-  if (!inserted.length) return { ok: true, duplicate: true, until: profile?.[grant.field] ?? null };
-  if (profile) {
-    await db.update(memberProfiles).set({ [grant.field]: next, updatedAt: now }).where(eq(memberProfiles.userId, target.id)).run();
-  } else {
-    await db.insert(memberProfiles).values({ userId: target.id, [grant.field]: next }).run();
-  }
-  await logAudit(admin.tgId, admin.role, days ? 'users.benefit_granted' : 'users.benefit_revoked', 'user', String(target.id), { kind, days, reason });
-  return { ok: true, until: next };
+  const { grant, current } = await grantPreview(target, kind, days);
+  return await audited(admin, days ? 'users.benefit_granted' : 'users.benefit_revoked', {
+    targetType: 'user', targetId: target.id, detail: { kind, days, reason }, correlationId: opKey,
+  }, async () => {
+    const { duplicate, until } = await grantPeriod(target.id, grant.sku, days, `admin:${opKey}`);
+    const notice = await notifyChange(target, days ? `${kind}_added` : `${kind}_removed`, opKey, { days, until });
+    return { ok: true, duplicate, until: days ? until : null, notice, audit: { before: { until: unixOrNull(current) }, after: { until: days ? unixOrNull(until) : null } } };
+  });
+}
+
+const unixOrNull = (date) => (date ? Math.floor(date.getTime() / 1000) : null);
+
+// The one way an administrator changes coins, from the panel and from /admin.
+export async function adjustCoins(admin, target, delta, reason, opKey) {
+  return await audited(admin, 'users.coins_adjusted', {
+    targetType: 'user', targetId: target.id, detail: { delta, reason }, correlationId: opKey,
+  }, async () => {
+    const options = { note: `${admin.tgId}: ${reason}`.slice(0, 200), reference: `admadj:${opKey}` };
+    const res = delta > 0
+      ? await creditCoins(target.id, delta, 'admin_adjust', options)
+      : await debitCoins(target.id, -delta, 'admin_adjust', { ...options, applyFeePolicy: false });
+    if (!res.ok) return res;
+    const notice = await notifyChange(target, delta > 0 ? 'coins_added' : 'coins_removed', opKey, { amount: Math.abs(delta), balance: res.balance });
+    return { ok: true, balance: res.balance, duplicate: Boolean(res.duplicate), notice, audit: { before: { balance: res.balance - delta }, after: { balance: res.balance } } };
+  });
 }
 
 export async function userBriefs(ids) {
