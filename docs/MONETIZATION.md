@@ -25,6 +25,8 @@ VIP gives a ⭐ next to the name, an earlier place in profile browsing, a double
 
 VIP is also given for free in two cases, both editable in the panel under «پاداش و پورسانت» and off at 0: one trial day after sign-up (`economy.trialVipDays`), and once per person 7 days after 5 invited friends finished their first chat (`economy.inviteVipCount`, `economy.inviteVipDays`). Each gift is one `member_grants` row with a unique `purchase_id`.
 
+A member can also buy VIP or the message pass for a friend or for the partner of a running chat, whose name stays hidden. Gifts are always charged, also for the owner. A small gift that did not arrive is paid back once.
+
 ## Promo codes
 
 Codes are created in the panel: a percentage (1–90), a number of uses, and optionally an expiry and one product. A member types the code in the shop; it waits for one hour and applies to one coin purchase there. Each person can use a code once. Gifts inside a chat, Stars purchases and emoji sets are not discounted.

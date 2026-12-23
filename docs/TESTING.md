@@ -13,7 +13,7 @@ npm run check
 
 `npm run check` performs syntax, import, module-size, platform-rule, schedule, endpoint, and localization checks without deploying anything.
 
-Latest local result for this implementation: **99 tests passed, 0 failed**. The static check passed for **118 tgcloud modules** and **17 webapp files**. These are local isolated results, not a deployed or production smoke test.
+Latest local result: **151 tests passed, 0 failed**; the static check passed for **132 tgcloud modules** and **17 webapp files**. These are local results, not a test on Telegram's servers.
 
 ## Coverage map
 
@@ -24,7 +24,12 @@ Latest local result for this implementation: **99 tests passed, 0 failed**. The 
 - `tests/economy.test.mjs`: guarded wallet operations, fee policy, Stars validation/idempotency, interrupted order/fulfillment recovery, gift invariants, and existing automatic-refund behavior.
 - `tests/refunds.test.mjs`: refund dry-run/RBAC, replay, definitive versus ambiguous Telegram failures, stale attempts, and legacy payment review.
 - `tests/analytics.test.mjs`: exact median, eligible retention, zero-data ranges, economic separation, and private-field filtering.
-- `tests/backup.test.mjs`: complete table inventory, encrypted chunk boundaries, tamper detection, incompatible documents, and isolated empty-database restore.
+- `tests/operations.test.mjs`: administrator changes, gifts, Stars delivery, audit of failures.
+- `tests/deletion.test.mjs`: no trace of a deleted member in any table, pseudonyms, crash recovery, backup expiry.
+- `tests/abuse.test.mjs`: spam steps, profile review, withdrawals cut off half-way.
+- `tests/insights.test.mjs`: this-or-that questions, funnel, retention, advertising cost, clean-up.
+- `tests/restore.test.mjs`: refusal on a live bot, full restore, crash and continuation, rollback, damaged files.
+- `tests/backup.test.mjs`: complete table inventory, encrypted chunk boundaries, tamper detection, and incompatible documents.
 - `tests/bootstrap.test.mjs`: clean isolated schema/index/schedule verification and non-isolated bootstrap refusal.
 - `tests/support.test.mjs`: support composition, duplicate-open-ticket guard, admin RBAC, resolution, and banking-detail rejection.
 - `tests/panel.test.mjs`: Mini App authorization for every endpoint, owner-only access, audited chat reading, two-step money operations, role and per-admin permissions, owner-set prices, and overlapping bans.

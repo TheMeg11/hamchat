@@ -10,7 +10,7 @@ This branch implements and locally validates the improvement plan without creati
 - Support tickets are durable, duplicate-open-ticket guarded, localized for users, and admin RBAC protected. Support composition does not intentionally store private chat transcripts or banking details.
 - Analytics provides explicit empty values, exact median waiting time, eligible retention, and separate Stars/coin/Toman measures. It does not invent a zero-user growth story.
 - Outbox, task, broadcast, and refund recovery distinguish retryable work from ambiguous external outcomes. Ambiguous rows require review instead of automatic duplicate Telegram calls.
-- Logical backups cover the complete current schema inventory, are encrypted, and can be restored only into an empty isolated database with explicit flags.
+- Logical backups cover the complete current schema inventory, are encrypted, and can be restored only into a database without real members that the owner marked for it.
 
 ## Configuration before any future launch
 

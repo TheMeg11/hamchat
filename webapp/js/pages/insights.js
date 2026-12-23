@@ -92,7 +92,7 @@ definePage('audit', {
         title: SECURITY[l.action] ?? auditText(l.action),
         body: html`${section(null, [kv('انجام‌دهنده', l.actorName || (l.actorTgId ? String(l.actorTgId) : 'سیستم')), l.actorRole && kv('نقش', ROLES[l.actorRole] ?? l.actorRole), l.targetId && kv('مورد', `${l.targetType} ${l.targetId}`, { ltr: true }), kv('زمان', dateTime(l.createdAt)), l.result && kv('نتیجه', badge(AUDIT_RESULT[l.result] ?? [l.result, 'mute'])), l.correlationId && kv('شناسه عملیات', l.correlationId, { ltr: true, copy: l.correlationId })])}
           ${l.before || l.after ? section('تغییر', [...new Set([...Object.keys(l.before ?? {}), ...Object.keys(l.after ?? {})])].map((key) => kv(key, `${shown(l.before?.[key])} → ${shown(l.after?.[key])}`, { ltr: true }))) : ''}
-          ${l.detail ? section('جزئیات', html`<div class="json">${typeof l.detail === 'string' ? l.detail : JSON.stringify(l.detail, null, 2)}</div>`) : ''}`,
+          ${l.detail && JSON.stringify(l.detail) !== '{}' ? section('جزئیات', html`<div class="json">${typeof l.detail === 'string' ? l.detail : JSON.stringify(l.detail, null, 2)}</div>`) : ''}`,
         foot: l.targetType === 'user' && Number(l.targetId) && can('users.view') ? html`<button class="btn btn-soft" data-act="target">پروفایل کاربر</button>` : null,
         actions: { target: () => { s.close(); open('user', { id: l.targetId }); } },
       });

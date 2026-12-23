@@ -29,7 +29,9 @@ Current queue/chat/outbox health is a point-in-time view. Historical event and e
 - `completedRegistrations`: those users with `registration_completed_at`.
 - `completionRate`: completed registrations divided by registrations in the same cohort range.
 - DAU/WAU/MAU: distinct users seen in the corresponding trailing 1/7/30-day window ending at the range end.
-- Day 1/7/30 retention: users seen at or after the relevant anniversary and no later than the measurement time, divided only by users old enough to be eligible. Immature cohorts do not count as failures.
+- Day 1/7/30 retention: members active on exactly that UTC day after sign-up, from `activity_days` (one row per member and day). `null` while the day is not over or lies before the recording began.
+- Funnel: started, completed, searched, matched, talked, then returned and bought. A step counts only people who passed the one before; returned and bought are both counted among those who completed sign-up.
+- Advertising: spending entered by the owner in Toman, members and buyers who came through a link, and the cost of each. `null` without members or buyers. Entries are never edited, only voided.
 
 ### Matchmaking
 

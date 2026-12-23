@@ -35,7 +35,7 @@ Only after approval, use the normal push and safe-migration commands. Warning/ma
 
 - A schema migration is not a historical user backfill. Legacy rows missing `birth_date` need an explicit registration/migration decision.
 - External Telegram delivery is not exactly-once. Inspect `ambiguous` outbox, broadcast, and refund rows before retrying.
-- Logical backup restore is isolated-only and requires an empty target. It is not a production restore command; see [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md).
+- A restore from the panel writes only to a database without real members, marked by the owner; see [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md).
 - Do not delete/recreate the app database to resolve a migration or backup problem. Preserve financial ledger records and investigate the specific failure first.
 
 See [ZERO_USER_LAUNCH.md](ZERO_USER_LAUNCH.md) for the launch checklist and [TESTING.md](TESTING.md) for local verification evidence.
