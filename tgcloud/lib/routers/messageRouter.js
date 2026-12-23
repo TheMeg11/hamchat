@@ -165,7 +165,7 @@ async function deliver(user, msg, options) {
   const target = await db.select().from(users).where(eq(users.id, Number(user.state.targetUserId))).get();
   const result = await deliverAnonMessage(user, target, msg, options);
   // Wrong content can be corrected right away; other failures end the step.
-  const retry = ['MEDIA_DISABLED', 'MEDIA_TOO_BIG', 'profanity', 'url', 'phone', 'email', 'handle', 'instagram'].includes(result.reason);
+  const retry = ['SLOW', 'REPEAT', 'MEDIA_DISABLED', 'MEDIA_TOO_BIG', 'profanity', 'url', 'phone', 'email', 'handle', 'instagram'].includes(result.reason);
   if (!retry) {
     await setState(user.id, null);
     user.state = null;

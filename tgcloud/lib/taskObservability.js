@@ -29,7 +29,7 @@ export async function finishTask(run, error = null, { now = nowDate() } = {}) {
     leaseUntil: null,
     error: error ? String(error.message ?? error).slice(0, 500) : null,
   }).where(and(eq(taskRuns.id, run.id), eq(taskRuns.status, 'running'))).returning();
-  if (updated?.length && error) {
+  if (updated && error) {
     await recordAnalyticsEvent('task_failed', {
       at: now,
       metadata: { task: run.taskName },

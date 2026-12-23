@@ -17,6 +17,7 @@ import {
   countBroadcastAudience,
   logAudit,
 } from './adminCore.js';
+import { classifyError } from './health.js';
 import { resolveUser, getUserById, setState } from './users.js';
 import { adjustCoins, banUser, unbanUser } from './adminOps.js';
 import { decideReport, reasonLabel } from './reportFlow.js';
@@ -308,7 +309,7 @@ export async function handleAdminCallback(adminUser, data) {
     await db.insert(adminNotifications).values({
       kind: 'admin_error',
       title: 'Admin callback failure',
-      body: `${data}: ${e?.message ?? String(e)}`,
+      body: classifyError(e).code,
     }).run().catch(() => {});
     await sendText(adminUser.tgId, '⚠️ خطایی در اجرای دستور مدیریت رخ داد. دوباره تلاش کنید.');
     return true;
@@ -423,7 +424,7 @@ export async function handleAdminTextStep(adminUser, msg) {
     await db.insert(adminNotifications).values({
       kind: 'admin_error',
       title: 'Admin text step failure',
-      body: `${st.step}: ${e?.message ?? String(e)}`,
+      body: `${st.step}: ${classifyError(e).code}`,
     }).run().catch(() => {});
     await sendText(adminUser.tgId, '⚠️ خطایی در پردازش ورودی رخ داد و این مرحله لغو شد.');
     return true;

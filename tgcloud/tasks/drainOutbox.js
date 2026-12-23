@@ -61,7 +61,7 @@ async function recoverStaleAttempts(nowSec) {
   let marked = 0;
   for (const row of stale) {
     const [updated] = await db.update(outboundMessages).set({
-      status: 'ambiguous', leaseUntil: null, ambiguous: true,
+      status: 'ambiguous', failureKind: 'ambiguous', leaseUntil: null, ambiguous: true,
       lastError: 'Telegram outcome unknown after worker interruption; manual reconciliation required',
       updatedAt: nowDate(),
     }).where(and(
@@ -110,7 +110,7 @@ async function drain() {
     )).returning();
     if (!row) continue;
     if (!METHODS.has(row.method) || typeof api[row.method] !== 'function') {
-      await finishAttempt(row, { status: 'failed', lastError: 'Unsupported outbox method', leaseUntil: null, apiAttempted: false });
+      await finishAttempt(row, { status: 'failed', failureKind: 'permanent', lastError: 'Unsupported outbox method', leaseUntil: null, apiAttempted: false });
       failed++;
       continue;
     }
@@ -121,13 +121,13 @@ async function drain() {
 
     try {
       await api[row.method](row.params);
-      await finishAttempt(row, { status: 'sent', lastError: null, leaseUntil: null, apiAttempted: false, ambiguous: false });
+      await finishAttempt(row, { status: 'sent', failureKind: null, lastError: null, leaseUntil: null, apiAttempted: false, ambiguous: false });
       delivered++;
     } catch (error) {
       const botError = error instanceof BotApiError || typeof error?.code === 'number';
       if (botError && error.code === 403) {
         await markUserBlocked(row.chatId);
-        await finishAttempt(row, { status: 'dead_letter', lastError: '403 blocked', leaseUntil: null, deadAt: nowDate(), apiAttempted: false, ambiguous: false });
+        await finishAttempt(row, { status: 'dead_letter', failureKind: 'permanent', lastError: '403 blocked', leaseUntil: null, deadAt: nowDate(), apiAttempted: false, ambiguous: false });
         failed++;
         continue;
       }
@@ -138,7 +138,7 @@ async function drain() {
         const exhausted = row.attempts >= Math.max(1, row.maxAttempts);
         await setChatCooldown(row.chatId, retry);
         await finishAttempt(row, {
-          status: exhausted ? 'dead_letter' : 'retryable',
+          status: exhausted ? 'dead_letter' : 'retryable', failureKind: 'rate_limit',
           nextAttemptAt: addSeconds(nowDate(), retry),
           lastError: exhausted ? `429 retry limit exhausted after retry_after=${retry}` : `429 retry_after=${retry}`,
           leaseUntil: null, apiAttempted: false, ambiguous: false,
@@ -152,7 +152,7 @@ async function drain() {
       const attemptsExhausted = row.attempts >= Math.max(1, row.maxAttempts);
       const status = unknown ? 'ambiguous' : permanent ? 'failed' : attemptsExhausted ? 'dead_letter' : 'retryable';
       await finishAttempt(row, {
-        status,
+        status, failureKind: unknown ? 'ambiguous' : permanent ? 'permanent' : 'temporary',
         nextAttemptAt: addSeconds(nowDate(), Math.min(3600, 15 * (2 ** Math.min(row.attempts, 6)))),
         lastError: String(error?.message ?? error).slice(0, 300),
         leaseUntil: null, apiAttempted: !unknown ? false : true, ambiguous: unknown,

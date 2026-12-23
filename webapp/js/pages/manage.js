@@ -19,11 +19,14 @@ const PAGES = {
   ] },
   matching: { title: 'جفت‌یابی', groups: [
     ['', [t('matching', 'enabled', 'چت رندوم')]],
-    ['زمان و ظرفیت', [n('matching', 'maxQueueSize', 'ظرفیت صف', 1), n('matching', 'searchTimeoutSec', 'مهلت جستجو (ثانیه)', 60), n('matching', 'idleTimeoutSec', 'پایان گفتگوی بی‌فعالیت (ثانیه)', 120), n('matching', 'repeatMatchCooldownMin', 'فاصله جفت تکراری (دقیقه)')]],
+    ['زمان و ظرفیت', [n('matching', 'maxQueueSize', 'ظرفیت صف', 1), n('matching', 'searchTimeoutSec', 'مهلت جستجو (ثانیه)', 60), n('matching', 'idleTimeoutSec', 'پایان گفتگوی بی‌فعالیت (ثانیه)', 120), n('matching', 'repeatMatchCooldownMin', 'فاصله جفت تکراری (دقیقه)'), n('matching', 'preferenceRelaxSec', 'انتظار برای جنس مخالف (ثانیه)', 0, 3600, 'فقط برای کسی که خودش انتخابی نکرده؛ بعد از این مدت همه برایش باز می‌شوند.')]],
   ] },
   moderation: { title: 'نظارت خودکار', groups: [
     ['فیلتر پیام', [t('moderation', 'blockUrls', 'مسدود کردن لینک'), t('moderation', 'blockTelegramHandles', 'مسدود کردن آیدی تلگرام'), t('moderation', 'blockPhoneNumbers', 'مسدود کردن شماره تلفن'), t('moderation', 'blockInstagramIds', 'مسدود کردن آیدی اینستاگرام'),
       { section: 'moderation', name: 'profanityEscalationHours', label: 'مدت مسدودی فحاشی (ساعت)', type: 'list', dir: 'ltr', required: true, hint: 'به ترتیب تکرار، با ویرگول. عدد ۰ یعنی دائمی.' }]],
+    ['بررسی پروفایل', [{ section: 'moderation', name: 'profileReview', label: 'عکس، ویدیو و «درباره من»', type: 'select', options: [['before', 'بعد از تأیید نمایش داده شود'], ['after', 'فوری نمایش داده شود، بعد بررسی شود']] }]],
+    ['ضد اسپم', [t('antispam', 'enabled', 'ضد اسپم', 'با هر تخلف امتیاز اضافه می‌شود و با گذشت زمان کم می‌شود. خودش کسی را مسدود نمی‌کند.'), n('antispam', 'floodMessages', 'سقف پیام پشت سر هم', 1), n('antispam', 'floodSeconds', 'در بازه (ثانیه)', 1), n('antispam', 'repeatMessages', 'سقف ارسال یک متن تکراری در ۱۰ دقیقه', 1), n('antispam', 'strangersPerHour', 'سقف پیام به افراد تازه در ساعت', 1)]],
+    ['پله‌های ضد اسپم (امتیاز)', [n('antispam', 'warnAt', 'تذکر از', 1), n('antispam', 'slowAt', 'کند شدن از', 1), n('antispam', 'slowSeconds', 'فاصله پیام‌ها در حالت کند (ثانیه)', 1), n('antispam', 'pauseAt', 'توقف موقت از', 1), n('antispam', 'pauseMinutes', 'مدت توقف (دقیقه)', 1), n('antispam', 'reviewAt', 'معرفی به مدیران از', 1), n('antispam', 'fadePerHour', 'کم شدن امتیاز در ساعت', 1)]],
     ['مسدودی خودکار با گزارش', [n('moderation', 'autoBanReportThreshold', 'تعداد گزارش معتبر', 2), n('moderation', 'autoBanWindowHours', 'در بازه (ساعت)', 1), n('moderation', 'autoBanDurationHours', 'مدت مسدودی (ساعت)', 1), n('moderation', 'autoBanMinReporterAgeHours', 'حداقل عمر حساب گزارش‌دهنده (ساعت)'), n('moderation', 'autoBanMinReporterChats', 'حداقل گفتگوی گزارش‌دهنده')]],
     ['شرط ثبت گزارش', [n('moderation', 'reportMinChatSeconds', 'حداقل مدت گفتگو (ثانیه)'), n('moderation', 'reportMinPartnerMessages', 'حداقل پیام طرف مقابل'), n('moderation', 'reportDailyLimit', 'سقف گزارش روزانه', 1), n('moderation', 'reportFalseLimit', 'گزارش فیک تا تعلیق', 1), n('moderation', 'reportSuspendDays', 'مدت تعلیق گزارش (روز)', 1)]],
   ] },
@@ -33,7 +36,7 @@ const inline = (field, value) => (field.type === 'number' ? html`<div class="fie
 function innerField(f, value) {
   return html`<label for="f-${f.name}">${f.label}</label><input id="f-${f.name}" name="${f.name}" type="text" inputmode="numeric" dir="ltr" value="${value ?? ''}">${f.hint ? html`<p class="hint">${f.hint}</p>` : ''}`;
 }
-const show = (field, v) => (field.type === 'toggle' ? (v ? 'روشن' : 'خاموش') : Array.isArray(v) ? v.map(num).join('، ') : typeof v === 'number' ? num(v) : String(v || '—'));
+const show = (field, v) => (field.type === 'select' ? field.options.find(([key]) => key === v)?.[1] ?? '—' : field.type === 'toggle' ? (v ? 'روشن' : 'خاموش') : Array.isArray(v) ? v.map(num).join('، ') : typeof v === 'number' ? num(v) : String(v || '—'));
 
 // Shared editor: nothing is written until the list of changes is confirmed.
 function editor(view, groups, values, foot = null, after = null) {
@@ -301,18 +304,19 @@ definePage('backups', {
     view.items = backups;
     view.set(html`
       ${allowed ? html`<button class="btn" data-act="create">${icon('database')} ساخت پشتیبان</button>
-        ${section(null, fieldBlock({ name: 'autoBackupEnabled', label: 'پشتیبان خودکار روزانه', type: 'toggle', hint: 'هر شب ساعت ۳ به وقت تهران', value: config.settings.backup?.autoBackupEnabled }))}` : ''}
-      ${backups.length ? group('پشتیبان‌های اخیر', backups.map((b, i) => cell({ icon: 'database', tone: b.status === 'failed' ? 'red' : 'teal', title: dateTime(b.createdAt), sub: `${bytes(b.bytes)} · ${b.triggeredBy === 'schedule' ? 'خودکار' : 'دستی'}`, badge: status[b.status], act: 'backup', data: { i }, chevron: false }))) : empty('database', 'هنوز پشتیبانی ساخته نشده')}`);
+        ${section(null, [fieldBlock({ name: 'autoBackupEnabled', label: 'پشتیبان خودکار روزانه', type: 'toggle', hint: 'هر شب ساعت ۳ به وقت تهران', value: config.settings.backup?.autoBackupEnabled }), cell({ title: 'اعتبار هر پشتیبان', value: `${num(config.settings.backup?.retentionDays ?? 90)} روز`, act: 'retention' })], { foot: 'هر پشتیبان کلید جداگانه دارد. با پایان اعتبار، کلید آن نابود می‌شود و فایل دیگر باز نمی‌شود.' })}` : ''}
+      ${backups.length ? group('پشتیبان‌های اخیر', backups.map((b, i) => cell({ icon: 'database', tone: b.status === 'failed' ? 'red' : 'teal', title: dateTime(b.createdAt), sub: `${bytes(b.bytes)} · ${b.triggeredBy === 'schedule' ? 'خودکار' : 'دستی'}`, badge: b.status === 'completed' && b.readable === false ? ['منقضی', 'mute'] : status[b.status], act: 'backup', data: { i }, chevron: false }))) : empty('database', 'هنوز پشتیبانی ساخته نشده')}`);
     view.onChange = async (el) => {
       if (el.name !== 'autoBackupEnabled') return;
       el.disabled = true;
       try { await callEndpoint('updateSettings', { section: 'backup', value: { autoBackupEnabled: el.checked } }); await changed(el.checked ? 'پشتیبان خودکار روشن شد' : 'پشتیبان خودکار خاموش شد'); } catch (error) { el.checked = !el.checked; el.disabled = false; toast(error.message, 'bad'); }
     };
     Object.assign(view.actions, {
+      retention: () => formSheet({ title: 'اعتبار پشتیبان', fields: [{ name: 'retentionDays', label: 'روز', type: 'number', required: true, min: 1, maxValue: 3650, value: config.settings.backup?.retentionDays ?? 90, hint: 'فقط برای پشتیبان‌های بعدی.' }], onSubmit: async (v) => { await callEndpoint('updateSettings', { section: 'backup', value: v }); await changed('ذخیره شد'); } }),
       create: () => confirmSheet({ title: 'ساخت پشتیبان', message: 'فایل رمزنگاری‌شده پشتیبان ساخته و به چت شما با ربات ارسال می‌شود.', submit: 'بساز', onConfirm: async () => { await callEndpoint('triggerBackup', {}); await changed('ساخت پشتیبان شروع شد'); } }),
       backup: ({ i }) => {
         const b = backups[Number(i)];
-        sheet({ title: `پشتیبان ${num(b.id)}`, body: section(null, [kv('وضعیت', badge(status[b.status])), kv('زمان', dateTime(b.createdAt)), kv('حجم', bytes(b.bytes)), kv('تعداد فایل', num(b.parts)), kv('رمزنگاری', b.encrypted ? 'دارد' : 'ندارد'), b.sha256 && kv('SHA-256', `${b.sha256.slice(0, 16)}…`, { ltr: true, copy: b.sha256 }), b.error && kv('خطا', b.error)]) });
+        sheet({ title: `پشتیبان ${num(b.id)}`, body: section(null, [kv('وضعیت', badge(status[b.status])), kv('زمان', dateTime(b.createdAt)), kv('حجم', bytes(b.bytes)), kv('تعداد فایل', num(b.parts)), kv('رمزنگاری', b.encrypted ? 'دارد' : 'ندارد'), b.expiresAt && kv('پایان اعتبار', dateTime(b.expiresAt)), b.status === 'completed' && kv('قابل باز شدن', b.readable === false ? 'نه، کلیدش نابود شده' : 'بله'), b.sha256 && kv('SHA-256', `${b.sha256.slice(0, 16)}…`, { ltr: true, copy: b.sha256 }), b.error && kv('خطا', b.error)]) });
       },
     });
   },

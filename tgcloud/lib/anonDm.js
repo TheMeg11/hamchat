@@ -5,6 +5,7 @@
 import { db } from 'sdk';
 import { eq, and, desc, sql } from 'sdk/db';
 import { anonThreads, anonMessages, users } from '../schema.js';
+import { addPoints, checkMessage } from './abuse.js';
 import { getSetting, getMediaRules, getModerationDictionary } from './config.js';
 import { debitCoins, creditCoins, getMessageCost } from './economy.js';
 import { moderateText } from './moderation.js';
@@ -62,6 +63,8 @@ export async function deliverAnonMessage(sender, recipient, msg, { charge = true
   if (!isReply && kind === 'profile' && recipient.discoverStatus !== 'on') return { ok: false, reason: 'RECIPIENT_UNAVAILABLE' };
   if (await isBlockedPair(sender.id, recipient.id)) return { ok: false, reason: 'BLOCKED' };
   if (!(await allowAction('dm', sender.id, 20, 60))) return { ok: false, reason: 'RATE' };
+  const spam = await checkMessage(sender, msg.text ?? msg.caption ?? '', { strangerId: isReply || kind === 'friend' ? null : recipient.id });
+  if (spam) return { ok: false, reason: spam };
 
   const media = extractMedia(msg);
   const textContent = msg.text ?? msg.caption ?? '';
@@ -73,7 +76,10 @@ export async function deliverAnonMessage(sender, recipient, msg, { charge = true
   if (textContent) {
     const dict = await getModerationDictionary();
     const res = moderateText(textContent, await getSetting('moderation'), dict.words, dict.allow);
-    if (!res.ok) return { ok: false, reason: res.reason };
+    if (!res.ok) {
+      if (res.reason !== 'profanity') await addPoints(sender, 'contact');
+      return { ok: false, reason: res.reason };
+    }
   }
 
   const thread = isReply

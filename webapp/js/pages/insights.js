@@ -1,6 +1,6 @@
 // Read-only views: analytics, economy, ledger, audit trail; plus system health.
 import {
-  ago, auditText, callEndpoint, can, clip, compact, dateTime, duration, html, num, percent, ROLES, signed, txText,
+  ago, AUDIT_RESULT, auditText, callEndpoint, can, clip, compact, dateTime, duration, html, icon, num, percent, ROLES, signed, txText,
 } from '../core.js';
 import { avatar, badge, barChart, cell, changed, chips, confirmSheet, definePage, empty, group, kv, listPage, menu, open, section, sheet, stat } from '../ui.js';
 
@@ -64,20 +64,24 @@ definePage('ledger', {
 });
 
 const SCOPES = [['', 'همه'], ['users.', 'کاربران'], ['chats.', 'گفتگوها'], ['reports.', 'گزارش‌ها'], ['payments.', 'بازگشت'], ['withdrawals.', 'برداشت'], ['settings.', 'تنظیمات'], ['admins.', 'مدیران'], ['broadcast.', 'پخش'], ['ads.', 'تبلیغات'], ['store.', 'فروشگاه'], ['moderation.', 'نظارت'], ['system.', 'سیستم']];
-const SECURITY = { admin_added: 'افزودن مدیر', admin_removed: 'حذف مدیر', unauthorized_endpoint: 'تلاش ورود بدون مجوز', telegram_api_error: 'خطای تلگرام', database_error: 'خطای پایگاه داده' };
+const SECURITY = { admin_added: 'افزودن مدیر', admin_removed: 'حذف مدیر', unauthorized_endpoint: 'تلاش ورود بدون مجوز', telegram_api_error: 'خطای تلگرام', database_error: 'خطای پایگاه داده', runtime_error: 'خطای برنامه' };
+const AREA = { telegram: 'تلگرام', database: 'پایگاه داده', network: 'شبکه', code: 'برنامه' };
+const ISSUE = { verification: 'پرداخت نامعتبر', duplicate: 'پرداخت تکراری', delivery: 'تحویل نشده', failed: 'پرداخت ناموفق', ambiguous: 'نتیجه نامشخص' };
+const shown = (value) => (value === undefined || value === null ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value));
 definePage('audit', {
   title: 'گزارش عملیات',
   render: (view) => listPage(view, {
     segments: [['actions', 'عملیات'], ['security', 'امنیت']],
-    filters: [{ key: 'scope', options: SCOPES, when: (st) => st.segment === 'actions' }],
-    fetch: (q) => callEndpoint('getAuditLogs', { tab: q.segment, scope: q.segment === 'actions' ? q.scope : '', page: q.page }),
-    row: (l, i) => cell({ avatar: avatar(l.actorTgId, l.actorName), title: SECURITY[l.action] ?? auditText(l.action), sub: `${l.actorName || l.actorTgId || 'سیستم'}${l.targetId ? ` · ${{ user: 'کاربر', report: 'گزارش', chat: 'گفتگو', withdrawal: 'برداشت' }[l.targetType] ?? l.targetType} ${l.targetId}` : ''} · ${ago(l.createdAt)}`, badge: l.severity === 'error' ? ['خطا', 'bad'] : l.severity === 'warn' ? ['مهم', 'warn'] : null, act: 'entry', data: { i }, chevron: false }),
+    filters: [{ key: 'scope', options: SCOPES, when: (st) => st.segment === 'actions' }, { key: 'result', options: [['', 'همه نتیجه‌ها'], ['failed', 'ناموفق'], ['denied', 'بدون دسترسی'], ['started', 'شروع‌ها']], when: (st) => st.segment === 'actions' }],
+    fetch: (q) => callEndpoint('getAuditLogs', { tab: q.segment, scope: q.segment === 'actions' ? q.scope : '', result: q.segment === 'actions' ? q.result : '', page: q.page }),
+    row: (l, i) => cell({ avatar: avatar(l.actorTgId, l.actorName), title: SECURITY[l.action] ?? auditText(l.action), sub: `${l.actorName || l.actorTgId || 'سیستم'}${l.targetId ? ` · ${{ user: 'کاربر', report: 'گزارش', chat: 'گفتگو', withdrawal: 'برداشت' }[l.targetType] ?? l.targetType} ${l.targetId}` : ''} · ${ago(l.createdAt)}`, badge: l.result && l.result !== 'ok' ? AUDIT_RESULT[l.result] : l.severity === 'error' ? ['خطا', 'bad'] : l.severity === 'warn' ? ['مهم', 'warn'] : null, act: 'entry', data: { i }, chevron: false }),
     blank: () => empty('history', 'رکوردی نیست'),
     actions: { entry: ({ i }) => {
       const l = view.items[Number(i)];
       const s = sheet({
         title: SECURITY[l.action] ?? auditText(l.action),
-        body: html`${section(null, [kv('انجام‌دهنده', l.actorName || (l.actorTgId ? String(l.actorTgId) : 'سیستم')), l.actorRole && kv('نقش', ROLES[l.actorRole] ?? l.actorRole), l.targetId && kv('مورد', `${l.targetType} ${l.targetId}`, { ltr: true }), kv('زمان', dateTime(l.createdAt))])}
+        body: html`${section(null, [kv('انجام‌دهنده', l.actorName || (l.actorTgId ? String(l.actorTgId) : 'سیستم')), l.actorRole && kv('نقش', ROLES[l.actorRole] ?? l.actorRole), l.targetId && kv('مورد', `${l.targetType} ${l.targetId}`, { ltr: true }), kv('زمان', dateTime(l.createdAt)), l.result && kv('نتیجه', badge(AUDIT_RESULT[l.result] ?? [l.result, 'mute'])), l.correlationId && kv('شناسه عملیات', l.correlationId, { ltr: true, copy: l.correlationId })])}
+          ${l.before || l.after ? section('تغییر', [...new Set([...Object.keys(l.before ?? {}), ...Object.keys(l.after ?? {})])].map((key) => kv(key, `${shown(l.before?.[key])} → ${shown(l.after?.[key])}`, { ltr: true }))) : ''}
           ${l.detail ? section('جزئیات', html`<div class="json">${typeof l.detail === 'string' ? l.detail : JSON.stringify(l.detail, null, 2)}</div>`) : ''}`,
         foot: l.targetType === 'user' && Number(l.targetId) && can('users.view') ? html`<button class="btn btn-soft" data-act="target">پروفایل کاربر</button>` : null,
         actions: { target: () => { s.close(); open('user', { id: l.targetId }); } },
@@ -94,7 +98,16 @@ definePage('system', {
     const d = await callEndpoint('getSystem');
     const manage = can('monitoring.manage');
     const unread = d.notifications.filter((n) => !n.read).length;
+    const h = d.health;
+    // Failed runs older than the latest good one are history, not a present problem.
+    const broken = d.lastRuns.filter((r) => r.status === 'failed').length;
+    const late = h.oldestWaiting && Date.now() / 1000 - Number(h.oldestWaiting) > 600;
     view.set(html`
+      ${broken || late || d.issues.length ? html`<div class="notice notice-bad">${icon('alert')}<span>${[broken && `${num(broken)} وظیفه خودکار در آخرین اجرا ناموفق بود`, late && 'پیام‌هایی بیشتر از ۱۰ دقیقه در صف مانده‌اند', d.issues.length && `${num(d.issues.length)} مشکل پرداخت باز است`].filter(Boolean).join('؛ ')}.</span></div>`
+        : html`<div class="notice">${icon('checkCircle')}<span>وظیفه‌ها، صف پیام و پرداخت‌ها مشکل بازی ندارند.</span></div>`}
+      <div class="stats">${stat('خطای ۲۴ ساعت', num(h.errorCount), h.calls ? `${percent(h.errorCount / h.calls)} از ${compact(h.calls)} درخواست` : 'تعداد درخواست معلوم نیست')}${stat('در صف ارسال', num(h.waiting), h.oldestWaiting ? `قدیمی‌ترین ${ago(h.oldestWaiting)}` : '')}</div>
+      ${group('مشکل‌های پرداخت', d.issues.map((x, i) => cell({ icon: 'star', tone: 'red', title: ISSUE[x.kind] ?? x.kind, sub: `${x.code}${x.amount ? ` · ${num(x.amount)} Stars` : ''} · ${ago(x.createdAt)}`, ...(manage ? { act: 'issue', data: { i }, chevron: false } : {}) })))}
+      ${group('خطاهای برنامه در ۲۴ ساعت', h.errors.map((e) => cell({ icon: 'alert', tone: e.temporary ? 'orange' : 'red', title: `${AREA[e.area] ?? e.area}: ${e.code}`, sub: `${e.source} · ${ago(e.lastAt)}${e.temporary ? ' · گذرا' : ''}`, value: num(e.count) })))}
       ${group('اعلان‌ها', [
         ...d.notifications.slice(0, view.all ? 30 : 5).map((n) => cell({ icon: 'bell', tone: n.read ? 'gray' : 'orange', title: n.title, sub: `${clip(n.body, 160)} · ${ago(n.createdAt)}`, lines: 2 })),
         !view.all && d.notifications.length > 5 && cell({ icon: 'more', tone: 'gray', title: 'همه اعلان‌ها', act: 'all' }),
@@ -113,6 +126,13 @@ definePage('system', {
       all: () => { view.all = true; return view.reload({ quiet: true }); },
       read: async () => { await callEndpoint('manageSystem', { action: 'mark_read' }); await changed('خوانده شد'); },
       task: ({ name }) => confirmSheet({ title: TASKS[name][0], message: `${TASKS[name][1]}. این وظیفه همین حالا اجرا شود؟`, submit: 'اجرا', onConfirm: async () => { await callEndpoint('manageSystem', { action: 'run_task', task: name }); await changed('وظیفه در صف اجرا قرار گرفت'); } }),
+      issue: ({ i }) => {
+        const x = d.issues[Number(i)];
+        menu(ISSUE[x.kind] ?? x.kind, [
+          x.userId && can('users.view') && { icon: 'user', tone: 'blue', label: 'پروفایل کاربر', run: () => open('user', { id: x.userId }) },
+          { icon: 'check', tone: 'green', label: 'بررسی شد', sub: 'از این فهرست برداشته می‌شود', run: async () => { await callEndpoint('manageSystem', { action: 'resolve_issue', id: x.id }); await changed('بسته شد'); } },
+        ]);
+      },
       problem: ({ i }) => {
         const p = d.problems[Number(i)];
         menu(`پیام ${num(p.id)}`, [

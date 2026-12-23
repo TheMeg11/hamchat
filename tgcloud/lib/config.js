@@ -68,6 +68,25 @@ export const DEFAULT_SETTINGS = {
     autoBanMinReporterChats: 3,
     profileReview: 'before', // before = photos and bios are hidden until approved | after = shown, then reviewed
   },
+  // Points per offence; they fade with time. See abuse.js for what a score does.
+  antispam: {
+    enabled: true,
+    floodMessages: 15,
+    floodSeconds: 10,
+    floodPoints: 3,
+    repeatMessages: 3, // the same longer text within ten minutes, to anybody
+    repeatPoints: 3,
+    strangersPerHour: 20,
+    strangersPoints: 2,
+    contactPoints: 2,
+    warnAt: 4,
+    slowAt: 8,
+    slowSeconds: 5,
+    pauseAt: 14,
+    pauseMinutes: 15,
+    reviewAt: 30,
+    fadePerHour: 3,
+  },
   app: {
     maintenanceMode: false,
     maintenanceMessage: '', // empty = the built-in text in the member's language
@@ -167,6 +186,7 @@ export const SETTINGS_PERMISSIONS = {
   growth: 'settings.manage',
   matching: 'matching.configure',
   moderation: 'moderation.manage',
+  antispam: 'moderation.manage',
   app: 'settings.manage',
   privacy: 'settings.manage',
   backup: 'backups.create',
@@ -260,6 +280,14 @@ export function validateSettingsSection(key, value) {
       throw new Error('INVALID_CONFIG:moderation.profanityEscalationHours');
     }
     for (const hours of value.profanityEscalationHours) assertNonNegativeInt(hours, 'moderation.profanityEscalationHours');
+  }
+  if (key === 'antispam') {
+    for (const [field, val] of Object.entries(value)) {
+      if (['enabled', 'updatedBy', 'updatedAt'].includes(field)) continue;
+      assertNonNegativeInt(val, `antispam.${field}`, { min: field.endsWith('Points') ? 0 : 1, max: 100_000 });
+    }
+    // A step that cannot be reached, or comes before the one below it, is a mistake.
+    if (!(value.warnAt < value.slowAt && value.slowAt < value.pauseAt && value.pauseAt < value.reviewAt)) throw new Error('INVALID_CONFIG:antispam.order');
   }
   if (key === 'privacy') assertNonNegativeInt(value.chatRetentionDays, 'privacy.chatRetentionDays', { min: 7, max: 3650 });
   if (key === 'app') assertNonNegativeInt(value.maxMessageLength, 'app.maxMessageLength', { min: 100, max: 4096 });

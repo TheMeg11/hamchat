@@ -1,6 +1,6 @@
 import { db, tasks, EndpointError } from 'sdk';
 import { eq, and, sql } from 'sdk/db';
-import { adminNotifications, outboundMessages } from '../schema.js';
+import { adminNotifications, outboundMessages, paymentIssues } from '../schema.js';
 import { requireEndpointAdmin, logAudit } from '../lib/adminCore.js';
 import { endpoint } from '../lib/endpoint.js';
 import { nowDate } from '../lib/text.js';
@@ -18,6 +18,15 @@ export default endpoint('manageSystem', async (input, ctx) => {
   }
 
   const admin = await requireEndpointAdmin(ctx, 'monitoring.manage');
+
+  // Somebody looked into it; the record itself stays.
+  if (action === 'resolve_issue') {
+    const [row] = await db.update(paymentIssues).set({ resolvedAt: nowDate() })
+      .where(and(eq(paymentIssues.id, Number(input?.id)), sql`${paymentIssues.resolvedAt} IS NULL`)).returning();
+    if (!row) throw new EndpointError('NOT_FOUND', { code: 'NOT_FOUND' });
+    await logAudit(admin.tgId, admin.role, 'payments.issue_resolved', 'payment_issue', String(row.id), { kind: row.kind, code: row.code });
+    return { ok: true };
+  }
 
   if (action === 'run_task') {
     const name = String(input?.task ?? '');

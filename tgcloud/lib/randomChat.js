@@ -17,6 +17,7 @@ import {
   createChatAtomic, dequeueSearch, enqueueSearch, formatPartnerCard, getActiveChat, getQueueEntry, isBlockedPair, matchNow,
   searchPreference,
 } from './matching.js';
+import { restriction } from './abuse.js';
 import { deleteMsgSafe, editKeyboard, sendText } from './outbox.js';
 import { sendProfile } from './profile.js';
 import { REPORT_REASONS } from './reportFlow.js';
@@ -79,6 +80,7 @@ export const matchHooks = {
 export async function startRandomChat(user, { filter = null, browse = true } = {}) {
   const active = await getActiveChat(user.id);
   if (active) return await tellInChat(user, active);
+  if (await restriction(user)) return void await sendText(user.tgId, reasonMessage(user.language, 'PAUSED'));
   await introduceBrowsing(user);
   if (filter) await saveFilter(user, filter);
   const result = await enqueueSearch(user);

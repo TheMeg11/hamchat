@@ -10,6 +10,7 @@ import { finishQuotes } from '../lib/commerce.js';
 import { resumeDeletions } from '../lib/deletion.js';
 import { finishPayments } from '../lib/economy.js';
 import { finishGrants } from '../lib/entitlements.js';
+import { finishWithdrawals } from '../lib/refWallet.js';
 import { expireReconnect } from '../lib/reconnect.js';
 import { matchHooks } from '../lib/randomChat.js';
 import { greetBirthdays } from '../lib/birthdayGifts.js';
@@ -37,6 +38,7 @@ async function tick() {
   await finishPayments();
   await finishQuotes();
   await finishGrants();
+  await finishWithdrawals();
   await resumeDeletions();
   await greetBirthdays();
   await sendInactiveReminders();

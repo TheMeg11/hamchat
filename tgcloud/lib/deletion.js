@@ -94,7 +94,7 @@ const pick = (text, params) => Object.fromEntries(Object.entries(params).filter(
 export async function deletionBlockers(user) {
   const params = { ':id': user.id };
   const checks = await Promise.all([
-    count('withdrawal_requests', "user_id = :id AND status = 'pending'", params),
+    count('withdrawal_requests', "user_id = :id AND status IN ('pending', 'preparing')", params),
     count('refunds', "payment_id IN (SELECT id FROM payments WHERE user_id = :id) AND (ambiguous = 1 OR status IN ('requested', 'processing', 'ambiguous'))", params),
     count('payments', "(user_id = :id OR recipient_id = :id) AND status = 'succeeded' AND delivery_status != 'delivered'", params),
     count('invoice_orders', "payer_id = :id AND status = 'paid' AND charge_id NOT IN (SELECT charge_id FROM payments)", params),

@@ -216,8 +216,9 @@ async function deliverQuote(quote, charged) {
     const { until } = await grantPeriod(quote.recipientId, quote.sku, PERIOD_DAYS[quote.sku], ref);
     if (quote.recipientId !== quote.payerId) await announceBenefitGift(quote, until);
   } else {
-    await db.insert(memberGrants).values({ userId: quote.recipientId, sku: quote.sku, purchaseId: ref, expiresAt: null }).onConflictDoNothing().run();
-    if (quote.sku.startsWith('theme_')) {
+    const [granted] = await db.insert(memberGrants).values({ userId: quote.recipientId, sku: quote.sku, purchaseId: ref, expiresAt: null }).onConflictDoNothing().returning();
+    // Only with a new grant: a repeat must not undo a theme chosen since then.
+    if (granted && quote.sku.startsWith('theme_')) {
       await db.insert(memberProfiles).values({ userId: quote.recipientId }).onConflictDoNothing({ target: memberProfiles.userId }).run();
       await db.update(memberProfiles).set({ theme: quote.sku.slice(6), updatedAt: nowDate() }).where(eq(memberProfiles.userId, quote.recipientId)).run();
     }
@@ -274,7 +275,10 @@ export async function finishQuotes(limit = 20) {
   )).limit(limit).all();
   for (const quote of open) {
     const paid = await db.select().from(coinTransactions).where(eq(coinTransactions.reference, `shop:${quote.id}`)).get();
-    if (paid) await deliverQuote(quote, Math.abs(paid.amount));
+    const granted = await db.select().from(memberGrants).where(eq(memberGrants.purchaseId, `shop:${quote.id}`)).get();
+    // A purchase of an owner costs nothing and has no ledger row, only the grant.
+    if (granted && (granted.appliedAt || granted.days === null)) await db.update(shopQuotes).set({ deliveredAt: nowDate() }).where(eq(shopQuotes.id, quote.id)).run();
+    else if (paid) await deliverQuote(quote, Math.abs(paid.amount));
     else {
       await releasePromo(quote);
       await db.update(shopQuotes).set({ status: 'expired' }).where(eq(shopQuotes.id, quote.id)).run();
